@@ -367,7 +367,7 @@ impl ProviderRegistry {
         let bridge = self.tektii_ack_bridge.read().await;
         if let Some(ref b) = *bridge {
             if !events_processed.is_empty() {
-                info!(
+                debug!(
                     acked = events_processed.len(),
                     "Forwarding strategy ACK to bridge"
                 );

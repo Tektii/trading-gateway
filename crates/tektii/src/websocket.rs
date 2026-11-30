@@ -216,7 +216,7 @@ impl WebSocketProvider for TektiiWebSocketProvider {
                         error!(error = %e, "Failed to send EventAck to engine");
                         break;
                     }
-                    info!(count = event_ids.len(), "Sent EventAck to engine");
+                    debug!(count = event_ids.len(), "Sent EventAck to engine");
                 }
                 info!("Engine ACK writer task completed");
             })
