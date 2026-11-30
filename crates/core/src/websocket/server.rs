@@ -291,7 +291,7 @@ async fn handle_ws_message(
         events_processed, ..
     } = msg
     {
-        info!(
+        debug!(
             events_processed = events_processed.len(),
             "Received EventAck from strategy {}", conn_id
         );

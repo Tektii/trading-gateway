@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tektii_gateway_core::websocket::ack::AckBridge;
 use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, trace, warn};
 
 /// One engine event awaiting its strategy ACK, in delivery order.
 #[derive(Debug)]
@@ -194,7 +194,7 @@ impl TektiiAckBridge {
             if self.engine_ack_tx.send(released).is_err() {
                 warn!("Engine ACK channel closed, dropping deferred ACK");
             } else {
-                info!(in_flight, "Forwarded deferred strategy ACK to engine");
+                debug!(in_flight, "Forwarded deferred strategy ACK to engine");
             }
         }
     }
@@ -246,7 +246,7 @@ impl TektiiAckBridge {
             if self.engine_ack_tx.send(released).is_err() {
                 warn!("Engine ACK channel closed, dropping ACK");
             } else {
-                info!(in_flight, "Forwarded strategy ACK to engine");
+                debug!(in_flight, "Forwarded strategy ACK to engine");
             }
         }
     }
