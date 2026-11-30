@@ -46,7 +46,7 @@ operations:
     guidance:
       - Follow TDD — confirm each test fails before implementing
       - Stop and report on any unexpected failure rather than retrying
-      - Work on a branch named with a conventional-commit type prefix; ship as a pull request, never commit to main
+      - Work on a branch named with a conventional-commit type prefix; ship code as a pull request, never commit it to main (documentation-only edits, including these artifacts, go straight to main)
       - The pull request body explains the why in full; it does not rely on the reader opening the change
       - Once the pull request is open, work Copilot's review with the `pr-review` skill, then stop; never merge, never enable auto-merge
       - Verify reads the tree, not the task list — a ticked task is not evidence the work is there

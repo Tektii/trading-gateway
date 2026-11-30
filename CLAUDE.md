@@ -64,9 +64,9 @@ Work is specced with [OpenSpec](https://github.com/Fission-AI/OpenSpec) in `open
 - `openspec/changes/` — in-flight proposals (proposal, design, delta specs, tasks); archived to `openspec/changes/archive/` once merged
 - `openspec/config.yaml` — project context and artifact rules
 
-Run `openspec init --tools claude` once to generate the local `/opsx:*` commands and skills (git-ignored). A change's artifacts ship in the same pull request as its code.
+Run `openspec init --tools claude` once to generate the local `/opsx:*` commands and skills (git-ignored). A change's artifacts are committed straight to `main` when proposed or revised; its code follows in a pull request.
 
-Every change ships as a branch and a pull request, never a commit to `main`; an agent session may work in its own checkout with `claude --worktree <change-id>`. Once the pull request is open, work Copilot's review with the `pr-review` skill (`.claude/skills/pr-review/`), then stop — never merge, never enable auto-merge.
+Every code change ships as a branch and a pull request, never a commit to `main`. Documentation-only edits — OpenSpec artifacts, `CLAUDE.md`, other Markdown — need no branch and are committed directly to `main`. An agent session may work in its own checkout with `claude --worktree <change-id>`. Once the pull request is open, work Copilot's review with the `pr-review` skill (`.claude/skills/pr-review/`), then stop — never merge, never enable auto-merge.
 
 Always run `/opsx:verify` before archiving; never fold it into apply.
 
