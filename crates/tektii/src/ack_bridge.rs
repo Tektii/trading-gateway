@@ -9,7 +9,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tektii_gateway_core::websocket::ack::AckBridge;
 use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, trace, warn};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, trace, warn};
+
+/// Number of counted empty ACKs (each after a fresh engine delivery) that
+/// marks a strategy as acknowledging engine events without their ids.
+const IDLESS_ACK_THRESHOLD: u8 = 3;
 
 /// One engine event awaiting its strategy ACK, in delivery order.
 #[derive(Debug)]
@@ -34,6 +39,16 @@ struct PendingState {
     /// Pending events in registration (= engine emission) order. Order is
     /// diagnostic only — release is by `event_id`, never by position.
     queue: VecDeque<PendingEvent>,
+    /// Set for the bridge's lifetime once an ACK names a pending engine
+    /// event: the strategy follows the event-id protocol, so empty ACKs are
+    /// never counted again.
+    id_acked: bool,
+    /// Whether an engine event has been newly delivered since the last
+    /// counted empty ACK. A burst of empty ACKs after one delivery counts
+    /// once.
+    delivered_since_counted: bool,
+    /// Empty ACKs counted toward the idless-ACK condition.
+    idless_acks: u8,
 }
 
 /// Bridge for coordinating ACKs between strategy and engine in simulation mode.
@@ -77,6 +92,16 @@ struct PendingState {
 /// (`acked = true`) and the `mark_sent` that confirms delivery releases it
 /// inside the same critical section.
 ///
+/// # Acknowledgements without event ids
+///
+/// A client that predates the event-id echo answers every engine event with
+/// an empty ACK, which releases nothing; the engine would wait out its
+/// timeout on every event until it halts the run. The bridge detects this:
+/// an empty ACK following a fresh engine delivery is counted, and at
+/// [`IDLESS_ACK_THRESHOLD`] — unless an ACK has ever named a pending engine
+/// event — the bridge logs the cause at ERROR and cancels its
+/// `idless_ack_token`, which the binary turns into exit status `76`.
+///
 /// # Flow
 ///
 /// 1. Engine sends event with `event_id` to gateway WS read.
@@ -97,6 +122,10 @@ pub struct TektiiAckBridge {
 
     /// Channel to send ACKs to engine writer task.
     engine_ack_tx: mpsc::UnboundedSender<Vec<String>>,
+
+    /// Cancelled when the strategy is found to acknowledge engine events
+    /// without their ids. Owned by the binary, which ends the run on it.
+    idless_ack_token: CancellationToken,
 }
 
 impl TektiiAckBridge {
@@ -106,18 +135,20 @@ impl TektiiAckBridge {
     /// be passed to the WebSocket provider's connect method, while the bridge
     /// itself should be registered for strategy ACK routing.
     ///
+    /// `idless_ack_token` is cancelled if the strategy acknowledges engine
+    /// events without their ids (see the type-level docs).
+    ///
     /// # Returns
     ///
     /// A tuple of `(Arc<TektiiAckBridge>, UnboundedReceiver<Vec<String>>)`:
     /// - The bridge for tracking pending events and handling strategy ACKs
     /// - The receiver for forwarding ACKs to the engine WebSocket writer task
     #[must_use]
-    pub fn create() -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<String>>) {
+    pub fn create(
+        idless_ack_token: CancellationToken,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<String>>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let bridge = Arc::new(Self {
-            state: Arc::new(RwLock::new(PendingState::default())),
-            engine_ack_tx: tx,
-        });
+        let bridge = Arc::new(Self::new(tx, idless_ack_token));
         (bridge, rx)
     }
 
@@ -125,10 +156,14 @@ impl TektiiAckBridge {
     ///
     /// Use `create()` instead unless you have a specific reason to provide your own channel.
     #[must_use]
-    pub fn new(engine_ack_tx: mpsc::UnboundedSender<Vec<String>>) -> Self {
+    pub fn new(
+        engine_ack_tx: mpsc::UnboundedSender<Vec<String>>,
+        idless_ack_token: CancellationToken,
+    ) -> Self {
         Self {
             state: Arc::new(RwLock::new(PendingState::default())),
             engine_ack_tx,
+            idless_ack_token,
         }
     }
 
@@ -185,6 +220,7 @@ impl TektiiAckBridge {
         }
 
         if newly_sent > 0 {
+            state.delivered_since_counted = true;
             debug!(count = newly_sent, "Marked events as sent to strategy");
         }
 
@@ -207,15 +243,18 @@ impl TektiiAckBridge {
     /// and `mark_sent`) is marked `acked` and released by the `mark_sent`
     /// that confirms its delivery; an unknown id — gateway-local event,
     /// duplicate ACK, or a client echoing something the bridge never
-    /// registered — releases nothing. Empty ACKs are a no-op by
-    /// construction.
+    /// registered — releases nothing. Empty ACKs release nothing; they
+    /// only feed the idless-ACK check (see the type-level docs). An ACK
+    /// naming any pending engine event disarms that check for good.
     pub async fn handle_strategy_ack(&self, event_ids: &[String]) {
+        let mut state = self.state.write().await;
+
         if event_ids.is_empty() {
             trace!("Empty strategy ACK (gateway-local event, no engine id) — nothing to release");
+            self.count_idless_ack(&mut state);
             return;
         }
 
-        let mut state = self.state.write().await;
         let mut released: Vec<String> = Vec::new();
 
         for id in event_ids {
@@ -226,6 +265,7 @@ impl TektiiAckBridge {
                 );
                 continue;
             };
+            state.id_acked = true;
             if state.queue[idx].sent {
                 if let Some(event) = state.queue.remove(idx) {
                     released.push(event.id);
@@ -248,6 +288,31 @@ impl TektiiAckBridge {
             } else {
                 debug!(in_flight, "Forwarded strategy ACK to engine");
             }
+        }
+    }
+
+    /// Count an empty ACK toward the idless-ACK condition and raise it at
+    /// the threshold. Counts only while armed, below the threshold, and
+    /// after a fresh engine delivery.
+    fn count_idless_ack(&self, state: &mut PendingState) {
+        if state.id_acked
+            || !state.delivered_since_counted
+            || state.idless_acks >= IDLESS_ACK_THRESHOLD
+        {
+            return;
+        }
+        state.delivered_since_counted = false;
+        state.idless_acks += 1;
+        if state.idless_acks == IDLESS_ACK_THRESHOLD {
+            error!(
+                empty_acks = IDLESS_ACK_THRESHOLD,
+                "Strategy acknowledges engine events without event ids: it answered \
+                 {IDLESS_ACK_THRESHOLD} engine events with an EventAck whose events_processed \
+                 is empty and has never named an event, so the engine cannot advance. Rebuild \
+                 the strategy on a client that echoes each frame's event_id in \
+                 events_processed. Ending the run with exit status 76."
+            );
+            self.idless_ack_token.cancel();
         }
     }
 
@@ -304,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn test_register_pending_tracks_event() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
         bridge.register_pending("evt-1".to_string()).await;
@@ -317,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn test_ack_releases_exactly_the_named_event() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
         bridge.register_pending("evt-1".to_string()).await;
@@ -365,7 +430,7 @@ mod tests {
     #[tokio::test]
     async fn test_fill_batch_releases_only_named_events() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         let ids = ["order", "trade", "account", "position", "candle"];
         for id in ids {
@@ -395,7 +460,7 @@ mod tests {
     #[tokio::test]
     async fn test_ack_releases_named_event_past_undelivered_older_event() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-a".to_string()).await;
         bridge.register_pending("evt-b".to_string()).await;
@@ -418,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn test_ack_with_unknown_id_is_noop() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
         bridge.mark_sent(vec!["evt-0".to_string()]).await;
@@ -437,7 +502,7 @@ mod tests {
     #[tokio::test]
     async fn test_empty_ack_is_noop() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
         bridge.mark_sent(vec!["evt-0".to_string()]).await;
@@ -456,7 +521,7 @@ mod tests {
     #[tokio::test]
     async fn test_duplicate_ack_releases_once() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
         bridge.mark_sent(vec!["evt-0".to_string()]).await;
@@ -477,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn test_multi_id_ack_releases_all_named_events() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
         bridge.register_pending("evt-1".to_string()).await;
@@ -499,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn test_immediate_ack_bypasses_pending() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-0".to_string()).await;
 
@@ -518,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn test_ack_for_undelivered_event_is_held_until_mark_sent() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         // Engine emits an event, registered pending at WS-read time.
         bridge.register_pending("evt-1".to_string()).await;
@@ -547,7 +612,7 @@ mod tests {
     #[tokio::test]
     async fn test_mark_sent_without_prior_ack_releases_nothing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-1".to_string()).await;
         bridge.register_pending("evt-2".to_string()).await;
@@ -584,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn test_mark_sent_batch_releases_all_held_acks() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-1".to_string()).await;
         bridge.register_pending("evt-2".to_string()).await;
@@ -609,7 +674,7 @@ mod tests {
     #[tokio::test]
     async fn test_out_of_order_release_removes_only_the_named_events() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         let ids = ["evt-1", "evt-2", "evt-3", "evt-4"];
         for id in ids {
@@ -634,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn test_repeated_acks_for_in_flight_event_release_once() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.register_pending("evt-1".to_string()).await;
 
@@ -651,13 +716,179 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    // --- Acknowledgements without event ids -------------------------------
+
+    fn bridge_with_token() -> (
+        TektiiAckBridge,
+        mpsc::UnboundedReceiver<Vec<String>>,
+        CancellationToken,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let token = CancellationToken::new();
+        (TektiiAckBridge::new(tx, token.clone()), rx, token)
+    }
+
+    /// Register an engine event and confirm its delivery to the strategy.
+    async fn deliver(bridge: &TektiiAckBridge, id: &str) {
+        bridge.register_pending(id.to_string()).await;
+        bridge.mark_sent(vec![id.to_string()]).await;
+    }
+
+    /// A client that answers every engine event with an empty ACK is
+    /// flagged on the third separately delivered event, not before.
+    #[tokio::test]
+    async fn test_empty_ack_after_three_deliveries_cancels_token() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        for (n, id) in ["evt-1", "evt-2", "evt-3"].into_iter().enumerate() {
+            assert!(
+                !token.is_cancelled(),
+                "token must not fire before the third count (at {n})"
+            );
+            deliver(&bridge, id).await;
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(token.is_cancelled(), "third counted empty ACK must fire");
+
+        // Raising is idempotent: a further empty ACK after a further
+        // delivery is harmless.
+        deliver(&bridge, "evt-4").await;
+        bridge.handle_strategy_ack(&[]).await;
+        assert!(token.is_cancelled());
+    }
+
+    /// Empty ACKs before any engine event exists (the strategy's own
+    /// `connection` event) never count.
+    #[tokio::test]
+    async fn test_empty_ack_with_nothing_pending_does_not_count() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        for _ in 0..5 {
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
+    /// A registered event that has not been delivered yet is not a
+    /// delivery: empty ACKs around it do not count.
+    #[tokio::test]
+    async fn test_empty_ack_with_undelivered_event_does_not_count() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            bridge.register_pending(id.to_string()).await;
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
+    /// A burst of empty ACKs after a single delivery counts once.
+    #[tokio::test]
+    async fn test_burst_of_empty_acks_after_one_delivery_counts_once() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        deliver(&bridge, "evt-1").await;
+        for _ in 0..3 {
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
+    /// Three engine events delivered together, then three empty ACKs: only
+    /// the first counts.
+    #[tokio::test]
+    async fn test_events_delivered_together_count_once() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            bridge.register_pending(id.to_string()).await;
+        }
+        bridge
+            .mark_sent(vec![
+                "evt-1".to_string(),
+                "evt-2".to_string(),
+                "evt-3".to_string(),
+            ])
+            .await;
+        for _ in 0..3 {
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
+    /// One ACK naming a delivered engine event disarms the check for the
+    /// rest of the bridge's life, even after two counted empty ACKs.
+    #[tokio::test]
+    async fn test_ack_by_id_disarms_the_check() {
+        let (bridge, mut rx, token) = bridge_with_token();
+
+        deliver(&bridge, "evt-1").await;
+        bridge.handle_strategy_ack(&[]).await;
+        deliver(&bridge, "evt-2").await;
+        bridge.handle_strategy_ack(&[]).await;
+
+        bridge.handle_strategy_ack(&acked(&["evt-1"])).await;
+        assert_eq!(
+            rx.recv().await.expect("evt-1 released"),
+            vec!["evt-1".to_string()]
+        );
+
+        for n in 3..10 {
+            deliver(&bridge, &format!("evt-{n}")).await;
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(!token.is_cancelled(), "a client that named an id is exempt");
+    }
+
+    /// An ACK naming an event still in the `mark_sent` micro-race also
+    /// disarms the check.
+    #[tokio::test]
+    async fn test_ack_by_id_before_mark_sent_disarms_the_check() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        bridge.register_pending("evt-1".to_string()).await;
+        bridge.handle_strategy_ack(&acked(&["evt-1"])).await;
+        bridge.mark_sent(vec!["evt-1".to_string()]).await;
+
+        for id in ["evt-2", "evt-3", "evt-4"] {
+            deliver(&bridge, id).await;
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
+    /// An ACK naming only an unknown id does not exempt the client.
+    #[tokio::test]
+    async fn test_unknown_id_ack_does_not_disarm() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        bridge.handle_strategy_ack(&acked(&["evt-bogus"])).await;
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            deliver(&bridge, id).await;
+            bridge.handle_strategy_ack(&[]).await;
+        }
+        assert!(token.is_cancelled());
+    }
+
+    /// ACKs naming only unknown ids do not count toward the condition.
+    #[tokio::test]
+    async fn test_unknown_id_acks_do_not_count() {
+        let (bridge, _rx, token) = bridge_with_token();
+
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            deliver(&bridge, id).await;
+            bridge.handle_strategy_ack(&acked(&["evt-bogus"])).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
     /// `mark_sent` for an unknown event_id is silently ignored (no panic).
     /// Defensive against ordering edge cases (e.g., late mark_sent after a
     /// drain, or duplicate mark_sent).
     #[tokio::test]
     async fn test_mark_sent_unknown_event_id_is_ignored() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let bridge = TektiiAckBridge::new(tx);
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
 
         bridge.mark_sent(vec!["unknown".to_string()]).await;
 
