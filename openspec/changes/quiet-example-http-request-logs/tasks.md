@@ -1,14 +1,10 @@
 ## 1. ma_crossover
 
-- [ ] 1.1 Move the logging set-up in `examples/python/ma_crossover/strategy.py` out of `main` into a small `configure_logging()` function with no behaviour change, called from `main`; verify the existing suite passes (`pytest` in `examples/python/ma_crossover`, as `examples/README.md` describes)
-- [ ] 1.2 Write failing tests in `examples/python/ma_crossover/test_strategy.py`: with `LOG_LEVEL` unset, after `configure_logging()` the `httpx` logger's effective level is `WARNING`; with `LOG_LEVEL=DEBUG` it is `DEBUG`. Reset both loggers in the test's teardown. Verify the first test fails against current code
-- [ ] 1.3 In `configure_logging()`, set `logging.getLogger("httpx")` to `WARNING` unless the configured level is `DEBUG`; verify the tests from 1.2 pass
+- [ ] 1.1 In `main` in `examples/python/ma_crossover/strategy.py`, directly after `logging.basicConfig(...)`, set `logging.getLogger("httpx")` to `WARNING` unless the upper-cased `LOG_LEVEL` is exactly `DEBUG`. Keep it inline: no helper function, no new tests. Verify `grep -n '"httpx"' examples/python/ma_crossover/strategy.py` shows the line
 
 ## 2. rsi_momentum
 
-- [ ] 2.1 Repeat 1.1 in `examples/python/rsi_momentum/strategy.py`; verify its suite passes
-- [ ] 2.2 Repeat 1.2 in `examples/python/rsi_momentum/test_strategy.py`; verify the first test fails
-- [ ] 2.3 Repeat 1.3; verify the tests from 2.2 pass
+- [ ] 2.1 Repeat 1.1 in `examples/python/rsi_momentum/strategy.py`; verify with the same grep on that file
 
 ## 3. Document
 
@@ -16,8 +12,8 @@
 
 ## 4. Gates
 
-- [ ] 4.1 Run one example end to end against the mock provider as `examples/README.md` describes and place an order; verify its output has the strategy's own order lines and no line containing `httpx: HTTP Request`
-- [ ] 4.2 Run `make check`; verify it passes
+- [ ] 4.1 Run one backtest of `ma_crossover` end to end at the default `LOG_LEVEL`, comparable to the run measured in the proposal; verify the strategy's output has its own order lines, no line containing `httpx: HTTP Request`, and a total near the proposal's estimate of 5,750 lines
+- [ ] 4.2 Run `pytest -q` in `examples/python/ma_crossover` and in `examples/python/rsi_momentum`, as `examples/README.md` describes; verify both suites pass
 
 ## 5. Ship
 

@@ -6,8 +6,8 @@ Measured on one backtest of `ma_crossover` (1,437 trades): 4,310 of the strategy
 
 ## What Changes
 
-- Both example strategies set the `httpx` logger to `WARNING` when they configure logging, so request lines are not printed at the default `LOG_LEVEL=INFO`. Failed requests are unaffected: the examples log those themselves.
-- `LOG_LEVEL=DEBUG` brings the request lines back, for someone tracing calls.
+- Both example strategies set the `httpx` logger to `WARNING` when they configure logging, so request lines are not printed at the default `LOG_LEVEL=INFO`. Only `httpx` is touched; no other logger prints per-request lines at `INFO`. A failed request's `httpx` line is hidden too, but the failure still surfaces as the strategy's own warning or as an exception.
+- `LOG_LEVEL=DEBUG` brings the request lines back, for someone tracing calls. The check is an exact match on the upper-cased value; a numeric level such as `10` does not count.
 - `examples/README.md` notes `LOG_LEVEL` and this behaviour.
 
 Expected effect for the measured run: about 5,750 strategy log lines instead of 10,060.
@@ -18,7 +18,7 @@ No gateway code, REST or WebSocket contract, or `openapi.json` change. No provid
 
 - Changing what the strategies themselves log per order.
 - Changing the SDK's or `httpx`'s logging. The SDK is a separate package; an application chooses its own log levels.
-- The Node.js example.
+- Tests asserting logger levels. The change is verified by running an example.
 
 ## Capabilities
 
@@ -32,5 +32,5 @@ None. The examples are sample code, not part of the gateway's specified behaviou
 
 ## Impact
 
-- **Code:** `examples/python/ma_crossover/strategy.py` and `examples/python/rsi_momentum/strategy.py` (the logging set-up in `main`), their `test_strategy.py`, and `examples/README.md`.
+- **Code:** `examples/python/ma_crossover/strategy.py` and `examples/python/rsi_momentum/strategy.py` (the logging set-up in `main`), and `examples/README.md`.
 - **Downstream:** anything that builds images from these example directories picks the change up on its next build.
