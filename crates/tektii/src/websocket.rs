@@ -62,18 +62,31 @@ pub struct TektiiWebSocketProvider {
     ack_bridge: Arc<RwLock<Option<Arc<TektiiAckBridge>>>>,
     /// Cancellation token for graceful shutdown of background tasks.
     cancel_token: CancellationToken,
+    /// Owned by the binary; cloned into each ACK bridge, which cancels it
+    /// when the strategy acknowledges engine events without their ids.
+    idless_ack_token: CancellationToken,
 }
 
 impl TektiiWebSocketProvider {
     /// Create a new `TektiiWebSocketProvider`.
+    ///
+    /// `idless_ack_token` is handed to each ACK bridge the provider creates
+    /// and is cancelled if the strategy acknowledges engine events without
+    /// their ids; the caller ends the run on it.
     #[must_use]
-    pub fn new(ws_url: String, event_router: Arc<EventRouter>, platform: TradingPlatform) -> Self {
+    pub fn new(
+        ws_url: String,
+        event_router: Arc<EventRouter>,
+        platform: TradingPlatform,
+        idless_ack_token: CancellationToken,
+    ) -> Self {
         Self {
             ws_url,
             event_router,
             platform,
             ack_bridge: Arc::new(RwLock::new(None)),
             cancel_token: CancellationToken::new(),
+            idless_ack_token,
         }
     }
 
@@ -175,7 +188,7 @@ pub enum TektiiWsError {
 #[async_trait]
 impl WebSocketProvider for TektiiWebSocketProvider {
     async fn connect(&self, _config: ProviderConfig) -> Result<EventStream, WebSocketError> {
-        let (ack_bridge, engine_ack_rx) = TektiiAckBridge::create();
+        let (ack_bridge, engine_ack_rx) = TektiiAckBridge::create(self.idless_ack_token.clone());
 
         {
             let mut bridge_guard = self.ack_bridge.write().await;

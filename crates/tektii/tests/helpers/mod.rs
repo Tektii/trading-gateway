@@ -15,6 +15,7 @@ use tektii_gateway_tektii::{TektiiAdapter, TektiiCredentials, TektiiWebSocketPro
 use tektii_gateway_test_support::wiremock_helpers::merge_json;
 use tektii_protocol::websocket::ClientMessage;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 /// Create a `TektiiAdapter` pointed at a wiremock server.
 pub fn test_adapter(base_url: &str) -> TektiiAdapter {
@@ -138,8 +139,12 @@ pub fn create_ws_provider(
         TradingPlatform::Tektii,
     ));
 
-    let provider =
-        TektiiWebSocketProvider::new(ws_url.to_string(), event_router, TradingPlatform::Tektii);
+    let provider = TektiiWebSocketProvider::new(
+        ws_url.to_string(),
+        event_router,
+        TradingPlatform::Tektii,
+        CancellationToken::new(),
+    );
 
     (provider, rx)
 }

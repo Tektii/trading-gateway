@@ -27,9 +27,11 @@ On the Tektii provider, the gateway SHALL count an `EventAck` whose `events_proc
 
 Once a strategy has sent an `EventAck` naming the id of at least one engine event awaiting acknowledgement, the gateway SHALL NOT end the run for empty acknowledgements for the rest of that run, including after the strategy reconnects. An empty `EventAck` received before any engine event has been delivered SHALL NOT count toward the condition.
 
+Until a strategy has named an engine event, the gateway cannot tell an empty acknowledgement for a gateway-local event from one for an engine event. A strategy that, before naming any engine event, sends an empty acknowledgement after each of three separate engine deliveries meets the condition even if those acknowledgements were for gateway-local events.
+
 #### Scenario: Slow first event with gateway-local events
 
-- **WHEN** a strategy takes longer than three engine acknowledgement windows to handle its first engine event, answers gateway-local events with empty acknowledgements in the meantime, and then acknowledges the engine event by id
+- **WHEN** a strategy is slow to handle its first engine event, answers gateway-local events with empty acknowledgements in the meantime after fewer than three separate engine deliveries, and then acknowledges the engine event by id
 - **THEN** the gateway keeps running and releases the event to the engine
 
 #### Scenario: Empty acknowledgement before any engine event

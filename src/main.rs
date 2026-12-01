@@ -11,6 +11,7 @@
 
 use std::env;
 use std::net::SocketAddr;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +41,10 @@ use tektii_gateway_core::websocket::provider::WebSocketProvider;
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
 use tektii_gateway_core::websocket::server::ws_handler;
 
+/// Exit status when the strategy acknowledges engine events without their
+/// ids (BSD `sysexits` `EX_PROTOCOL`). Used for nothing else.
+const EXIT_IDLESS_ACKS: u8 = 76;
+
 /// Collected adapter info for deferred EventRouter registration.
 #[derive(Clone)]
 struct AdapterInfo {
@@ -50,7 +55,7 @@ struct AdapterInfo {
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let config = GatewayConfig::from_env()?;
 
     init_tracing("tektii-gateway", env!("CARGO_PKG_VERSION"));
@@ -132,8 +137,14 @@ async fn main() -> anyhow::Result<()> {
     // gateway can accept strategy connections before the upstream provider
     // (e.g., engine) is available. Critical for backtest mode where startup
     // order is: gateway → strategy → engine.
+    //
+    // `idless_ack_token` fires when the Tektii strategy acknowledges engine
+    // events without their ids; the gateway then ends the run with
+    // `EXIT_IDLESS_ACKS`. Other providers never cancel it.
+    let idless_ack_token = CancellationToken::new();
     {
         let config = config.clone();
+        let idless_ack_token = idless_ack_token.clone();
         let provider_registry = provider_registry.clone();
         let event_routers = event_routers_to_register.clone();
         #[cfg(feature = "mock")]
@@ -172,7 +183,13 @@ async fn main() -> anyhow::Result<()> {
             }
 
             info!("Provider connection task started");
-            connect_providers(&config, &provider_registry, &event_routers).await;
+            connect_providers(
+                &config,
+                &provider_registry,
+                &event_routers,
+                &idless_ack_token,
+            )
+            .await;
             info!("Provider connection task completed");
             let _ = mock_provider; // suppress unused warning
         });
@@ -248,7 +265,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(idless_ack_token.clone()))
     .await?;
 
     // Axum graceful shutdown already drained in-flight requests above.
@@ -262,7 +279,15 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
 
-    Ok(())
+    if idless_ack_token.is_cancelled() {
+        info!(
+            exit_status = EXIT_IDLESS_ACKS,
+            "Gateway stopped: strategy acknowledges engine events without event ids"
+        );
+        return Ok(ExitCode::from(EXIT_IDLESS_ACKS));
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Wire EventRouters into the ProviderRegistry and set up trailing stop handlers.
@@ -306,7 +331,8 @@ async fn wire_event_routers_and_trailing_stops(
     Ok(())
 }
 
-async fn shutdown_signal() {
+/// Resolve on SIGINT, SIGTERM, or `idless_ack_token` being cancelled.
+async fn shutdown_signal(idless_ack_token: CancellationToken) {
     let ctrl_c = tokio::signal::ctrl_c();
 
     #[cfg(unix)]
@@ -317,13 +343,19 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = ctrl_c => info!("Received SIGINT"),
             _ = terminate.recv() => info!("Received SIGTERM"),
+            () = idless_ack_token.cancelled() => {}
         }
     }
 
     #[cfg(not(unix))]
     {
-        ctrl_c.await.expect("failed to listen for ctrl-c");
-        info!("Received SIGINT");
+        tokio::select! {
+            res = ctrl_c => {
+                res.expect("failed to listen for ctrl-c");
+                info!("Received SIGINT");
+            }
+            () = idless_ack_token.cancelled() => {}
+        }
     }
 }
 
@@ -799,6 +831,7 @@ async fn connect_tektii(
     event_types: Vec<String>,
     provider_registry: &Arc<ProviderRegistry>,
     event_routers: &[AdapterInfo],
+    idless_ack_token: &CancellationToken,
 ) -> Result<(), String> {
     use tektii_gateway_core::websocket::provider::ProviderConfig;
     use tektii_gateway_tektii::TektiiWebSocketProvider;
@@ -817,7 +850,12 @@ async fn connect_tektii(
     // at startup against its instrument catalog and only emits events for the
     // resolved set. The provider declares `filters_events_upstream() = true`
     // so the registry rebroadcasts every event the engine sends.
-    let provider = Box::new(TektiiWebSocketProvider::new(ws_url, event_router, platform));
+    let provider = Box::new(TektiiWebSocketProvider::new(
+        ws_url,
+        event_router,
+        platform,
+        idless_ack_token.clone(),
+    ));
 
     let provider_config = ProviderConfig {
         platform,
@@ -900,6 +938,7 @@ async fn connect_providers(
     config: &GatewayConfig,
     provider_registry: &Arc<ProviderRegistry>,
     event_routers: &[AdapterInfo],
+    idless_ack_token: &CancellationToken,
 ) {
     let platforms: Vec<_> = config.platforms_used().into_iter().collect();
     info!(
@@ -950,6 +989,7 @@ async fn connect_providers(
                     event_types,
                     provider_registry,
                     event_routers,
+                    idless_ack_token,
                 )
                 .await
             }

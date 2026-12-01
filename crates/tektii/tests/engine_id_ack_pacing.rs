@@ -32,7 +32,7 @@ fn build_registry() -> Arc<ProviderRegistry> {
 
 #[tokio::test]
 async fn ack_releases_the_named_event_empty_ack_releases_none() {
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     let registry = build_registry();
     registry.set_tektii_ack_bridge(bridge.clone()).await;
 
@@ -80,7 +80,7 @@ async fn ack_releases_the_named_event_empty_ack_releases_none() {
 
 #[tokio::test]
 async fn ack_with_unknown_id_releases_nothing() {
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     let registry = build_registry();
     registry.set_tektii_ack_bridge(bridge.clone()).await;
 

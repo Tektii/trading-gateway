@@ -18,6 +18,7 @@ use tektii_gateway_tektii::ack_bridge::TektiiAckBridge;
 use tektii_gateway_test_support::harness::{StrategyClient, spawn_test_gateway};
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::test_quote;
+use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -50,7 +51,7 @@ fn event_ack(events_processed: &[&str]) -> serde_json::Value {
 #[tokio::test]
 async fn echoed_id_acked_by_strategy_releases_the_engine_fifo() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
@@ -91,7 +92,7 @@ async fn echoed_id_acked_by_strategy_releases_the_engine_fifo() {
 #[tokio::test]
 async fn ack_releases_the_exact_echoed_id_not_the_queue_head() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
@@ -133,7 +134,7 @@ async fn ack_releases_the_exact_echoed_id_not_the_queue_head() {
 #[tokio::test]
 async fn ack_for_a_delivered_event_releases_it_past_an_undelivered_head() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
@@ -175,7 +176,7 @@ async fn ack_for_a_delivered_event_releases_it_past_an_undelivered_head() {
 #[tokio::test]
 async fn ack_with_unknown_id_releases_nothing() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
@@ -210,7 +211,7 @@ async fn ack_with_unknown_id_releases_nothing() {
 #[tokio::test]
 async fn single_ack_frame_naming_multiple_ids_releases_all_of_them() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
@@ -248,7 +249,7 @@ async fn single_ack_frame_naming_multiple_ids_releases_all_of_them() {
 #[tokio::test]
 async fn duplicate_ack_for_the_same_id_releases_once() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
@@ -287,7 +288,7 @@ async fn duplicate_ack_for_the_same_id_releases_once() {
 #[tokio::test]
 async fn empty_strategy_ack_does_not_release_the_engine_fifo() {
     let gw = spawn_test_gateway(MockTradingAdapter::new(TradingPlatform::AlpacaPaper)).await;
-    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create();
+    let (bridge, mut engine_ack_rx) = TektiiAckBridge::create(CancellationToken::new());
     gw.state
         .provider_registry()
         .set_tektii_ack_bridge(bridge.clone())
