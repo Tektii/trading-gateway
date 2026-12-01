@@ -47,7 +47,8 @@ python strategy.py
 
 The SDK reads `TRADING_GATEWAY_URL` (default `http://localhost:8080`) and
 `TRADING_GATEWAY_API_KEY` from the environment, so pointing at a remote gateway is
-a one-line change.
+a one-line change. The templates read `LOG_LEVEL` (default `INFO`); HTTP request
+lines are hidden unless it is `DEBUG`.
 
 ## Running the tests
 

@@ -426,6 +426,9 @@ async def main() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # httpx logs every request at INFO; keep those lines for LOG_LEVEL=DEBUG only.
+    if os.environ.get("LOG_LEVEL", "INFO").upper() != "DEBUG":
+        logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = Config.from_env()
 
     loop = asyncio.get_running_loop()
