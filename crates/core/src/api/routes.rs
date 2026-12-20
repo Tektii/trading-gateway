@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, Query, State},
     response::IntoResponse,
 };
-use tracing::{error, info, instrument};
+use tracing::{debug, error, info, instrument};
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -141,7 +141,7 @@ pub async fn submit_order(
     state.correlation_store().store(&handle.id, &correlation_id);
     handle.correlation_id = Some(correlation_id);
 
-    info!(
+    debug!(
         correlation_id = handle.correlation_id.as_deref().unwrap_or(""),
         order_id = %handle.id,
         symbol = %request.symbol,

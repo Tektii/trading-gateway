@@ -355,7 +355,7 @@ All configuration is via environment variables. See [`.env.example`](.env.exampl
 | `GATEWAY_PORT` | `8080` | Listen port (REST + WebSocket) |
 | `GATEWAY_API_KEY` | *(unset)* | API key for authentication (see [Security](#security-and-authentication)) |
 | `ENABLE_SWAGGER` | `false` | Enable Swagger UI at `/swagger-ui` |
-| `RUST_LOG` | `info` | Log level filter ([`tracing-subscriber`](https://docs.rs/tracing-subscriber) syntax) |
+| `RUST_LOG` | `info` | Log level filter ([`tracing-subscriber`](https://docs.rs/tracing-subscriber) syntax). Successful order submissions log at `debug`; set `RUST_LOG=info,tektii_gateway_core::api::routes=debug` to show them |
 
 Prometheus metrics are served at `/metrics` on the same port as the REST API.
 

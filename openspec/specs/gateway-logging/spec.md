@@ -1,7 +1,7 @@
 # gateway-logging Specification
 
 ## Purpose
-States what the gateway logs at its default level on the event-acknowledgement path, so gateway log volume does not grow with the number of events a strategy acknowledges.
+States what the gateway logs at its default level on its hot paths, event acknowledgement and order submission, so gateway log volume grows with neither the number of events a strategy acknowledges nor the number of orders it submits.
 
 ## Requirements
 
