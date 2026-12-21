@@ -47,6 +47,24 @@ def _config(
     )
 
 
+def _mock_capabilities(respx_mock: respx.MockRouter) -> None:
+    """Mock ``GET /v1/capabilities``. The SDK fetches it once per client before
+    the first order to check the provider supports the order type, so every
+    test that expects a ``POST /v1/orders`` needs it.
+    """
+    respx_mock.get("/v1/capabilities").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "features": [],
+                "position_mode": "HEDGING",
+                "supported_asset_classes": ["CRYPTO"],
+                "supported_order_types": ["MARKET"],
+            },
+        )
+    )
+
+
 def _account(equity: str = "90000") -> dict:
     """A minimal /v1/account payload. ``quantity_for_notional`` reads ``equity``
     to size by fraction; the other fields just satisfy the model.
@@ -175,6 +193,7 @@ async def test_trades_on_subscribed_symbol_without_config(
     respx_mock.get("/v1/account").mock(
         return_value=httpx.Response(200, json=_account())
     )
+    _mock_capabilities(respx_mock)
     route = respx_mock.post("/v1/orders").mock(
         return_value=httpx.Response(201, json={"id": "ord_1", "status": "PENDING"}),
     )
@@ -215,6 +234,7 @@ async def test_golden_cross_sizes_by_equity_fraction(
     respx_mock.get("/v1/account").mock(
         return_value=httpx.Response(200, json=_account(equity="90000"))
     )
+    _mock_capabilities(respx_mock)
     route = respx_mock.post("/v1/orders").mock(
         return_value=httpx.Response(201, json={"id": "ord_1", "status": "PENDING"})
     )
@@ -258,6 +278,7 @@ async def test_exit_sells_entered_quantity_not_recomputed(
     respx_mock.get("/v1/account").mock(
         return_value=httpx.Response(200, json=_account(equity="90000"))
     )
+    _mock_capabilities(respx_mock)
     route = respx_mock.post("/v1/orders").mock(
         return_value=httpx.Response(201, json={"id": "ord_1", "status": "PENDING"}),
     )
@@ -313,6 +334,7 @@ async def test_entry_reject_keeps_flat(respx_mock: respx.MockRouter) -> None:
     respx_mock.get("/v1/account").mock(
         return_value=httpx.Response(200, json=_account())
     )
+    _mock_capabilities(respx_mock)
     respx_mock.post("/v1/orders").mock(
         return_value=httpx.Response(
             422, json={"code": "ORDER_REJECTED", "message": "insufficient margin"}
@@ -335,6 +357,7 @@ async def test_exit_reject_keeps_long(respx_mock: respx.MockRouter) -> None:
     we are still in the market, so the strategy stays LONG, keeps the stored
     quantity, and can retry the exit on a later bar.
     """
+    _mock_capabilities(respx_mock)
     respx_mock.post("/v1/orders").mock(
         return_value=httpx.Response(
             422, json={"code": "ORDER_REJECTED", "message": "market closed"}
@@ -450,6 +473,7 @@ async def test_warmup_fires_signal_on_first_live_bar(respx_mock: respx.MockRoute
     respx_mock.get("/v1/account").mock(
         return_value=httpx.Response(200, json=_account())
     )
+    _mock_capabilities(respx_mock)
     orders_route = respx_mock.post("/v1/orders").mock(
         return_value=httpx.Response(201, json={"id": "ord_1", "status": "PENDING"}),
     )
