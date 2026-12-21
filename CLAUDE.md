@@ -56,21 +56,13 @@ Rust workspace monorepo. Root binary (`src/main.rs`) wires everything together. 
 
 All traffic on port `8080`: REST API, WebSocket (`/v1/ws`), and Prometheus metrics (`/metrics`).
 
-## Specs and Change Management
+## How changes ship
 
-Work is specced with [OpenSpec](https://github.com/Fission-AI/OpenSpec) in `openspec/`, committed in full:
+Every code change ships as a branch and a pull request, never a commit to `main`. Name the branch `<type>/<short-slug>` with a Conventional Commits type. Documentation-only edits — `CLAUDE.md`, other Markdown — need no branch and are committed directly to `main`. An agent session may work in its own checkout with `claude --worktree <name>`. Once the pull request is open, work Copilot's review with the `pr-review` skill (`.claude/skills/pr-review/`), then stop — never merge, never enable auto-merge.
 
-- `openspec/specs/` — living specs, the source of truth for current behaviour
-- `openspec/changes/` — in-flight proposals (proposal, design, delta specs, tasks); archived to `openspec/changes/archive/` once merged
-- `openspec/config.yaml` — project context and artifact rules
+State the what and the why in the pull request description: there is no separate spec to carry them. Regenerate the OpenAPI spec (`cargo run --bin openapi-export > openapi.json`) when a `ToSchema` type, its doc comments, or a handler changes.
 
-Run `openspec init --tools claude` once to generate the local `/opsx:*` commands and skills (git-ignored). A change's artifacts are committed straight to `main` when proposed or revised; its code follows in a pull request.
-
-Every code change ships as a branch and a pull request, never a commit to `main`. Documentation-only edits — OpenSpec artifacts, `CLAUDE.md`, other Markdown — need no branch and are committed directly to `main`. An agent session may work in its own checkout with `claude --worktree <change-id>`. Once the pull request is open, work Copilot's review with the `pr-review` skill (`.claude/skills/pr-review/`), then stop — never merge, never enable auto-merge.
-
-Always run `/opsx:verify` before archiving; never fold it into apply.
-
-**This repo is public.** Everything under `openspec/` must stand on its own — no private ticket ids, internal links, or commercial context.
+**This repo is public.** Code, commits and pull requests must stand on their own — no private ticket ids, internal links, or commercial context.
 
 ## Conventions
 
@@ -82,6 +74,7 @@ Always run `/opsx:verify` before archiving; never fold it into apply.
 - Structured logging with `tracing` — NEVER `println!`
 - `thiserror` for error types, `anyhow` only at the binary boundary
 - Env-var-only configuration (no config files)
+- Event-driven — strategies consume the WebSocket stream; REST reads are for reconnect reconciliation, never a polling loop
 - `wiremock` for mocking broker HTTP APIs in tests
 - `cargo-nextest` as test runner — NEVER `cargo test`
 - Integration tests live in `tests/` at workspace root; per-adapter tests in `crates/{adapter}/tests/`
