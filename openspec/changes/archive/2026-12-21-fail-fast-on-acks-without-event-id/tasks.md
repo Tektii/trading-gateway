@@ -25,4 +25,4 @@
 
 ## 5. Ship
 
-- [ ] 5.1 Open the pull request and work Copilot's review through the `pr-review` skill. Verify every thread is resolved and the pull request is ready to merge; do not merge.
+- [x] 5.1 Open the pull request and work Copilot's review through the `pr-review` skill. Verify every thread is resolved and the pull request is ready to merge; do not merge.
