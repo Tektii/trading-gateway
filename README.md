@@ -569,7 +569,7 @@ Event acknowledgment is **required** in simulation mode (it controls time progre
 
 With the Tektii provider, every engine event frame carries an `event_id`, and an `event_ack` must list the `event_id` of each engine event it acknowledges. An empty `events_processed` is for gateway-local events only (connection, data freshness, errors, rate limits) and releases nothing to the engine.
 
-**Exit status `76`:** if a strategy answers three separately delivered engine events with an empty `events_processed` and has never named an engine event's `event_id`, the gateway logs an ERROR naming the cause and exits with status `76` (`EX_PROTOCOL`). The strategy is using a client that does not echo `event_id`; rebuild it on one that does. The gateway uses status `76` for nothing else.
+**Exit status `76`:** if a strategy answers three separately delivered engine events with an empty `events_processed` and has never named an engine event's `event_id`, the gateway logs an ERROR naming the cause and exits with status `76` (`EX_PROTOCOL`). On this path the gateway exits at once, so the strategy's connection ends without a `disconnecting` event. The strategy is using a client that does not echo `event_id`; rebuild it on one that does. The gateway uses status `76` for nothing else.
 
 ## Security and Authentication
 
