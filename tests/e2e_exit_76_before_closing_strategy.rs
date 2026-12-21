@@ -8,7 +8,7 @@
 //! container to exit then sees the gateway's status, not the strategy's.
 //!
 //! A stop by SIGTERM keeps the graceful sequence: the strategy is told
-//! `disconnecting`, then the gateway exits `0`.
+//! `disconnecting`, then receives a close frame, then the gateway exits `0`.
 
 #![cfg(feature = "tektii")]
 
@@ -353,13 +353,20 @@ async fn sigterm_keeps_graceful_shutdown() {
         Some(0),
         "SIGTERM must exit 0; status {status:?}\n--- output ---\n{output}"
     );
-    // Only `disconnecting` is asserted, not the close frame that follows it:
-    // the close frame is queued for the connection's writer, but nothing
-    // awaits its write before the process ends, so today it is not
-    // guaranteed to reach the strategy.
+    let disconnecting_at = strategy.disconnecting_at();
     assert!(
-        strategy.disconnecting_at().is_some(),
+        disconnecting_at.is_some(),
         "strategy must be told `disconnecting`; frames: {:?}",
+        strategy.texts
+    );
+    // The close frame is written by the connection's writer task; shutdown
+    // waits for that write (bounded) so the process cannot end with it still
+    // queued.
+    let close_at = strategy.close_at;
+    assert!(
+        close_at.is_some_and(|close| close > disconnecting_at.unwrap_or(usize::MAX)),
+        "strategy must receive a close frame after `disconnecting`; close at {close_at:?}, \
+         frames: {:?}\n--- output ---\n{output}",
         strategy.texts
     );
 }

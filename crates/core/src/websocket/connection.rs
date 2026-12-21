@@ -200,8 +200,11 @@ impl WsConnectionManager {
 
     /// Broadcast a graceful shutdown to all connected strategies.
     ///
-    /// Sends a `Disconnecting` event, waits briefly for TCP delivery,
-    /// then sends a WebSocket close frame (1001 Going Away).
+    /// Sends a `Disconnecting` event, waits briefly for TCP delivery, then
+    /// sends a WebSocket close frame (1001 Going Away) and waits, for at most
+    /// one second, until every connection's writer has written it
+    /// or the connection is gone. Without that wait the process can end with
+    /// the close frame still queued.
     pub async fn broadcast_shutdown(&self) {
         use super::messages::ConnectionEventType;
         use chrono::Utc;
@@ -231,8 +234,33 @@ impl WsConnectionManager {
             reason: "Gateway shutting down".to_string(),
         })
         .await;
+
+        // A connection's writer drops its receiver once it has written the
+        // close frame, or when the connection ends, which resolves `closed()`.
+        let senders: Vec<_> = self
+            .connections
+            .read()
+            .await
+            .values()
+            .map(|conn| conn.sender.clone())
+            .collect();
+        let written = futures_util::future::join_all(senders.iter().map(mpsc::Sender::closed));
+        if tokio::time::timeout(CLOSE_WRITE_TIMEOUT, written)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_ms = CLOSE_WRITE_TIMEOUT.as_millis(),
+                "Close frame not written to every strategy before the timeout"
+            );
+        }
     }
 }
+
+/// Upper bound on how long [`WsConnectionManager::broadcast_shutdown`] waits
+/// for close frames to be written, so a slow or dead client cannot hold up
+/// shutdown.
+const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Default for WsConnectionManager {
     fn default() -> Self {
@@ -257,7 +285,7 @@ mod tests {
         (conn, rx)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn broadcast_shutdown_sends_disconnecting_then_close() {
         let mgr = WsConnectionManager::new();
 
@@ -287,6 +315,54 @@ mod tests {
                 "expected Close 1001, got {msg2:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_shutdown_waits_for_close_frame_to_be_written() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mgr = WsConnectionManager::new();
+        let (conn, mut rx) = test_connection("127.0.0.1:1003");
+        mgr.add_connection(conn).await;
+
+        // Stand-in for the connection's writer: it takes a while to write the
+        // close frame, then drops its receiver as the real writer does.
+        let written = Arc::new(AtomicBool::new(false));
+        let writer_written = written.clone();
+        let writer = tokio::spawn(async move {
+            while let Some((msg, _)) = rx.recv().await {
+                if matches!(msg, WsMessage::Close { .. }) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    writer_written.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
+        mgr.broadcast_shutdown().await;
+
+        assert!(
+            written.load(Ordering::SeqCst),
+            "broadcast_shutdown returned before the close frame was written"
+        );
+        writer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_shutdown_is_bounded_when_close_is_never_written() {
+        let mgr = WsConnectionManager::new();
+        // The receiver is held and never read: a writer that never finishes.
+        let (conn, _rx) = test_connection("127.0.0.1:1004");
+        mgr.add_connection(conn).await;
+
+        let started = tokio::time::Instant::now();
+        mgr.broadcast_shutdown().await;
+
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(500) + CLOSE_WRITE_TIMEOUT,
+            "broadcast_shutdown must give up after the close-write timeout"
+        );
     }
 
     #[tokio::test]
