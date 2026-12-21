@@ -261,12 +261,29 @@ async fn main() -> anyhow::Result<ExitCode> {
 
     info!("Gateway ready — serving on {}", addr);
 
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(idless_ack_token.clone()))
-    .await?;
+    .with_graceful_shutdown(shutdown_signal());
+
+    tokio::select! {
+        result = server => result?,
+        () = idless_ack_token.cancelled() => {
+            info!(
+                exit_status = EXIT_IDLESS_ACKS,
+                "Gateway stopped: strategy acknowledges engine events without event ids"
+            );
+            // The graceful sequence is skipped on purpose: the process must
+            // end before the strategy or the engine learns the run is over,
+            // so an orchestrator that records the first container to exit
+            // sees this status. Both sockets close because the process ends.
+            // Nothing here runs destructors: anything that needs a flush at
+            // exit (a buffered log writer, a pushed metric) must be handled
+            // on this path before the call.
+            std::process::exit(i32::from(EXIT_IDLESS_ACKS));
+        }
+    }
 
     // Axum graceful shutdown already drained in-flight requests above.
     tektii_gateway_core::shutdown::run_shutdown_sequence(
@@ -278,14 +295,6 @@ async fn main() -> anyhow::Result<ExitCode> {
         &cancel_token,
     )
     .await;
-
-    if idless_ack_token.is_cancelled() {
-        info!(
-            exit_status = EXIT_IDLESS_ACKS,
-            "Gateway stopped: strategy acknowledges engine events without event ids"
-        );
-        return Ok(ExitCode::from(EXIT_IDLESS_ACKS));
-    }
 
     Ok(ExitCode::SUCCESS)
 }
@@ -331,8 +340,8 @@ async fn wire_event_routers_and_trailing_stops(
     Ok(())
 }
 
-/// Resolve on SIGINT, SIGTERM, or `idless_ack_token` being cancelled.
-async fn shutdown_signal(idless_ack_token: CancellationToken) {
+/// Resolve on SIGINT or SIGTERM.
+async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
 
     #[cfg(unix)]
@@ -343,19 +352,13 @@ async fn shutdown_signal(idless_ack_token: CancellationToken) {
         tokio::select! {
             _ = ctrl_c => info!("Received SIGINT"),
             _ = terminate.recv() => info!("Received SIGTERM"),
-            () = idless_ack_token.cancelled() => {}
         }
     }
 
     #[cfg(not(unix))]
     {
-        tokio::select! {
-            res = ctrl_c => {
-                res.expect("failed to listen for ctrl-c");
-                info!("Received SIGINT");
-            }
-            () = idless_ack_token.cancelled() => {}
-        }
+        ctrl_c.await.expect("failed to listen for ctrl-c");
+        info!("Received SIGINT");
     }
 }
 
