@@ -15,6 +15,10 @@
 - Tests deleted, ignored or loosened: <!-- name each one and why, or "none" -->
 - Not checked: <!-- what you did not verify -->
 
+## Risk
+
+<!-- What is the worst that happens if this is wrong, and who notices? Name the tier from REVIEW.md. -->
+
 ## Broker impact
 
 <!-- Which adapters does this affect? All / specific / none -->

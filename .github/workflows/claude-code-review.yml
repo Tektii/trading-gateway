@@ -1,0 +1,171 @@
+name: Claude Code Review
+
+# Claude reviews a pull request when it opens (or leaves draft, or is reopened),
+# then reviews each later push: only what changed since the last review, for at
+# most three rounds. Findings are inline comments; every round also posts one
+# summary comment. It never approves.
+#
+# Green means a review of this exact commit was posted. Anything else is red:
+# Claude failed, returned no summary, or claimed findings it did not post; the
+# round limit is reached; or the pull request edits this file, which makes the
+# action refuse to run. Closing and reopening starts again at round one.
+#
+# One Claude session does the whole review. The official code-review plugin fans
+# out to subagents, and the action ends the run at the first result message,
+# before background subagents report back
+# (https://github.com/anthropics/claude-code-action/issues/1499), so that review
+# passed without reviewing anything. Agent is left out of --tools for that reason.
+#
+# Authenticates with a Claude subscription token (`claude setup-token`) stored
+# as the CLAUDE_CODE_OAUTH_TOKEN repository or organization secret. Inline comments go through
+# the Claude GitHub App, which must be installed on this repository.
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, synchronize]
+
+concurrency:
+  group: claude-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  PR: ${{ github.event.pull_request.number }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  BASE_REF: ${{ github.event.pull_request.base.ref }}
+  MAX_ROUNDS: 3
+  CONTEXT: claude-review-context
+
+jobs:
+  review:
+    # Skipped: drafts, generated release-please pull requests, and pull requests
+    # from forks or Dependabot, which GitHub runs without the token secret.
+    if: >-
+      ${{ !github.event.pull_request.draft
+      && !startsWith(github.head_ref, 'release-please--')
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write # the summary comment
+      issues: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # Everything Claude reads, as files, so it needs no GitHub access and no
+      # part of a large diff is lost to a truncated command output.
+      - name: Gather context
+        id: context
+        env:
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          mkdir "$CONTEXT"
+          base=$(git merge-base "origin/$BASE_REF" "$HEAD_SHA")
+
+          # The last review, from the marker the final step puts in its comment.
+          marker=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body' \
+            | sed -nE 's/^<!-- claude-review sha=([0-9a-f]{40}) round=([0-9]+) -->$/\1 \2/p' | tail -n 1)
+          read -r last_sha last_round <<<"${marker:-none 0}"
+
+          round=1
+          since=$base
+          if [ "$ACTION" = synchronize ] && [ "$last_round" -gt 0 ]; then
+            round=$((last_round + 1))
+            # Review it all again when the last reviewed commit is gone (a rebase)
+            # or main was merged in since, which would put main's changes here.
+            if git merge-base --is-ancestor "$last_sha" "$HEAD_SHA" 2>/dev/null \
+              && [ -z "$(git rev-list --merges "$last_sha..$HEAD_SHA")" ]; then
+              since=$last_sha
+            fi
+          fi
+          if [ "$round" -gt "$MAX_ROUNDS" ]; then
+            echo "::error::$MAX_ROUNDS review rounds are used up, so $HEAD_SHA is not reviewed. Rethink the approach, or close and reopen the pull request for a fresh review."
+            exit 1
+          fi
+          echo "round=$round" >> "$GITHUB_OUTPUT"
+
+          # The rules come from the base branch: a pull request cannot relax its
+          # own review. The fallback is for the pull request that adds them.
+          for f in .github/claude-review-prompt.md REVIEW.md; do
+            git show "origin/$BASE_REF:$f" > "$CONTEXT/$(basename "$f")" 2>/dev/null \
+              || cp "$f" "$CONTEXT/"
+          done
+
+          gh pr view "$PR" --repo "$REPO" --json title,body \
+            --jq '"# \(.title)\n\n\(.body)"' > "$CONTEXT/description.md"
+          git log --reverse --format='%h %s%n%b' "$base..$HEAD_SHA" > "$CONTEXT/commits.txt"
+          git diff --stat=200 "$since" "$HEAD_SHA" > "$CONTEXT/files.txt"
+          git diff "$since" "$HEAD_SHA" > "$CONTEXT/review.diff"
+          git diff "$base" "$HEAD_SHA" > "$CONTEXT/whole-pull-request.diff"
+          # shellcheck disable=SC2016 # GraphQL variables, not shell ones
+          gh api graphql -F n="$PR" -f owner="${REPO%/*}" -f name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!, $n: Int!) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+                reviewThreads(first: 100) { nodes {
+                  isResolved path line
+                  comments(first: 20) { nodes { author { login } body } }
+                } }
+              } }
+            }' --jq '.data.repository.pullRequest.reviewThreads.nodes' > "$CONTEXT/threads.json"
+
+          # Comments an earlier, failed run already posted on this commit.
+          before=$(gh api --paginate "repos/$REPO/pulls/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "claude[bot]" and .in_reply_to_id == null) | .original_commit_id' \
+            | grep -c "$HEAD_SHA" || true)
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+
+      - name: Review
+        id: claude
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            Review round ${{ steps.context.outputs.round }} of pull request #${{ github.event.pull_request.number }}.
+            Read ${{ env.CONTEXT }}/claude-review-prompt.md first and follow it.
+          settings: '{"env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}'
+          # Naming the inline-comment tool is what makes the action start its server.
+          # Project settings stay out: .claude/settings.json may allow commands that
+          # would run the pull request's code beside our tokens.
+          claude_args: |
+            --model claude-opus-5-6
+            --effort high
+            --setting-sources user
+            --tools "Read,Grep,Glob,Bash"
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*),Bash(git grep:*),mcp__github_inline_comment__create_inline_comment"
+            --disallowedTools "Bash(gh:*),Bash(git push:*),Bash(git commit:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["risk","findings","summary"],"properties":{"risk":{"enum":["low","medium","high"]},"findings":{"type":"integer","minimum":0},"summary":{"type":"string","minLength":1}}}'
+
+      - name: Post the summary
+        env:
+          OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          ROUND: ${{ steps.context.outputs.round }}
+          BEFORE: ${{ steps.context.outputs.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OUTPUT" ]; then
+            echo "::error::Claude did not review $HEAD_SHA. If this pull request edits claude-code-review.yml, the action refuses to run: review it locally."
+            exit 1
+          fi
+          claimed=$(jq -r .findings <<<"$OUTPUT")
+          posted=$(gh api --paginate "repos/$REPO/pulls/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "claude[bot]" and .in_reply_to_id == null) | .original_commit_id' \
+            | grep -c "$HEAD_SHA" || true)
+          if [ "$((posted - BEFORE))" -lt "$claimed" ]; then
+            echo "::error::Claude reported $claimed findings but posted $((posted - BEFORE))."
+            exit 1
+          fi
+          {
+            jq -r --arg round "$ROUND" --arg max "$MAX_ROUNDS" --arg sha "${HEAD_SHA:0:8}" --argjson posted "$posted" \
+              '"## Claude review: \($posted) finding\(if $posted == 1 then "" else "s" end), \(.risk) risk\n\nRound \($round) of \($max), at \($sha).\n\n\(.summary)\n"' <<<"$OUTPUT"
+            echo "<!-- claude-review sha=$HEAD_SHA round=$ROUND -->"
+          } > "$RUNNER_TEMP/summary.md"
+          gh pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/summary.md"

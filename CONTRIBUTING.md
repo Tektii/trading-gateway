@@ -92,6 +92,8 @@ The `CI gate` check must pass before a PR can merge. It passes only if every job
 
 `Advisories` (`cargo deny check advisories`) also runs. It does not block a merge, because a newly published advisory can fail it on a PR that changed no dependency.
 
+Claude reviews PRs opened from a branch of this repository, following [`REVIEW.md`](REVIEW.md). It does not review PRs from forks or Dependabot, because GitHub withholds the secret it needs; the skipped check does not block a merge.
+
 ## License
 
 By submitting a pull request, you agree that your contribution is licensed under the [Elastic License 2.0](LICENSE).
