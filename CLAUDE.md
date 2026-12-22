@@ -68,7 +68,7 @@ Every code change ships as a branch and a pull request, never a commit to `main`
 
 State the what and the why in the pull request description: there is no separate spec to carry them. Give the evidence too: each command run and its result, each new dependency by name, and every test deleted, ignored or loosened, with the reason. Regenerate the OpenAPI spec (`cargo run --bin openapi-export > openapi.json`) when a `ToSchema` type, its doc comments, or a handler changes.
 
-**After merge**, `main` publishes `ghcr.io/tektii/gateway:latest` and an immutable `sha-<short>` tag. When checking a merged change, report the commit, what was exercised and when, the output, and what was not checked. To roll back, run the earlier `sha-<short>` image and revert the commit on `main`; without the revert, the next build ships it again.
+**After merge**, `main` publishes `ghcr.io/tektii/gateway:latest` and an immutable `sha-<short>` tag. The build takes about 20 minutes and a later push to `main`, even a documentation one, cancels it, so an overtaken commit has no image of its own. When checking a merged change, report the commit, what was exercised and when, the output, and what was not checked. To roll back, run the earlier `sha-<short>` image and revert the commit on `main`; without the revert, the next build ships it again.
 
 **This repo is public.** Code, commits and pull requests must stand on their own — no private ticket ids, internal links, or commercial context.
 
