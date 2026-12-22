@@ -55,7 +55,21 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@572ee043ae7f008d28dd5c077f14ae9e27de2edd # cargo-deny
-      - run: cargo deny check
+      - run: cargo deny check bans licenses sources
+
+  # Not in the gate: a newly published advisory fails this on pull requests that
+  # changed no dependency. It still runs, so a red result is there to be read.
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@572ee043ae7f008d28dd5c077f14ae9e27de2edd # cargo-deny
+      - run: cargo deny check advisories
 
   features:
     name: "Features (${{ matrix.features }})"
@@ -78,3 +92,20 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace ${{ matrix.features }}
+
+  # The one check from this workflow that the ruleset on `main` requires.
+  ci-gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, test, deny, features]
+    # always(): without it a failed job would skip this one, and a skipped
+    # required check counts as passed.
+    if: always() && github.event_name == 'pull_request'
+    permissions: {}
+    steps:
+      - name: Fail unless every check succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null
