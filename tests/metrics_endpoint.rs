@@ -77,7 +77,9 @@ async fn metrics_recorded_through_event_router() {
         status: OrderStatus::Cancelled,
         ..test_order()
     };
-    router.handle_order_cancelled(&cancelled_order).await;
+    router
+        .handle_order_event(OrderEventType::OrderCancelled, &cancelled_order, None)
+        .await;
 
     let output = handle.render();
     assert!(

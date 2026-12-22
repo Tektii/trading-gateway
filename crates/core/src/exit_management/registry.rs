@@ -13,6 +13,10 @@ use tracing::info;
 use super::ExitHandler;
 use crate::models::TradingPlatform;
 
+/// How often old entries are swept. The TTL is configured in whole hours, so an
+/// entry outlives it by at most one hour; the sweep is a cheap in-memory scan.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
 /// Registry for per-adapter `ExitHandler` instances.
 ///
 /// This allows services like `ReconciliationService` to iterate over all
@@ -85,11 +89,14 @@ impl ExitHandlerRegistry {
 
     /// Spawn cleanup tasks for all registered handlers.
     ///
+    /// Every [`SWEEP_INTERVAL`] each task drops the entries older than `entry_ttl`
+    /// that may expire.
+    ///
     /// Returns a vector of join handles for the spawned tasks.
     pub fn spawn_cleanup_tasks(
         &self,
         cancel_token: &CancellationToken,
-        interval: Duration,
+        entry_ttl: Duration,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         self.handlers
             .iter()
@@ -105,8 +112,8 @@ impl ExitHandlerRegistry {
                                 info!(?platform, "ExitHandler cleanup task cancelled");
                                 break;
                             }
-                            () = tokio::time::sleep(interval) => {
-                                let expired = handler.cleanup_expired_entries();
+                            () = tokio::time::sleep(SWEEP_INTERVAL) => {
+                                let expired = handler.cleanup_expired_entries(entry_ttl).await;
                                 if expired > 0 {
                                     info!(?platform, expired, "Cleaned up expired exit entries");
                                 }

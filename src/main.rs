@@ -195,8 +195,8 @@ async fn main() -> anyhow::Result<ExitCode> {
         });
     }
 
-    let ttl_duration = Duration::from_secs(config.sl_tp_ttl_hours * 3600);
-    let _cleanup_handles = exit_handler_registry.spawn_cleanup_tasks(&cancel_token, ttl_duration);
+    let entry_ttl = Duration::from_secs(config.sl_tp_ttl_hours * 3600);
+    let _cleanup_handles = exit_handler_registry.spawn_cleanup_tasks(&cancel_token, entry_ttl);
 
     tektii_gateway_core::shutdown::read_exit_state_on_startup(&config.exit_state_file).await;
 

@@ -76,7 +76,8 @@ pub struct GatewayConfig {
     pub host: String,
     /// Listen port (env: `GATEWAY_PORT`, default `8080`).
     pub port: u16,
-    /// TTL in hours for SL/TP exit orders (env: `SL_TP_TTL_HOURS`, default `24`).
+    /// Hours to remember finished SL/TP exit entries (env: `SL_TP_TTL_HOURS`, default `24`).
+    /// Entries still waiting for a fill or live at the broker never expire.
     pub sl_tp_ttl_hours: u64,
     /// Static subscriptions for WebSocket provider streams (env: `SUBSCRIPTIONS`, default `[]`).
     pub subscriptions: Vec<InstrumentSubscription>,

@@ -8,7 +8,7 @@
 //! - `CancelExitResult` (struct): Simplified result for the `ExitHandling` trait.
 //! - `CancelExitResultInternal` (enum): Full internal result with state details.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -106,7 +106,6 @@ impl ActualOrder {
     }
 
     /// Returns true if this order is in a terminal state.
-    #[allow(dead_code)]
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(
@@ -227,6 +226,28 @@ impl ExitEntryStatus {
             | Self::Placed { actual_orders }
             | Self::Failed { actual_orders, .. } => actual_orders,
             Self::Pending | Self::Cancelled { .. } | Self::Expired { .. } => &[],
+        }
+    }
+
+    /// When the entry finished, or `None` while it still matters.
+    ///
+    /// It matters while it waits for its primary order to fill or while an order may
+    /// be live at the provider; an order whose state is uncertain counts as live.
+    /// Only finished entries may be forgotten by the age-based sweep.
+    #[must_use]
+    pub fn finished_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Pending | Self::PartiallyTriggered { .. } | Self::Placed { .. } => None,
+            Self::Failed {
+                failed_at,
+                actual_orders,
+                ..
+            } => actual_orders
+                .iter()
+                .all(ActualOrder::is_terminal)
+                .then_some(*failed_at),
+            Self::Cancelled { cancelled_at, .. } => Some(*cancelled_at),
+            Self::Expired { expired_at } => Some(*expired_at),
         }
     }
 }
@@ -467,8 +488,6 @@ pub struct ExitEntry {
     pub original_quantity: Decimal,
     /// Current status of this pending entry.
     pub status: ExitEntryStatus,
-    /// When this entry was created (monotonic, for TTL cleanup).
-    pub created_at: Instant,
     /// When this entry was created (wall-clock, for audit trail).
     pub created_at_utc: DateTime<Utc>,
     /// When the status was last updated.
@@ -498,7 +517,6 @@ impl std::fmt::Debug for ExitEntry {
             .field("quantity", &self.quantity)
             .field("original_quantity", &self.original_quantity)
             .field("status", &self.status)
-            .field("created_at", &self.created_at)
             .field("created_at_utc", &self.created_at_utc)
             .field("updated_at", &self.updated_at)
             .field("platform", &self.platform)
@@ -529,7 +547,6 @@ impl ExitEntry {
             quantity: params.quantity,
             original_quantity: params.quantity,
             status: ExitEntryStatus::Pending,
-            created_at: Instant::now(),
             created_at_utc: now_utc,
             updated_at: None,
             platform: params.platform,
@@ -648,8 +665,6 @@ pub struct ExitBackupRegistration {
 pub struct ExitHandlerConfig {
     /// Maximum pending entries before rejecting new registrations.
     pub max_pending_entries: usize,
-    /// TTL for pending entries (cleanup stale entries).
-    pub entry_ttl: Duration,
     /// Circuit breaker failure threshold.
     pub circuit_breaker_threshold: usize,
     /// Circuit breaker failure window.
@@ -664,7 +679,6 @@ impl Default for ExitHandlerConfig {
     fn default() -> Self {
         Self {
             max_pending_entries: 10_000,
-            entry_ttl: Duration::from_secs(86400), // 24 hours
             circuit_breaker_threshold: 3,
             circuit_breaker_window: Duration::from_secs(300), // 5 minutes
             min_exit_order_qty: dec!(0.001),

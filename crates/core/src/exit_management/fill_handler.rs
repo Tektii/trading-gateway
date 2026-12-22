@@ -20,9 +20,10 @@ use super::{
 
 use super::ExitHandler;
 
-/// How long a fill that matched no pending exits is kept for replay. The
-/// window it must survive is one submit round-trip; 30s is generous.
-const UNMATCHED_FILL_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an order event that matched no pending exits is remembered, in case
+/// their registration is still in flight. The window it must survive is one submit
+/// round-trip; 30s is generous.
+pub(super) const EARLY_EVENT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Cap on buffered unmatched fills (every fill of a non-bracket order lands
 /// here briefly); the oldest entry is evicted when full.
@@ -184,7 +185,8 @@ impl ExitHandler {
         results
     }
 
-    /// Replay a fill that arrived before its order's exits were registered.
+    /// Replay what happened to an order before its exits were registered: a fill,
+    /// or the order ending unfilled, which releases the exits again.
     ///
     /// Called by the submit path immediately after registering pending exits.
     /// Returns the placement results, or empty when no fill was buffered.
@@ -193,23 +195,29 @@ impl ExitHandler {
         primary_order_id: &str,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
-        let Some((_, fill)) = self.unmatched_fills.remove(primary_order_id) else {
-            return Vec::new();
+        let results = if let Some((_, fill)) = self.unmatched_fills.remove(primary_order_id) {
+            info!(
+                primary_order_id,
+                "Replaying fill that arrived before exit registration"
+            );
+            self.handle_fill_internal(
+                primary_order_id,
+                fill.filled_qty,
+                fill.total_qty,
+                fill.position_qty,
+                fill.position_id.as_deref(),
+                adapter,
+            )
+            .await
+        } else {
+            Vec::new()
         };
 
-        info!(
-            primary_order_id,
-            "Replaying fill that arrived before exit registration"
-        );
-        self.handle_fill_internal(
-            primary_order_id,
-            fill.filled_qty,
-            fill.total_qty,
-            fill.position_qty,
-            fill.position_id.as_deref(),
-            adapter,
-        )
-        .await
+        // After the fill, so legs that cover it are no longer waiting.
+        if self.ended_primaries.remove(primary_order_id).is_some() {
+            self.release_waiting_exits(primary_order_id).await;
+        }
+        results
     }
 
     /// Buffer a fill that matched no pending exits, in case its registration
@@ -252,7 +260,7 @@ impl ExitHandler {
     /// Drop buffered fills older than the TTL.
     fn sweep_unmatched_fills(&self) {
         self.unmatched_fills
-            .retain(|_, fill| fill.buffered_at.elapsed() <= UNMATCHED_FILL_TTL);
+            .retain(|_, fill| fill.buffered_at.elapsed() <= EARLY_EVENT_TTL);
     }
 
     /// Resolve the OCO pair when one of our placed exit legs fills.
