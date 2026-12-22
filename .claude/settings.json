@@ -29,7 +29,20 @@
       "Read(./.env.*)",
       "Bash(git add .:*)",
       "Bash(git add -A:*)",
-      "Bash(gh pr merge *)"
+      "Bash(git add --all*)",
+      "Bash(git push --force)",
+      "Bash(git push --force *)",
+      "Bash(git push * --force)",
+      "Bash(git push * --force *)",
+      "Bash(git push -f*)",
+      "Bash(git push * -f*)",
+      "Bash(git push * +*)",
+      "Bash(gh pr merge *)",
+      "Bash(gh pr review --approve*)",
+      "Bash(gh pr review * --approve*)",
+      "Bash(gh api *pulls/*/merge*)",
+      "Bash(gh api *mergePullRequest*)",
+      "Bash(gh api *AutoMerge*)"
     ]
   },
   "hooks": {
