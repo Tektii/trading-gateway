@@ -1,7 +1,7 @@
 //! Cancellation and cleanup of exit orders.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use tracing::{debug, info, warn};
@@ -327,13 +327,18 @@ impl ExitHandler {
         cleared_count
     }
 
-    /// Clean up entries that have exceeded the TTL.
-    pub fn cleanup_expired_entries(&self) -> usize {
+    /// Forget entries older than `entry_ttl` that no longer matter.
+    ///
+    /// Age alone is never enough: see [`ExitEntryStatus::can_expire`]. Holds the
+    /// fill-processing lock so an entry whose exit order is being placed right now
+    /// is not dropped before that order is recorded on it.
+    pub async fn cleanup_expired_entries(&self, entry_ttl: Duration) -> usize {
+        let _fill_guard = self.fill_processing_lock.lock().await;
         let now = Instant::now();
         let mut expired_placeholders = Vec::new();
 
         for entry in &self.pending_by_placeholder {
-            if now.duration_since(entry.created_at) > self.config.entry_ttl {
+            if entry.status.can_expire() && now.duration_since(entry.created_at) > entry_ttl {
                 expired_placeholders.push(entry.placeholder_id.clone());
             }
         }

@@ -388,7 +388,7 @@ Supported event patterns: `quote`, `trade`, `candle_1m`, `candle_5m`, `candle_1h
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SL_TP_TTL_HOURS` | `24` | TTL for stop-loss/take-profit exit orders (hours) |
+| `SL_TP_TTL_HOURS` | `24` | How long (hours) the gateway remembers a stop-loss/take-profit exit that is finished: cancelled, or failed with no order live at the broker. Exits waiting for their entry order to fill, or live at the broker, never expire. Checked hourly |
 | `EXIT_STATE_FILE` | `./gateway-exit-state.json` | Path for exit state snapshot (persists across restarts) |
 
 ### Provider Selection
@@ -450,7 +450,7 @@ curl -X POST http://localhost:8080/v1/orders \
   }'
 ```
 
-The gateway selects the best bracket strategy for each broker (native OCO where supported, synthetic management where not) and handles the full lifecycle: pending entry, fill detection, SL/TP placement, TTL-based cleanup, and circuit breakers for position protection.
+The gateway selects the best bracket strategy for each broker (native OCO where supported, synthetic management where not) and handles the full lifecycle: pending entry, fill detection, SL/TP placement, TTL-based cleanup of finished exits, and circuit breakers for position protection.
 
 **Trailing stops** are also supported — see `trailing_distance` and `trailing_type` in the order request fields.
 

@@ -106,7 +106,6 @@ impl ActualOrder {
     }
 
     /// Returns true if this order is in a terminal state.
-    #[allow(dead_code)]
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(
@@ -227,6 +226,21 @@ impl ExitEntryStatus {
             | Self::Placed { actual_orders }
             | Self::Failed { actual_orders, .. } => actual_orders,
             Self::Pending | Self::Cancelled { .. } | Self::Expired { .. } => &[],
+        }
+    }
+
+    /// Whether the age-based sweep may forget an entry in this status.
+    ///
+    /// Only when nothing is live at the provider and the entry is not waiting for
+    /// its primary order to fill. An order whose state is uncertain counts as live.
+    #[must_use]
+    pub fn can_expire(&self) -> bool {
+        match self {
+            Self::Pending | Self::PartiallyTriggered { .. } | Self::Placed { .. } => false,
+            Self::Failed { actual_orders, .. } => {
+                actual_orders.iter().all(ActualOrder::is_terminal)
+            }
+            Self::Cancelled { .. } | Self::Expired { .. } => true,
         }
     }
 }
@@ -648,8 +662,6 @@ pub struct ExitBackupRegistration {
 pub struct ExitHandlerConfig {
     /// Maximum pending entries before rejecting new registrations.
     pub max_pending_entries: usize,
-    /// TTL for pending entries (cleanup stale entries).
-    pub entry_ttl: Duration,
     /// Circuit breaker failure threshold.
     pub circuit_breaker_threshold: usize,
     /// Circuit breaker failure window.
@@ -664,7 +676,6 @@ impl Default for ExitHandlerConfig {
     fn default() -> Self {
         Self {
             max_pending_entries: 10_000,
-            entry_ttl: Duration::from_secs(86400), // 24 hours
             circuit_breaker_threshold: 3,
             circuit_breaker_window: Duration::from_secs(300), // 5 minutes
             min_exit_order_qty: dec!(0.001),
