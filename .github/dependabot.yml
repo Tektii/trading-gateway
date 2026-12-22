@@ -5,11 +5,11 @@ updates:
     schedule:
       interval: weekly
     groups:
-      # One PR for all minor and patch bumps; majors stay individual.
+      # One PR for all version bumps, breaking ones included: crates such as
+      # metrics and metrics-exporter-prometheus only work when bumped together.
       cargo:
         applies-to: version-updates
         patterns: ["*"]
-        update-types: [minor, patch]
       # One PR for all security fixes.
       cargo-security:
         applies-to: security-updates
