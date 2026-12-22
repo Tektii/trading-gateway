@@ -80,15 +80,17 @@ cargo check --all-features
 
 ## CI
 
-All of the following must pass before a PR can merge:
+The `CI gate` check must pass before a PR can merge. It passes only if every job below does:
 
 | Job | Command |
 |-----|---------|
 | Format | `cargo fmt --check` |
 | Clippy | `cargo clippy --workspace --all-features -- -D warnings` |
 | Test | `cargo nextest run --workspace --all-features` |
-| Deny | `cargo deny check` |
+| Deny | `cargo deny check bans licenses sources` |
 | Features | `cargo check` with each feature flag individually and `--all-features` |
+
+`Advisories` (`cargo deny check advisories`) also runs. It does not block a merge, because a newly published advisory can fail it on a PR that changed no dependency.
 
 ## License
 

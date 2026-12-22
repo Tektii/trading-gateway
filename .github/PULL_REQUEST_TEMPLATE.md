@@ -6,9 +6,14 @@
 
 <!-- Link to issue or explain motivation -->
 
-## How to test
+## Evidence
 
-<!-- How can a reviewer verify this works? -->
+<!-- Each command you ran and its result, including any that failed or were skipped.
+     `make check` runs the format, lint, test and audit checks. -->
+
+- New dependencies: <!-- name each one, or "none" -->
+- Tests deleted, ignored or loosened: <!-- name each one and why, or "none" -->
+- Not checked: <!-- what you did not verify -->
 
 ## Broker impact
 
@@ -16,8 +21,5 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --check` passes
-- [ ] `cargo clippy --workspace --all-features -- -D warnings` passes
-- [ ] `cargo nextest run --workspace --all-features` passes
 - [ ] OpenAPI spec regenerated if routes changed (`cargo run --bin openapi-export`)
 - [ ] No new `unwrap()` or `expect()` in non-test code

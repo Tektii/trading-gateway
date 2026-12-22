@@ -38,7 +38,7 @@ cargo check --workspace --all-features
 cargo run --bin openapi-export > openapi.json
 ```
 
-CI runs: fmt, clippy, nextest, cargo-deny, and a feature matrix (each provider solo + all-features).
+CI runs fmt, clippy, nextest, cargo-deny and a feature matrix (each provider solo + all-features). On a pull request, `CI gate` passes only if all of them do. `Advisories` (security advisories) is outside the gate, because a new advisory can fail a pull request that changed no dependency; read it anyway.
 
 ## Architecture
 
@@ -58,11 +58,29 @@ All traffic on port `8080`: REST API, WebSocket (`/v1/ws`), and Prometheus metri
 
 ## How changes ship
 
+Start from one failing test that describes the behaviour, see it fail, then write the minimum code to pass it. For a bug, that test reproduces the defect. Logging-only changes need no test.
+
+Agree the intent with the maintainer before building when it is unsettled, or when the change touches the public REST or WebSocket contract, `crates/protocol`, or how live orders and exits behave. Otherwise start.
+
+Keep a pull request to one slice that can be reviewed in one sitting. Split a change heading past about 400 hand-written lines; generated files such as `openapi.json` do not count.
+
 Every code change ships as a branch and a pull request, never a commit to `main`. Name the branch `<type>/<short-slug>` with a Conventional Commits type. Documentation-only edits — `CLAUDE.md`, other Markdown — need no branch and are committed directly to `main`. An agent session may work in its own checkout with `claude --worktree <name>`. Once the pull request is open, work Copilot's review with the `pr-review` skill (`.claude/skills/pr-review/`), then stop — never merge, never enable auto-merge.
 
-State the what and the why in the pull request description: there is no separate spec to carry them. Regenerate the OpenAPI spec (`cargo run --bin openapi-export > openapi.json`) when a `ToSchema` type, its doc comments, or a handler changes.
+State the what and the why in the pull request description: there is no separate spec to carry them. Give the evidence too: each command run and its result, each new dependency by name, and every test deleted, ignored or loosened, with the reason. Regenerate the OpenAPI spec (`cargo run --bin openapi-export > openapi.json`) when a `ToSchema` type, its doc comments, or a handler changes.
+
+**After merge**, `main` publishes `ghcr.io/tektii/gateway:latest` and an immutable `sha-<short>` tag. When checking a merged change, report the commit, what was exercised and when, the output, and what was not checked. To roll back, run the earlier `sha-<short>` image and revert the commit on `main`; without the revert, the next build ships it again.
 
 **This repo is public.** Code, commits and pull requests must stand on their own — no private ticket ids, internal links, or commercial context.
+
+## Do not reword
+
+Log filters outside this repo match the text and source path of these lines. Rewording one, or moving its file, breaks the filter without any error here. If a change needs to, say so in the pull request description.
+
+- `Order submitted` — `crates/core/src/api/routes.rs`
+- `Forwarding strategy ACK to bridge` — `crates/core/src/websocket/registry.rs`
+- `Received EventAck from strategy` — `crates/core/src/websocket/server.rs`
+- `Forwarded strategy ACK to engine` — `crates/tektii/src/ack_bridge.rs`
+- `Sent EventAck to engine` — `crates/tektii/src/websocket.rs`
 
 ## Conventions
 
