@@ -4,7 +4,6 @@
 //! and state changes during a disconnect are detected and broadcast.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -433,7 +432,6 @@ async fn failed_exit_entries_rebroadcast_on_reconnect() {
             failed_at: Utc::now(),
             actual_orders: SmallVec::new(),
         },
-        created_at: Instant::now(),
         created_at_utc: Utc::now(),
         updated_at: Some(Utc::now()),
         platform: PLATFORM,

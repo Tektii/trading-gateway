@@ -205,3 +205,17 @@ async fn configured_ttl_decides_when_an_entry_expires() {
         assert_eq!(handler.pending_count(), expected_left, "ttl {ttl:?}");
     }
 }
+
+/// The age that counts is how long the exit has been finished, not how long its
+/// entry order was open: a fresh failure must stay visible for the whole TTL.
+#[tokio::test]
+async fn late_failure_is_remembered_for_the_full_ttl() {
+    let handler = handler_with_pending_legs();
+    std::thread::sleep(SHORT_TTL * 2);
+    set_status(&handler, SL_ID, failed_with(vec![]));
+
+    assert_eq!(handler.cleanup_expired_entries(SHORT_TTL).await, 0);
+    assert_eq!(handler.get_failed_entries().len(), 1);
+
+    assert_eq!(sweep_after_ttl(&handler).await, 1);
+}

@@ -53,7 +53,7 @@ pub trait ExitHandling: Send + Sync {
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult>;
 
-    /// Handle cancellation of a primary order's exit orders.
+    /// Release the exits waiting on a primary order that ended without filling.
     ///
     /// Returns a simplified `CancelExitResult` with lists of cancelled and failed IDs.
     async fn handle_cancellation(&self, primary_order_id: &str) -> GatewayResult<CancelExitResult>;
@@ -103,6 +103,8 @@ pub struct ExitHandler {
     pub(super) pending_by_placeholder: DashMap<String, ExitEntry>,
     pub(super) pending_by_primary: DashMap<String, Vec<String>>,
     pub(super) unmatched_fills: DashMap<String, BufferedFill>,
+    /// Orders that ended unfilled with no exits registered yet, and when.
+    pub(super) ended_primaries: DashMap<String, std::time::Instant>,
     /// Serializes fill processing. Fills normally arrive on the event-router
     /// task, but `process_buffered_fill` runs on the submit task; interleaved
     /// processing of successive fills for the same parent could double-place
@@ -135,6 +137,7 @@ impl ExitHandler {
             pending_by_placeholder: DashMap::new(),
             pending_by_primary: DashMap::new(),
             unmatched_fills: DashMap::new(),
+            ended_primaries: DashMap::new(),
             fill_processing_lock: tokio::sync::Mutex::new(()),
             config,
             circuit_breaker: RwLock::new(circuit_breaker),
@@ -590,15 +593,8 @@ impl ExitHandling for ExitHandler {
     }
 
     async fn handle_cancellation(&self, primary_order_id: &str) -> GatewayResult<CancelExitResult> {
-        let cancelled_entries = self.handle_cancellation_internal(primary_order_id)?;
-
-        let cancelled: Vec<String> = cancelled_entries
-            .iter()
-            .map(|e| e.placeholder_id.clone())
-            .collect();
-
         Ok(CancelExitResult {
-            cancelled,
+            cancelled: self.release_waiting_exits(primary_order_id).await,
             failed: Vec::new(),
         })
     }

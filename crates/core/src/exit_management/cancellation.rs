@@ -9,6 +9,7 @@ use tracing::{debug, info, warn};
 use crate::adapter::TradingAdapter;
 use crate::error::GatewayError;
 
+use super::fill_handler::EARLY_EVENT_TTL;
 use super::{
     ActualOrder, CancelExitResultInternal, CancellationReason, CancelledExitInfo, ExitEntryStatus,
 };
@@ -126,61 +127,51 @@ impl ExitHandler {
         }
     }
 
-    /// Handle cancellation of a primary order.
+    /// Release the exits waiting on a primary order that ended without filling.
     ///
-    /// Cancels all pending SL/TP entries associated with the primary order.
-    /// Returns a list of `CancelledExitInfo` for entries that were successfully cancelled.
-    pub fn handle_cancellation_internal(
-        &self,
-        primary_order_id: &str,
-    ) -> Result<Vec<CancelledExitInfo>, GatewayError> {
-        let placeholder_ids = self
-            .pending_by_primary
-            .remove(primary_order_id)
-            .map(|(_, ids)| ids)
-            .unwrap_or_default();
+    /// Only untouched `Pending` legs are dropped. A leg that has seen a fill, or
+    /// has orders at the provider, stays tracked: it covers a real position.
+    /// Returns the placeholder IDs that were dropped.
+    pub(super) async fn release_waiting_exits(&self, primary_order_id: &str) -> Vec<String> {
+        // Recorded before the lookup: the submit path registers exits first and
+        // checks for this record second, so one of the two always sees the other.
+        self.ended_primaries
+            .retain(|_, ended_at| ended_at.elapsed() <= EARLY_EVENT_TTL);
+        self.ended_primaries
+            .insert(primary_order_id.to_string(), Instant::now());
 
-        if placeholder_ids.is_empty() {
-            debug!(primary_order_id, "No pending SL/TP entries to cancel");
-            return Ok(Vec::new());
+        // Checked before locking so an unrelated order's event never waits. With a
+        // buffered fill, the submit path replays the fill first and then this.
+        if !self.has_pending_for_primary(primary_order_id)
+            || self.unmatched_fills.contains_key(primary_order_id)
+        {
+            return Vec::new();
         }
+
+        // A fill in progress may be about to place these legs.
+        let _fill_guard = self.fill_processing_lock.lock().await;
+        self.ended_primaries.remove(primary_order_id);
+
+        let released: HashSet<String> = self
+            .get_placeholders_for_primary(primary_order_id)
+            .into_iter()
+            .filter(|placeholder_id| {
+                self.pending_by_placeholder
+                    .remove_if(placeholder_id, |_, entry| {
+                        entry.status == ExitEntryStatus::Pending
+                            && entry.last_attempted_fill_qty.is_none()
+                    })
+                    .is_some()
+            })
+            .collect();
+        self.remove_batch_from_secondary_index(primary_order_id, &released);
 
         info!(
             primary_order_id,
-            entry_count = placeholder_ids.len(),
-            "Cancelling pending SL/TP entries"
+            released_count = released.len(),
+            "Primary order ended unfilled — released its waiting exits"
         );
-
-        let mut cancelled_entries = Vec::new();
-
-        for placeholder_id in placeholder_ids {
-            if let Some(mut entry) = self.pending_by_placeholder.get_mut(&placeholder_id)
-                && entry.is_pending()
-            {
-                cancelled_entries.push(CancelledExitInfo {
-                    placeholder_id,
-                    primary_order_id: entry.primary_order_id.clone(),
-                    leg_type: entry.order_type,
-                    platform: entry.platform.to_string(),
-                    symbol: entry.symbol.clone(),
-                    side: entry.side,
-                    trigger_price: entry.trigger_price,
-                    quantity: entry.quantity,
-                });
-
-                entry.set_status(ExitEntryStatus::Cancelled {
-                    cancelled_at: Utc::now(),
-                    reason: CancellationReason::PrimaryCancelled,
-                });
-            }
-        }
-
-        info!(
-            primary_order_id,
-            cancelled_count = cancelled_entries.len(),
-            "Cancellation complete"
-        );
-        Ok(cancelled_entries)
+        released.into_iter().collect()
     }
 
     /// Cancel all pending SL/TP orders for a symbol before closing position.
@@ -327,18 +318,22 @@ impl ExitHandler {
         cleared_count
     }
 
-    /// Forget entries older than `entry_ttl` that no longer matter.
+    /// Forget entries that finished more than `entry_ttl` ago.
     ///
-    /// Age alone is never enough: see [`ExitEntryStatus::can_expire`]. Holds the
+    /// See [`ExitEntryStatus::finished_at`] for which entries count. Holds the
     /// fill-processing lock so an entry whose exit order is being placed right now
     /// is not dropped before that order is recorded on it.
     pub async fn cleanup_expired_entries(&self, entry_ttl: Duration) -> usize {
         let _fill_guard = self.fill_processing_lock.lock().await;
-        let now = Instant::now();
+        let now = Utc::now();
         let mut expired_placeholders = Vec::new();
 
         for entry in &self.pending_by_placeholder {
-            if entry.status.can_expire() && now.duration_since(entry.created_at) > entry_ttl {
+            let finished_for = entry
+                .status
+                .finished_at()
+                .and_then(|finished_at| (now - finished_at).to_std().ok());
+            if finished_for.is_some_and(|age| age > entry_ttl) {
                 expired_placeholders.push(entry.placeholder_id.clone());
             }
         }

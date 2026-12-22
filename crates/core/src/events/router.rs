@@ -338,6 +338,8 @@ impl EventRouter {
             }
         }
 
+        self.release_exits_of_ended_order(event, order).await;
+
         self.route_trailing_stop_event(event, order).await;
 
         // Partial fills do NOT trigger sibling cancellation.
@@ -362,48 +364,28 @@ impl EventRouter {
         .increment(1);
     }
 
-    /// Handle an order cancellation event.
+    /// Release the exits waiting on an entry order that ended without filling.
     ///
-    /// When a primary order is cancelled, this also cancels any pending
-    /// exit orders associated with it.
-    pub async fn handle_order_cancelled(&self, order: &Order) {
-        info!(
-            order_id = %order.id,
-            symbol = %order.symbol,
-            side = ?order.side,
-            "Order cancelled"
-        );
-
-        let _ = self.state_manager.remove_order(&order.id);
-
-        if self.exit_handler.has_pending_for_primary(&order.id) {
-            match self.exit_handler.handle_cancellation(&order.id).await {
-                Ok(result) => {
-                    info!(
-                        order_id = %order.id,
-                        cancelled_count = result.cancelled.len(),
-                        "Cancelled pending exit orders due to primary order cancellation"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        order_id = %order.id,
-                        error = %e,
-                        "Failed to cancel pending exit orders"
-                    );
-                }
-            }
+    /// Skipped when any quantity filled: the exits then cover a real position, and
+    /// the fill event may still be on its way.
+    async fn release_exits_of_ended_order(&self, event: OrderEventType, order: &Order) {
+        let ended_unfilled = matches!(
+            event,
+            OrderEventType::OrderCancelled
+                | OrderEventType::OrderRejected
+                | OrderEventType::OrderExpired
+        ) && order.filled_quantity.is_zero();
+        if !ended_unfilled {
+            return;
         }
 
-        self.broadcast_order_event(OrderEventType::OrderCancelled, order, None);
-
-        self.order_events_processed.fetch_add(1, Ordering::Relaxed);
-        metrics::counter!(
-            "gateway_order_events_total",
-            "platform" => self.platform.header_value(),
-            "event_type" => "cancelled",
-        )
-        .increment(1);
+        if let Err(e) = self.exit_handler.handle_cancellation(&order.id).await {
+            warn!(
+                order_id = %order.id,
+                error = %e,
+                "Failed to release exits of an ended order"
+            );
+        }
     }
 
     /// Synthesize and broadcast a position event from a fill with `position_qty`.
