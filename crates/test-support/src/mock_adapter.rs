@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tektii_gateway_core::adapter::TradingAdapter;
@@ -30,6 +31,7 @@ pub struct MockTradingAdapter {
     orders: Mutex<HashMap<String, Order>>,
     positions: Mutex<Vec<Position>>,
     get_order_errors: Mutex<VecDeque<GatewayError>>,
+    get_order_delay: Duration,
     get_orders_error: Mutex<Option<GatewayError>>,
     get_positions_error: Mutex<Option<GatewayError>>,
     account: Mutex<Account>,
@@ -57,6 +59,7 @@ impl MockTradingAdapter {
             orders: Mutex::new(HashMap::new()),
             positions: Mutex::new(Vec::new()),
             get_order_errors: Mutex::new(VecDeque::new()),
+            get_order_delay: Duration::ZERO,
             get_orders_error: Mutex::new(None),
             get_positions_error: Mutex::new(None),
             account: Mutex::new(test_account()),
@@ -120,6 +123,13 @@ impl MockTradingAdapter {
     #[must_use]
     pub fn with_get_order_error(self, error: GatewayError) -> Self {
         self.get_order_errors.lock().expect("lock").push_back(error);
+        self
+    }
+
+    /// Make every `get_order()` call take this long to answer.
+    #[must_use]
+    pub const fn with_get_order_delay(mut self, delay: Duration) -> Self {
+        self.get_order_delay = delay;
         self
     }
 
@@ -323,6 +333,10 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_order(&self, order_id: &str) -> GatewayResult<Order> {
+        if !self.get_order_delay.is_zero() {
+            tokio::time::sleep(self.get_order_delay).await;
+        }
+
         if let Some(error) = self.get_order_errors.lock().expect("lock").pop_front() {
             return Err(error);
         }

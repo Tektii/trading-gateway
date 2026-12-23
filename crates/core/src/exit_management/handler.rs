@@ -295,6 +295,7 @@ impl ExitHandler {
                         failed_at,
                         actual_order_ids: actual_orders
                             .iter()
+                            .filter(|o| !o.is_terminal())
                             .map(|o| o.order_id.clone())
                             .collect(),
                     })

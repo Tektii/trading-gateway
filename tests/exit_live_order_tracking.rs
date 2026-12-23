@@ -76,11 +76,15 @@ struct Fixture {
 impl Fixture {
     /// A parent order for 2 with a stop-loss waiting for it to fill.
     fn new(adapter: MockTradingAdapter) -> Self {
+        Self::with_retry_delay(adapter, Duration::from_millis(1))
+    }
+
+    fn with_retry_delay(adapter: MockTradingAdapter, retry_delay: Duration) -> Self {
         let adapter = Arc::new(adapter);
         let exits = Arc::new(ExitHandler::new(
             PLATFORM,
             ExitHandlerConfig {
-                retry_delays: vec![Duration::from_millis(1); ATTEMPTS - 1],
+                retry_delays: vec![retry_delay; ATTEMPTS - 1],
                 ..ExitHandlerConfig::default()
             },
         ));
@@ -152,11 +156,18 @@ impl Fixture {
 
     /// Whether an unprotected position was announced since the last call.
     fn announced_unprotected(&mut self) -> bool {
-        let mut announced = false;
+        self.last_unprotected_details().is_some()
+    }
+
+    /// Details of the last unprotected position announced since the last call.
+    fn last_unprotected_details(&mut self) -> Option<serde_json::Value> {
+        let mut last = None;
         while let Ok(message) = self.events.try_recv() {
-            announced |= matches!(message, WsMessage::Error { .. });
+            if let WsMessage::Error { details, .. } = message {
+                last = details;
+            }
         }
-        announced
+        last
     }
 }
 
@@ -320,6 +331,51 @@ async fn failed_exit_whose_order_was_cancelled_by_a_move_is_cleared_on_reconnect
 
     f.router.reconcile_after_reconnect().await;
 
-    assert!(f.announced_unprotected());
+    let details = f.last_unprotected_details().expect("announced once");
+    assert_eq!(
+        details["failed_exits"][0]["actual_order_ids"],
+        serde_json::json!([]),
+        "a cancelled order must not be reported as live"
+    );
     assert!(f.exits.get_entry(SL_ID).is_none());
+}
+
+/// The parent's last fill arrives while the close is still retrying its cancel.
+/// Handling it then would replace the record of the order that is still live.
+#[tokio::test(start_paused = true)]
+async fn parent_fill_during_the_close_does_not_displace_the_live_order() {
+    let adapter = MockTradingAdapter::new(PLATFORM)
+        .with_order(stop_order("sl-1", OrderStatus::Open))
+        .with_submit_order_response(accepted("sl-1"))
+        .with_submit_order_response(Err(unavailable()))
+        .with_submit_order_response(accepted("sl-2"));
+    let f = Fixture::with_retry_delay(
+        refusing_cancel(adapter, "sl-1", ATTEMPTS),
+        Duration::from_millis(300),
+    );
+    f.fill_parent(dec!(1)).await;
+
+    tokio::join!(f.close_position(), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        f.fill_parent(dec!(2)).await;
+    });
+
+    assert_eq!(f.tracked_order_ids(), ["sl-1"]);
+    assert_eq!(f.adapter.submitted_orders().len(), 1);
+}
+
+/// One task handles the events of every symbol, so a broker that stops
+/// answering must not hold it for the length of each request's timeout.
+#[tokio::test(start_paused = true)]
+async fn a_broker_that_stops_answering_does_not_hold_up_the_close_for_long() {
+    let adapter = MockTradingAdapter::new(PLATFORM)
+        .with_order(stop_order("sl-1", OrderStatus::Open))
+        .with_get_order_delay(Duration::from_secs(30));
+    let f = placed_exit(refusing_cancel(adapter, "sl-1", ATTEMPTS)).await;
+
+    let started = tokio::time::Instant::now();
+    f.close_position().await;
+
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert_eq!(f.tracked_order_ids(), ["sl-1"]);
 }

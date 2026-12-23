@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 use tracing::{debug, error, info, warn};
 
 use crate::adapter::TradingAdapter;
+use crate::circuit_breaker::without_counting_failures;
 use crate::error::GatewayError;
 
 use super::fill_handler::EARLY_EVENT_TTL;
@@ -16,6 +17,10 @@ use super::{
 };
 
 use super::ExitHandler;
+
+/// Most time a position close spends following up cancels that failed. The task
+/// doing it handles every symbol's events, and one request can hang for 30 s.
+const CANCEL_FOLLOW_UP_LIMIT: Duration = Duration::from_secs(5);
 
 impl ExitHandler {
     /// Cancel a pending SL/TP entry by placeholder ID.
@@ -180,11 +185,16 @@ impl ExitHandler {
     /// An exit is marked `Cancelled`, and returned, only once none of its orders can
     /// still be live. Otherwise it stays tracked with the orders that may be, so the
     /// next position close for the symbol tries them again.
+    ///
+    /// Holds the fill-processing lock, so no order is placed for these exits between
+    /// reading which orders to cancel and recording the outcome.
     pub async fn cancel_for_position_close_internal(
         &self,
         symbol: &str,
         adapter: &dyn TradingAdapter,
     ) -> Vec<CancelledExitInfo> {
+        let _fill_guard = self.fill_processing_lock.lock().await;
+
         let entries_to_cancel: Vec<(String, Vec<String>)> = self
             .pending_by_placeholder
             .iter()
@@ -225,19 +235,14 @@ impl ExitHandler {
 
         let mut cancelled_entries = Vec::new();
 
-        let finished = self
-            .cancel_orders_with_retry(
-                entries_to_cancel
-                    .iter()
-                    .flat_map(|(_, order_ids)| order_ids.iter().cloned())
-                    .collect(),
-                adapter,
-            )
-            .await;
+        let order_ids: Vec<&str> = entries_to_cancel
+            .iter()
+            .flat_map(|(_, order_ids)| order_ids.iter().map(String::as_str))
+            .collect();
+        let finished = self.cancel_orders_with_retry(&order_ids, adapter).await;
 
         for (placeholder_id, _) in entries_to_cancel {
             if let Some(mut entry) = self.pending_by_placeholder.get_mut(&placeholder_id) {
-                // Read again, not from the snapshot: an order placed meanwhile is live.
                 let live_orders: SmallVec<[ActualOrder; 4]> = entry
                     .status
                     .actual_orders()
@@ -290,59 +295,83 @@ impl ExitHandler {
         cancelled_entries
     }
 
-    /// Cancel orders at the provider, retrying those that may still be live.
+    /// Cancel orders at the provider and return those known to be finished.
     ///
-    /// Returns the orders known to be finished. Every order is tried once before any
-    /// is retried, so the total wait is bounded by the configured retry delays.
+    /// Every order gets one cancel. Those that fail are then followed up, for a
+    /// limited time and without counting toward the adapter's circuit breaker.
     async fn cancel_orders_with_retry(
         &self,
-        order_ids: Vec<String>,
+        order_ids: &[&str],
         adapter: &dyn TradingAdapter,
     ) -> HashSet<String> {
         let mut finished = HashSet::new();
-        let mut unfinished = order_ids;
-        let mut delays = self.config.retry_delays.iter();
+        Self::cancel_unfinished(order_ids, &mut finished, adapter).await;
 
+        let follow_up = self.follow_up_failed_cancels(order_ids, &mut finished, adapter);
+        if tokio::time::timeout(CANCEL_FOLLOW_UP_LIMIT, without_counting_failures(follow_up))
+            .await
+            .is_err()
+        {
+            warn!("Ran out of time following up failed SL/TP cancels");
+        }
+        finished
+    }
+
+    /// Look up the orders whose cancel failed, and retry those not finished anyway.
+    async fn follow_up_failed_cancels(
+        &self,
+        order_ids: &[&str],
+        finished: &mut HashSet<String>,
+        adapter: &dyn TradingAdapter,
+    ) {
+        let mut delays = self.config.retry_delays.iter();
         loop {
-            let mut still_live = Vec::new();
-            for order_id in unfinished {
-                if Self::cancel_or_confirm_finished(&order_id, adapter).await {
-                    finished.insert(order_id);
-                } else {
-                    still_live.push(order_id);
+            for order_id in order_ids {
+                if !finished.contains(*order_id) && Self::is_finished(order_id, adapter).await {
+                    finished.insert((*order_id).to_string());
                 }
             }
-            if still_live.is_empty() {
-                return finished;
+            if order_ids.iter().all(|id| finished.contains(*id)) {
+                return;
             }
             let Some(delay) = delays.next() else {
-                return finished;
+                return;
             };
             tokio::time::sleep(*delay).await;
-            unfinished = still_live;
+            Self::cancel_unfinished(order_ids, finished, adapter).await;
         }
     }
 
-    /// Cancel one order. If that fails, ask the provider whether it is finished anyway.
-    async fn cancel_or_confirm_finished(order_id: &str, adapter: &dyn TradingAdapter) -> bool {
-        let Err(cancel_error) = adapter.cancel_order(order_id).await else {
-            debug!(order_id, "Successfully cancelled SL/TP at exchange");
-            return true;
-        };
+    /// Try once to cancel each order not in `finished`, adding those that succeed.
+    async fn cancel_unfinished(
+        order_ids: &[&str],
+        finished: &mut HashSet<String>,
+        adapter: &dyn TradingAdapter,
+    ) {
+        for order_id in order_ids {
+            if finished.contains(*order_id) {
+                continue;
+            }
+            match adapter.cancel_order(order_id).await {
+                Ok(_) => {
+                    debug!(order_id, "Successfully cancelled SL/TP at exchange");
+                    finished.insert((*order_id).to_string());
+                }
+                Err(e) => warn!(order_id, error = %e, "Failed to cancel SL/TP at exchange"),
+            }
+        }
+    }
 
-        let order = adapter.get_order(order_id).await;
-        let finished = match &order {
+    /// Whether the provider says the order is over. No answer is not a yes.
+    async fn is_finished(order_id: &str, adapter: &dyn TradingAdapter) -> bool {
+        match adapter.get_order(order_id).await {
             Ok(order) => order.status.is_terminal(),
-            Err(e) => matches!(e, GatewayError::OrderNotFound { .. }),
-        };
-        warn!(
-            order_id,
-            error = %cancel_error,
-            status = ?order.map(|o| o.status),
-            finished,
-            "Failed to cancel SL/TP at exchange"
-        );
-        finished
+            Err(GatewayError::OrderNotFound { .. }) => true,
+            Err(e) => {
+                warn!(order_id, error = %e, "Failed to look up SL/TP after a failed cancel");
+                false
+            }
+        }
     }
 
     /// Remove `Failed` entries with nothing live at the provider from both indexes.

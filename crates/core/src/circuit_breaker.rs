@@ -23,6 +23,19 @@ use tracing::{error, info};
 
 use crate::error::GatewayError;
 
+tokio::task_local! {
+    static FAILURES_NOT_COUNTED: ();
+}
+
+/// Run `future` without its provider failures counting toward any adapter breaker.
+///
+/// For follow-up requests about a failure that was already counted: retrying one
+/// failed call must not look like a longer outage and stop all trading. An open
+/// breaker still refuses the requests.
+pub async fn without_counting_failures<F: Future>(future: F) -> F::Output {
+    FAILURES_NOT_COUNTED.scope((), future).await
+}
+
 /// State of the adapter circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
@@ -72,8 +85,13 @@ impl AdapterCircuitBreaker {
     /// Record a provider outage failure.
     ///
     /// Prunes old failures outside the window and checks if the threshold
-    /// is reached. If so, trips the circuit breaker.
+    /// is reached. If so, trips the circuit breaker. Does nothing inside
+    /// [`without_counting_failures`].
     pub fn record_failure(&mut self) {
+        if FAILURES_NOT_COUNTED.try_with(|()| ()).is_ok() {
+            return;
+        }
+
         let now = Instant::now();
 
         while let Some(ts) = self.recent_failures.front() {
