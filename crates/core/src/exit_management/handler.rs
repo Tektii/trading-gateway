@@ -66,7 +66,8 @@ pub trait ExitHandling: Send + Sync {
 
     /// Cancel exit orders when a position closes.
     ///
-    /// Returns placeholder IDs that were cancelled.
+    /// Returns placeholder IDs that were cancelled. An exit with an order that may
+    /// still be live is not among them and stays tracked.
     async fn cancel_for_position_close(
         &self,
         symbol: &str,
@@ -79,7 +80,7 @@ pub trait ExitHandling: Send + Sync {
     /// Get failed exit entries for rebroadcasting.
     fn get_failed_entries(&self) -> Vec<FailedExitInfo>;
 
-    /// Clear failed exit entries after rebroadcasting.
+    /// Clear failed exit entries with nothing live after rebroadcasting.
     fn clear_failed_entries(&self) -> usize;
 }
 
