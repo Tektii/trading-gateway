@@ -233,7 +233,7 @@ impl ExitEntryStatus {
     ///
     /// It matters while it waits for its primary order to fill or while an order may
     /// be live at the provider; an order whose state is uncertain counts as live.
-    /// Only finished entries may be forgotten by the age-based sweep.
+    /// Only finished entries may be forgotten, by age or after a reconnect.
     #[must_use]
     pub fn finished_at(&self) -> Option<DateTime<Utc>> {
         match self {
