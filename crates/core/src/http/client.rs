@@ -118,35 +118,42 @@ where
 
     retry_with_backoff(config, || {
         let request_future = build_request();
-        async move {
-            let downstream_start = Instant::now();
-
-            let request = request_future.await;
-            let response = request
-                .send()
-                .await
-                .map_err(|e| GatewayError::ProviderError {
-                    message: format!("Request failed: {e}"),
-                    provider: Some(provider.to_string()),
-                    source: None,
-                })?;
-
-            let downstream_time = downstream_start.elapsed();
-            debug!(
-                downstream_ms = downstream_time.as_secs_f64() * 1000.0,
-                status = %response.status(),
-                "Downstream API call completed"
-            );
-
-            let status = response.status();
-            if status.is_success() {
-                return Ok(response);
-            }
-
-            map_error_response(response, provider, mapper).await
-        }
+        async move { execute_once(request_future.await, provider, mapper).await }
     })
     .await
+}
+
+/// Send an HTTP request once, mapping a failure to a `GatewayError`.
+///
+/// For requests that must not be repeated blindly, such as placing an order.
+pub async fn execute_once(
+    request: RequestBuilder,
+    provider: &'static str,
+    error_mapper: ErrorMapper,
+) -> GatewayResult<Response> {
+    let downstream_start = Instant::now();
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| GatewayError::ProviderError {
+            message: format!("Request failed: {e}"),
+            provider: Some(provider.to_string()),
+            source: None,
+        })?;
+
+    let downstream_time = downstream_start.elapsed();
+    debug!(
+        downstream_ms = downstream_time.as_secs_f64() * 1000.0,
+        status = %response.status(),
+        "Downstream API call completed"
+    );
+
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    map_error_response(response, provider, error_mapper).await
 }
 
 /// Map an error HTTP response to the appropriate `GatewayError`.

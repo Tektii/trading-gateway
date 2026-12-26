@@ -16,9 +16,11 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, error, info, instrument, warn};
+use uuid::Uuid;
 
 use secrecy::{ExposeSecret, SecretBox};
 use tektii_gateway_core::models::OrderRequest;
@@ -29,7 +31,9 @@ use tektii_gateway_core::circuit_breaker::{
 use tektii_gateway_core::error::{GatewayError, GatewayResult, reject_codes};
 use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{ExitHandler, ExitHandlerConfig, ExitHandling};
-use tektii_gateway_core::http::{RetryConfig, execute_with_retry, retry_with_backoff};
+use tektii_gateway_core::http::{
+    RetryConfig, default_error_mapper, execute_once, parse_json, retry_with_backoff,
+};
 use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::websocket::messages::WsMessage;
 
@@ -1271,13 +1275,12 @@ struct AlpacaTranslatedParams {
     stop_price: Option<Decimal>,
     use_pending_system: bool,
     has_sl_tp: bool,
+    client_order_id: String,
 }
 
 impl AlpacaAdapter {
     #[instrument(skip(self, order), fields(symbol = %order.symbol, side = ?order.side, quantity = ?order.quantity), name = "alpaca_place_order")]
     async fn place_order_internal(&self, order: &OrderRequest) -> GatewayResult<Order> {
-        let (api_key, api_secret) = self.credentials();
-
         let translation_start = Instant::now();
 
         let order_type_str = Self::order_type_to_string(order.order_type);
@@ -1322,6 +1325,12 @@ impl AlpacaAdapter {
             stop_price: order.stop_price,
             use_pending_system,
             has_sl_tp,
+            // Always sent, so that a submit whose response is lost can be looked up.
+            client_order_id: order
+                .client_order_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
         };
         let alpaca_order_request = Self::build_alpaca_order_request(order, &translated);
 
@@ -1334,36 +1343,112 @@ impl AlpacaAdapter {
             "Request translation completed"
         );
 
-        let client = self.client.clone();
-        let url = format!("{}/v2/orders", self.base_url);
-        let response = execute_with_retry(
-            || {
-                let client = client.clone();
-                let url = url.clone();
-                let api_key = api_key.clone();
-                let api_secret = api_secret.clone();
-                let body = alpaca_order_request.clone();
-                async move {
-                    client
-                        .post(&url)
-                        .header("APCA-API-KEY-ID", &api_key)
-                        .header("APCA-API-SECRET-KEY", &api_secret)
-                        .json(&body)
-                }
-            },
-            "alpaca",
-            Some(&self.retry_config),
-            None,
-        )
-        .await?;
-
-        let alpaca_order: AlpacaOrder = response
-            .json()
-            .await
-            .map_err(|e| GatewayError::internal(format!("Failed to parse response: {e}")))?;
+        let alpaca_order = self
+            .send_order(&alpaca_order_request, &translated.client_order_id)
+            .await?;
 
         self.translate_alpaca_order(alpaca_order)
             .map_err(|e| GatewayError::internal(format!("Failed to translate order: {e}")))
+    }
+
+    /// Send an order, retrying transient failures without placing it twice.
+    ///
+    /// A timeout, a lost connection, a 5xx or an unreadable success may each
+    /// hide an order that Alpaca did place. Once that happens the order is
+    /// looked up by its client order id before it is sent again, and before any
+    /// failure is reported: a rejection of the resend can itself be caused by
+    /// the first order being live.
+    async fn send_order(
+        &self,
+        request: &AlpacaOrderRequest,
+        client_order_id: &str,
+    ) -> GatewayResult<AlpacaOrder> {
+        let maybe_placed = AtomicBool::new(false);
+
+        let result = retry_with_backoff(&self.retry_config, || async {
+            if maybe_placed.load(Ordering::Relaxed)
+                && let Some(order) = self.find_placed_order(client_order_id).await?
+            {
+                return Ok(order);
+            }
+
+            let (api_key, api_secret) = self.credentials();
+            let http_request = self
+                .client
+                .post(format!("{}/v2/orders", self.base_url))
+                .header("APCA-API-KEY-ID", api_key)
+                .header("APCA-API-SECRET-KEY", api_secret)
+                .json(request);
+
+            let result = match execute_once(http_request, "alpaca", default_error_mapper).await {
+                Ok(response) => parse_json(response, "alpaca").await,
+                Err(e) => Err(e),
+            };
+
+            if let Err(
+                GatewayError::ProviderError { .. }
+                | GatewayError::ProviderUnavailable { .. }
+                | GatewayError::Internal { .. },
+            ) = &result
+            {
+                maybe_placed.store(true, Ordering::Relaxed);
+            }
+            result
+        })
+        .await;
+
+        match result {
+            Err(e) if maybe_placed.load(Ordering::Relaxed) => {
+                self.find_placed_order(client_order_id).await?.ok_or(e)
+            }
+            result => result,
+        }
+    }
+
+    /// Look up an order whose submit had an unknown outcome.
+    ///
+    /// Returns `None` only when Alpaca says it has no such order. Every other
+    /// failure leaves the outcome unknown, and is reported as a `ProviderError`
+    /// naming the client order id so the caller can reconcile it.
+    async fn find_placed_order(&self, client_order_id: &str) -> GatewayResult<Option<AlpacaOrder>> {
+        let unknown = |reason: String| GatewayError::ProviderError {
+            message: format!(
+                "Order may have been placed, lookup of client_order_id {client_order_id} \
+                 failed: {reason}"
+            ),
+            provider: Some("alpaca".to_string()),
+            source: None,
+        };
+
+        let (api_key, api_secret) = self.credentials();
+        let response = self
+            .client
+            .get(format!("{}/v2/orders:by_client_order_id", self.base_url))
+            .query(&[("client_order_id", client_order_id)])
+            .header("APCA-API-KEY-ID", api_key)
+            .header("APCA-API-SECRET-KEY", api_secret)
+            .send()
+            .await
+            .map_err(|e| unknown(e.without_url().to_string()))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(unknown(format!("HTTP {status}")));
+        }
+
+        let order: AlpacaOrder = response
+            .json()
+            .await
+            .map_err(|e| unknown(e.without_url().to_string()))?;
+        warn!(
+            client_order_id,
+            order_id = %order.id,
+            "Order was placed although its submit failed, not resending"
+        );
+        Ok(Some(order))
     }
 
     /// Build an `AlpacaOrderRequest` from gateway order parameters.
@@ -1386,7 +1471,7 @@ impl AlpacaAdapter {
                 order_class: None,
                 stop_loss: None,
                 take_profit: None,
-                client_order_id: order.client_order_id.clone(),
+                client_order_id: Some(translated.client_order_id.clone()),
             }
         } else if translated.has_sl_tp {
             AlpacaOrderRequest {
@@ -1404,7 +1489,7 @@ impl AlpacaAdapter {
                 take_profit: order.take_profit.map(|price| AlpacaTakeProfit {
                     limit_price: price.to_string(),
                 }),
-                client_order_id: order.client_order_id.clone(),
+                client_order_id: Some(translated.client_order_id.clone()),
             }
         } else {
             AlpacaOrderRequest {
@@ -1418,7 +1503,7 @@ impl AlpacaAdapter {
                 order_class: None,
                 stop_loss: None,
                 take_profit: None,
-                client_order_id: order.client_order_id.clone(),
+                client_order_id: Some(translated.client_order_id.clone()),
             }
         }
     }

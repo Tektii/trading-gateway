@@ -10,8 +10,8 @@ use tektii_gateway_core::models::{
 };
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Helper to build an `OrderRequest` for tests.
 fn market_buy(symbol: &str, qty: rust_decimal::Decimal) -> OrderRequest {
@@ -208,12 +208,244 @@ async fn submit_order_rejected() {
 
     match err {
         GatewayError::OrderRejected { reject_code, .. } => {
-            // submit_order uses execute_with_retry which uses default_error_mapper,
+            // submit_order uses default_error_mapper,
             // passing through raw Alpaca codes (no Alpaca-specific mapping).
             assert_eq!(reject_code.as_deref(), Some("insufficient_buying_power"));
         }
         other => panic!("Expected OrderRejected, got: {other:?}"),
     }
+}
+
+// --- Submits whose outcome is unknown --------------------------------------
+//
+// A submit that times out, loses its connection or gets a 5xx may still have
+// placed the order. Resending it blindly can place a second one.
+
+const ORDER_BY_CLIENT_ID: &str = "/v2/orders:by_client_order_id";
+
+/// Answer the next `times` order POSTs with `response`.
+async fn mount_submit(server: &MockServer, times: u64, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/v2/orders"))
+        .respond_with(response)
+        .up_to_n_times(times)
+        .mount(server)
+        .await;
+}
+
+/// The `client_order_id` of each order POST received, in order.
+async fn submitted_client_order_ids(server: &MockServer) -> Vec<Option<String>> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| {
+            let body: serde_json::Value = r.body_json().unwrap();
+            body["client_order_id"].as_str().map(String::from)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn submit_with_a_lost_response_returns_the_live_order_without_resending() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    Mock::given(method("POST"))
+        .and(path("/v2/orders"))
+        .respond_with_err(|_: &wiremock::Request| {
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "response lost")
+        })
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // Were the order sent again, the broker would place a second one.
+    mount_submit(
+        &server,
+        1,
+        ResponseTemplate::new(200).set_body_json(alpaca_order_json(&json!({"id": "second-order"}))),
+    )
+    .await;
+    mount_json(
+        &server,
+        "GET",
+        ORDER_BY_CLIENT_ID,
+        200,
+        alpaca_order_json(&json!({"id": "first-order"})),
+    )
+    .await;
+
+    let handle = adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap();
+
+    let sent = submitted_client_order_ids(&server).await;
+    assert_eq!(sent.len(), 1, "order was sent more than once: {sent:?}");
+    assert_eq!(handle.id, "first-order");
+
+    // The lookup used the id the gateway generated for the order.
+    let client_order_id = sent[0].as_deref().expect("no client order id was sent");
+    let requests = server.received_requests().await.unwrap();
+    let lookup = requests
+        .iter()
+        .find(|r| r.method.as_str() == "GET")
+        .unwrap();
+    assert_eq!(
+        lookup.url.query_pairs().next().unwrap(),
+        ("client_order_id".into(), client_order_id.into())
+    );
+}
+
+#[tokio::test]
+async fn submit_the_broker_never_received_is_resent_with_the_callers_id() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    mount_submit(&server, 1, ResponseTemplate::new(504)).await;
+    mount_submit(
+        &server,
+        1,
+        ResponseTemplate::new(200).set_body_json(alpaca_order_json(&json!({}))),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(ORDER_BY_CLIENT_ID))
+        .and(query_param("client_order_id", "my id&1"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut request = market_buy("AAPL", dec!(10));
+    request.client_order_id = Some("my id&1".to_string());
+    let handle = adapter.submit_order(&request).await.unwrap();
+
+    assert_eq!(handle.id, "order-abc-123");
+    assert_eq!(
+        submitted_client_order_ids(&server).await,
+        vec![Some("my id&1".to_string()); 2]
+    );
+}
+
+#[tokio::test]
+async fn submit_is_not_resent_while_the_order_lookup_fails() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    mount_submit(&server, u64::MAX, ResponseTemplate::new(504)).await;
+    // Not a retryable status, and not an answer about the order either.
+    mount_json(&server, "GET", ORDER_BY_CLIENT_ID, 429, json!({})).await;
+
+    let err = adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap_err();
+
+    let sent = submitted_client_order_ids(&server).await;
+    assert_eq!(sent.len(), 1, "order was sent more than once: {sent:?}");
+    // The caller must be able to find the order, and must not be told that it
+    // was only rate limited.
+    match err {
+        GatewayError::ProviderError { message, .. } => {
+            let client_order_id = sent[0].as_deref().unwrap();
+            assert!(message.contains(client_order_id), "got: {message}");
+        }
+        other => panic!("Expected ProviderError, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn submit_rejected_as_a_duplicate_on_resend_returns_the_live_order() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    // The first submit reaches the order book only after the lookup has run.
+    mount_submit(&server, 1, ResponseTemplate::new(504)).await;
+    mount_submit(
+        &server,
+        1,
+        ResponseTemplate::new(422)
+            .set_body_json(json!({"message": "client_order_id must be unique"})),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(ORDER_BY_CLIENT_ID))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_json(
+        &server,
+        "GET",
+        ORDER_BY_CLIENT_ID,
+        200,
+        alpaca_order_json(&json!({})),
+    )
+    .await;
+
+    let handle = adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap();
+
+    assert_eq!(handle.id, "order-abc-123");
+}
+
+#[tokio::test]
+async fn submit_accepted_with_an_unreadable_body_returns_the_live_order() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    mount_submit(
+        &server,
+        u64::MAX,
+        ResponseTemplate::new(200).set_body_string("{\"id\": \"order-ab"),
+    )
+    .await;
+    mount_json(
+        &server,
+        "GET",
+        ORDER_BY_CLIENT_ID,
+        200,
+        alpaca_order_json(&json!({})),
+    )
+    .await;
+
+    let handle = adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap();
+
+    assert_eq!(handle.id, "order-abc-123");
+    assert_eq!(submitted_client_order_ids(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn rate_limited_submit_is_resent_without_a_lookup() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    mount_submit(&server, 1, ResponseTemplate::new(429)).await;
+    mount_submit(
+        &server,
+        1,
+        ResponseTemplate::new(200).set_body_json(alpaca_order_json(&json!({}))),
+    )
+    .await;
+
+    adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap();
+
+    let sent = submitted_client_order_ids(&server).await;
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].is_some());
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
