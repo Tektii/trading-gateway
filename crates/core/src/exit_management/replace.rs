@@ -231,6 +231,7 @@ impl ExitHandler {
                     "Position unprotected — exit leg cancelled and could not be re-established"
                 );
                 self.update_entry_to_failed(placeholder_id, &restore_error.to_string(), 0);
+                self.record_cancelled_order(placeholder_id, &resting.order_id);
                 Err(ReplaceExitLegError::Unprotected {
                     cancelled_order_id: resting.order_id.clone(),
                     source: replace_error,
@@ -246,6 +247,18 @@ impl ExitHandler {
         self.pending_by_placeholder
             .get(placeholder_id)
             .map_or(0, |entry| entry.value().status.actual_orders().len())
+    }
+
+    /// Record that a failed leg's order was cancelled, so it no longer counts as live.
+    fn record_cancelled_order(&self, placeholder_id: &str, order_id: &str) {
+        if let Some(mut entry) = self.pending_by_placeholder.get_mut(placeholder_id)
+            && let ExitEntryStatus::Failed { actual_orders, .. } = &mut entry.status
+            && let Some(order) = actual_orders.iter_mut().find(|o| o.order_id == order_id)
+        {
+            order.status = ActualOrderStatus::Cancelled {
+                cancelled_at: chrono::Utc::now(),
+            };
+        }
     }
 
     /// Point the entry at the order now holding the leg, at its new trigger.

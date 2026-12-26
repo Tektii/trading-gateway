@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tektii_gateway_core::adapter::TradingAdapter;
@@ -29,6 +30,8 @@ pub struct MockTradingAdapter {
     bracket_strategy: BracketStrategy,
     orders: Mutex<HashMap<String, Order>>,
     positions: Mutex<Vec<Position>>,
+    get_order_errors: Mutex<VecDeque<GatewayError>>,
+    get_order_delay: Duration,
     get_orders_error: Mutex<Option<GatewayError>>,
     get_positions_error: Mutex<Option<GatewayError>>,
     account: Mutex<Account>,
@@ -38,7 +41,7 @@ pub struct MockTradingAdapter {
     submitted_orders: Mutex<Vec<OrderRequest>>,
     submit_order_responses: Mutex<VecDeque<GatewayResult<OrderHandle>>>,
     cancelled_orders: Mutex<Vec<String>>,
-    cancel_order_responses: Mutex<HashMap<String, GatewayResult<CancelOrderResult>>>,
+    cancel_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<CancelOrderResult>>>>,
     close_position_responses: Mutex<HashMap<String, GatewayResult<OrderHandle>>>,
     modified_orders: Mutex<Vec<(String, ModifyOrderRequest)>>,
     modify_order_responses: Mutex<HashMap<String, GatewayResult<ModifyOrderResult>>>,
@@ -55,6 +58,8 @@ impl MockTradingAdapter {
             bracket_strategy: BracketStrategy::None,
             orders: Mutex::new(HashMap::new()),
             positions: Mutex::new(Vec::new()),
+            get_order_errors: Mutex::new(VecDeque::new()),
+            get_order_delay: Duration::ZERO,
             get_orders_error: Mutex::new(None),
             get_positions_error: Mutex::new(None),
             account: Mutex::new(test_account()),
@@ -111,6 +116,20 @@ impl MockTradingAdapter {
     #[must_use]
     pub fn with_position(self, position: Position) -> Self {
         self.positions.lock().expect("lock").push(position);
+        self
+    }
+
+    /// Enqueue an error for the next `get_order()` call (FIFO).
+    #[must_use]
+    pub fn with_get_order_error(self, error: GatewayError) -> Self {
+        self.get_order_errors.lock().expect("lock").push_back(error);
+        self
+    }
+
+    /// Make every `get_order()` call take this long to answer.
+    #[must_use]
+    pub const fn with_get_order_delay(mut self, delay: Duration) -> Self {
+        self.get_order_delay = delay;
         self
     }
 
@@ -179,7 +198,7 @@ impl MockTradingAdapter {
         self
     }
 
-    /// Set the response for `cancel_order()` on a specific order ID.
+    /// Enqueue a response for the next `cancel_order()` call on a specific order ID (FIFO).
     #[must_use]
     pub fn with_cancel_order_response(
         self,
@@ -189,7 +208,9 @@ impl MockTradingAdapter {
         self.cancel_order_responses
             .lock()
             .expect("lock")
-            .insert(order_id.to_string(), response);
+            .entry(order_id.to_string())
+            .or_default()
+            .push_back(response);
         self
     }
 
@@ -312,6 +333,14 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_order(&self, order_id: &str) -> GatewayResult<Order> {
+        if !self.get_order_delay.is_zero() {
+            tokio::time::sleep(self.get_order_delay).await;
+        }
+
+        if let Some(error) = self.get_order_errors.lock().expect("lock").pop_front() {
+            return Err(error);
+        }
+
         let order = self
             .orders
             .lock()
@@ -422,7 +451,8 @@ impl TradingAdapter for MockTradingAdapter {
             .cancel_order_responses
             .lock()
             .expect("lock")
-            .remove(order_id)
+            .get_mut(order_id)
+            .and_then(VecDeque::pop_front)
         {
             return response;
         }
