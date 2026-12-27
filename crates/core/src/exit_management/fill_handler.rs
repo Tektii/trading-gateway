@@ -128,6 +128,7 @@ impl ExitHandler {
             return Vec::new();
         }
 
+        self.restore_replaced_exits(primary_order_id);
         let mut placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
 
         if placeholder_ids.is_empty() {

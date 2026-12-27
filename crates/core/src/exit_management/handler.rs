@@ -106,6 +106,9 @@ pub struct ExitHandler {
     pub(super) unmatched_fills: DashMap<String, BufferedFill>,
     /// Orders that ended unfilled with no exits registered yet, and when.
     pub(super) ended_primaries: DashMap<String, std::time::Instant>,
+    /// Exits taken off orders that a modify replaced, and when. Put back if the
+    /// original turns out to have filled.
+    pub(super) replaced_exits: DashMap<String, (Vec<ExitEntry>, std::time::Instant)>,
     /// Serializes fill processing. Fills normally arrive on the event-router
     /// task, but `process_buffered_fill` runs on the submit task; interleaved
     /// processing of successive fills for the same parent could double-place
@@ -139,6 +142,7 @@ impl ExitHandler {
             pending_by_primary: DashMap::new(),
             unmatched_fills: DashMap::new(),
             ended_primaries: DashMap::new(),
+            replaced_exits: DashMap::new(),
             fill_processing_lock: tokio::sync::Mutex::new(()),
             config,
             circuit_breaker: RwLock::new(circuit_breaker),
@@ -335,7 +339,7 @@ impl ExitHandler {
         self.insert_entry_inner(entry);
     }
 
-    fn insert_entry_inner(&self, entry: ExitEntry) {
+    pub(super) fn insert_entry_inner(&self, entry: ExitEntry) {
         let placeholder_id = entry.placeholder_id.clone();
         let primary_order_id = entry.primary_order_id.clone();
 

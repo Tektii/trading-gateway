@@ -185,6 +185,66 @@ impl ExitHandler {
             && !self.unmatched_fills.contains_key(&entry.primary_order_id)
     }
 
+    /// The exits still waiting for a primary order's first fill.
+    #[must_use]
+    pub fn waiting_exits(&self, primary_order_id: &str) -> Vec<ExitEntry> {
+        self.get_placeholders_for_primary(primary_order_id)
+            .iter()
+            .filter_map(|placeholder_id| self.get_entry(placeholder_id))
+            .filter(ExitEntry::is_awaiting_first_fill)
+            .collect()
+    }
+
+    /// Take the exits off an order that a modify replaced with a new one.
+    ///
+    /// Returns `false`, changing nothing, if the order has filled at all: its exits
+    /// then cover a real position. The exits are remembered for a while, because a
+    /// broker can accept a replace and still fill the original.
+    pub async fn detach_replaced_exits(&self, primary_order_id: &str) -> bool {
+        let _fill_guard = self.fill_processing_lock.lock().await;
+
+        let placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
+        let has_filled = placeholder_ids
+            .iter()
+            .filter_map(|placeholder_id| self.get_entry(placeholder_id))
+            .any(|entry| entry.last_attempted_fill_qty.is_some());
+        if has_filled {
+            return false;
+        }
+
+        let waiting: Vec<ExitEntry> = placeholder_ids
+            .iter()
+            .filter_map(|placeholder_id| self.pending_by_placeholder.remove(placeholder_id))
+            .map(|(_, entry)| entry)
+            .filter(ExitEntry::is_awaiting_first_fill)
+            .collect();
+        self.remove_batch_from_secondary_index(
+            primary_order_id,
+            &placeholder_ids.into_iter().collect(),
+        );
+
+        self.replaced_exits
+            .retain(|_, (_, detached_at)| detached_at.elapsed() <= EARLY_EVENT_TTL);
+        if !waiting.is_empty() {
+            self.replaced_exits
+                .insert(primary_order_id.to_string(), (waiting, Instant::now()));
+        }
+        true
+    }
+
+    /// Put back the exits of a replaced order that filled after all.
+    pub(super) fn restore_replaced_exits(&self, primary_order_id: &str) {
+        if let Some((_, (entries, _))) = self.replaced_exits.remove(primary_order_id) {
+            info!(
+                primary_order_id,
+                "Replaced order filled — restoring its exits"
+            );
+            for entry in entries {
+                self.insert_entry_inner(entry);
+            }
+        }
+    }
+
     /// Cancel every SL/TP order for a symbol whose position closed.
     ///
     /// Exits whose own entry order has not filled yet are left alone: they protect a
