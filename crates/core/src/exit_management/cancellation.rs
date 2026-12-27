@@ -195,6 +195,18 @@ impl ExitHandler {
     ) -> Vec<CancelledExitInfo> {
         let _fill_guard = self.fill_processing_lock.lock().await;
 
+        // A failed exit with nothing to cancel is over too. Left `Failed`, the next
+        // reconnect would announce a position that no longer exists as unprotected.
+        for mut entry in self.pending_by_placeholder.iter_mut() {
+            let failed = matches!(entry.status, ExitEntryStatus::Failed { .. });
+            if entry.symbol == symbol && failed && entry.status.finished_at().is_some() {
+                entry.set_status(ExitEntryStatus::Cancelled {
+                    cancelled_at: Utc::now(),
+                    reason: CancellationReason::PositionClosed,
+                });
+            }
+        }
+
         let entries_to_cancel: Vec<(String, Vec<String>)> = self
             .pending_by_placeholder
             .iter()
@@ -212,7 +224,6 @@ impl ExitHandler {
                     .map(|order| order.order_id.clone())
                     .collect();
                 match &e.status {
-                    ExitEntryStatus::Failed { .. } if order_ids.is_empty() => None,
                     ExitEntryStatus::Cancelled { .. } | ExitEntryStatus::Expired { .. } => None,
                     _ => Some((entry.key().clone(), order_ids)),
                 }

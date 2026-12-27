@@ -156,7 +156,7 @@ async fn cancel_overtaking_its_partial_fill_still_gets_the_fill_protected() {
     assert_eq!(f.cancelled_on_position_close().await, ["sl-1", "tp-1"]);
 }
 
-/// A leg whose placement was deferred is still `Pending` although it saw a fill.
+/// A leg refused on a partial fill is still `Pending` although it saw a fill.
 /// It is kept even if the broker's cancel event omits the filled quantity.
 #[tokio::test]
 async fn leg_that_saw_a_fill_is_kept_even_when_unplaced() {
