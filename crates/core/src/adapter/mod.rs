@@ -91,7 +91,7 @@ pub trait TradingAdapter: Send + Sync {
     /// Whether `close_position` can leave a limit order waiting at the broker.
     ///
     /// When it can, the gateway looks for limit closes that outlived their
-    /// position after every fill; see [`crate::limit_close`].
+    /// position after every order that filled; see [`crate::limit_close`].
     fn supports_limit_close(&self) -> bool {
         false
     }

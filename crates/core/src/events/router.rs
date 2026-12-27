@@ -356,8 +356,11 @@ impl EventRouter {
         // Broadcast to strategies AFTER exit handler completes
         self.broadcast_order_event(event, order, parent_order_id);
 
-        // The fill may have closed a position that a limit close is waiting on.
-        if Self::is_fill_event(event)
+        // The order may have closed a position that a limit close is waiting on.
+        // Looked at once it ends, not at each partial fill: an order can fill in
+        // many parts, and every look is a request to the broker.
+        if order.status.is_terminal()
+            && !order.filled_quantity.is_zero()
             && let Some(adapter) = self.adapter.get()
         {
             limit_close::cancel_orphans_in_background(adapter);

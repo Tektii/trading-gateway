@@ -68,20 +68,39 @@ fn router_for(adapter: &Arc<MockTradingAdapter>) -> EventRouter {
 
 /// Deliver the fill of a stop-loss, then let every look for orphans finish.
 async fn cancelled_after_a_stop_fills(adapter: MockTradingAdapter) -> Vec<String> {
+    cancelled_after(adapter, OrderEventType::OrderFilled, OrderStatus::Filled).await
+}
+
+async fn cancelled_after(
+    adapter: MockTradingAdapter,
+    event: OrderEventType,
+    status: OrderStatus,
+) -> Vec<String> {
     let adapter = Arc::new(adapter);
-    let router = router_for(&adapter);
     let stop = Order {
         id: "stop-1".to_string(),
         side: Side::Sell,
-        status: OrderStatus::Filled,
+        status,
         filled_quantity: dec!(1),
         ..test_order()
     };
-    router
-        .handle_order_event(OrderEventType::OrderFilled, &stop, None)
+    router_for(&adapter)
+        .handle_order_event(event, &stop, None)
         .await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     adapter.cancelled_orders()
+}
+
+/// An order can fill in many parts, and each look costs the broker a request.
+#[tokio::test(start_paused = true)]
+async fn orphans_are_looked_for_when_an_order_ends_not_at_each_partial_fill() {
+    let partial = OrderEventType::OrderPartiallyFilled;
+    let cancelled = cancelled_after(broker(), partial, OrderStatus::PartiallyFilled).await;
+    assert!(cancelled.is_empty(), "cancelled: {cancelled:?}");
+
+    let ended = OrderEventType::OrderCancelled;
+    let cancelled = cancelled_after(broker(), ended, OrderStatus::Cancelled).await;
+    assert!(cancelled.contains(&"close-1".to_string()));
 }
 
 #[tokio::test(start_paused = true)]
