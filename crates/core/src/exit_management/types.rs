@@ -723,7 +723,7 @@ pub enum PlacementOutcome {
         #[allow(dead_code)]
         order: Box<crate::models::Order>,
     },
-    /// Order placement failed after all retries.
+    /// Order placement failed after all retries, or the broker refused the order.
     Failed {
         /// Human-readable error message.
         error: String,
@@ -732,7 +732,7 @@ pub enum PlacementOutcome {
     },
     /// Entry was already processed (double-fill prevention).
     AlreadyProcessed,
-    /// Placement deferred until full fill (wash trade prevention).
+    /// No order was sent to the broker for this fill.
     Deferred {
         /// Reason for deferral.
         reason: String,
@@ -797,7 +797,7 @@ impl PlacementResult {
         }
     }
 
-    /// Create a deferred result (waiting for full fill).
+    /// Create a deferred result (no order was sent to the broker).
     #[must_use]
     pub const fn deferred(placeholder_id: String, order_type: ExitLegType, reason: String) -> Self {
         Self {
@@ -819,7 +819,7 @@ impl PlacementResult {
         matches!(self.outcome, PlacementOutcome::Failed { .. })
     }
 
-    /// Check if this placement was deferred (waiting for full fill).
+    /// Check if this placement was deferred (no order was sent to the broker).
     #[must_use]
     pub const fn is_deferred(&self) -> bool {
         matches!(self.outcome, PlacementOutcome::Deferred { .. })

@@ -540,8 +540,14 @@ impl ExitHandler {
                 self.handle_successful_placement(placeholder_id, &entry, placed_order, partial_fill)
             }
             Err((err, retry_count)) => {
-                self.handle_placement_error(placeholder_id, &entry, err, retry_count)
-                    .await
+                self.handle_placement_error(
+                    placeholder_id,
+                    &entry,
+                    err,
+                    retry_count,
+                    is_partial_fill,
+                )
+                .await
             }
         }
     }
@@ -595,32 +601,23 @@ impl ExitHandler {
         entry: &ExitEntry,
         err: PlaceOrderError,
         retry_count: u32,
+        is_partial_fill: bool,
     ) -> PlacementResult {
         match err {
-            PlaceOrderError::InsufficientBalance { message, .. } => {
-                warn!(
-                    placeholder_id,
-                    message = %message,
-                    "Insufficient balance for exit order - deferring"
-                );
-                PlacementResult::deferred(
-                    placeholder_id.to_string(),
-                    entry.order_type,
-                    format!("Insufficient balance: {message}"),
-                )
-            }
-            PlaceOrderError::WashTrade { message } => {
-                warn!(
-                    placeholder_id,
-                    message = %message,
-                    "Wash trade detected - deferring"
-                );
-                PlacementResult::deferred(
-                    placeholder_id.to_string(),
-                    entry.order_type,
-                    format!("Wash trade prevention: {message}"),
-                )
-            }
+            PlaceOrderError::InsufficientBalance { message, .. } => self.handle_refusal(
+                placeholder_id,
+                entry,
+                format!("Insufficient balance: {message}"),
+                retry_count,
+                is_partial_fill,
+            ),
+            PlaceOrderError::WashTrade { message } => self.handle_refusal(
+                placeholder_id,
+                entry,
+                format!("Wash trade prevention: {message}"),
+                retry_count,
+                is_partial_fill,
+            ),
             PlaceOrderError::Failed {
                 message, category, ..
             } => {
@@ -654,6 +651,36 @@ impl ExitHandler {
                 )
             }
         }
+    }
+
+    /// Handle the broker refusing an exit for its size or as a wash trade.
+    ///
+    /// Reported as failed either way, so the strategy hears that the position is
+    /// unprotected. After a partial fill the entry keeps its status, because the
+    /// next fill places it again; after a full fill nothing would, so it is `Failed`.
+    fn handle_refusal(
+        &self,
+        placeholder_id: &str,
+        entry: &ExitEntry,
+        error: String,
+        retry_count: u32,
+        is_partial_fill: bool,
+    ) -> PlacementResult {
+        warn!(
+            placeholder_id,
+            error = %error,
+            retry_on_next_fill = is_partial_fill,
+            "Exit order refused (not counted toward circuit breaker)"
+        );
+        if !is_partial_fill {
+            self.update_entry_to_failed(placeholder_id, &error, retry_count);
+        }
+        PlacementResult::failed(
+            placeholder_id.to_string(),
+            entry.order_type,
+            error,
+            retry_count,
+        )
     }
 
     /// Place an order with retry logic.
