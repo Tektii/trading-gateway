@@ -10,7 +10,7 @@ use super::{MarginMode, OrderStatus, OrderType, RejectReason, Side, TimeInForce,
 use crate::error::GatewayError;
 
 /// Request to submit a new order.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, Validate)]
 #[serde(rename_all = "snake_case")]
 pub struct OrderRequest {
     /// Symbol in the provider's native format, exactly as subscribed (e.g., "F:EURUSD", "AAPL").

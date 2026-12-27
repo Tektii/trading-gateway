@@ -508,9 +508,10 @@ pub async fn get_position(
 /// stop-loss and take-profit stay live while it does. If the broker refuses it
 /// because one of them is live, that refusal is returned.
 ///
-/// On Alpaca, the gateway cancels the waiting order if the position closes some
-/// other way first, or if less is left of it than the order would close. Binance
-/// gets no such cancel. Other providers refuse `LIMIT` as unsupported.
+/// On Alpaca and Oanda, the gateway cancels the waiting order if the position
+/// closes some other way first, or if less is left of it than the order would
+/// close. Binance gets no such cancel. Other providers refuse `LIMIT` as
+/// unsupported, and so does Oanda for one of several trades on the same side.
 #[utoipa::path(
     delete,
     path = "/positions/{position_id}",

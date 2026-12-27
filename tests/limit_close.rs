@@ -143,6 +143,39 @@ async fn a_waiting_limit_close_is_cancelled_when_the_position_changes_direction(
     assert!(cancelled.contains(&"close-1".to_string()));
 }
 
+/// Two trades on one symbol and side are listed as one position. A limit close
+/// for the first must not wait on to close the second.
+#[tokio::test(start_paused = true)]
+async fn a_limit_close_for_one_of_two_trades_is_cancelled_when_that_trade_closes() {
+    let for_trade = |id: &str, trade: &str| Order {
+        position_id: Some(trade.to_string()),
+        ..waiting_sell(id, "AAPL")
+    };
+    let whole_side = position("AAPL", PositionSide::Long);
+    let adapter = MockTradingAdapter::new(PLATFORM)
+        .with_limit_close()
+        .with_order(for_trade("for-closed-trade", "trade-1"))
+        .with_order(Order {
+            symbol: "MSFT".to_string(),
+            ..for_trade("for-open-position", "MSFT_LONG")
+        })
+        .with_position(Position {
+            id: "AAPL_LONG".to_string(),
+            ..whole_side
+        })
+        .with_position(Position {
+            id: "MSFT_LONG".to_string(),
+            ..position("MSFT", PositionSide::Long)
+        });
+
+    let cancelled = cancelled_after_a_stop_fills(adapter).await;
+    assert!(!cancelled.is_empty());
+    assert!(
+        cancelled.iter().all(|id| id == "for-closed-trade"),
+        "{cancelled:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_cancel_of_an_orphaned_limit_close_is_tried_again() {
     let refused = Err(GatewayError::ProviderUnavailable {

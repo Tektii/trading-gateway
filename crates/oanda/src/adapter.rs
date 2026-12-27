@@ -18,7 +18,7 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretBox};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, RwLock, broadcast, mpsc};
 use tracing::{debug, instrument, warn};
@@ -31,6 +31,7 @@ use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{
     ExitHandler, ExitHandlerConfig, ExitHandling, ExitLegType,
 };
+use tektii_gateway_core::limit_close;
 use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::websocket::messages::{AccountEventType, OrderEventType, WsMessage};
 use tektii_gateway_core::websocket::provider::ProviderEvent;
@@ -44,8 +45,8 @@ use tektii_gateway_core::adapter::{ProviderCapabilities, TradingAdapter};
 use tektii_gateway_core::models::{
     Account, Bar, BarParams, CancelOrderResult, Capabilities, ClosePositionRequest,
     ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order, OrderHandle, OrderQueryParams,
-    OrderStatus, Position, PositionSide, Quote, Side, Timeframe, Trade, TradeQueryParams,
-    TradingPlatform,
+    OrderRequest, OrderStatus, Position, PositionSide, Quote, Side, Timeframe, Trade,
+    TradeQueryParams, TradingPlatform,
 };
 
 /// Base URL for Oanda practice (demo) accounts.
@@ -60,6 +61,13 @@ const REDUCE_ONLY_POSITION_FILL: &str = "REDUCE_ONLY";
 
 /// Oanda `units` value meaning "the whole thing" on a close request.
 const ALL_UNITS: &str = "ALL";
+
+/// The most orders Oanda lists in one response.
+const MAX_ORDERS_LISTED: u32 = 500;
+
+/// How long after a limit close was placed the same close still counts as a
+/// retry of it, once it has filled.
+const RETRY_WINDOW: Duration = Duration::from_secs(600);
 
 /// The only `Trade.state` a caller can still act on.
 const OPEN_TRADE_STATE: &str = "OPEN";
@@ -94,6 +102,10 @@ pub struct OandaAdapter {
     /// receive from — Oanda's transaction stream omits `ORDER_FILL`, so the
     /// synchronous REST fill is the only fill signal.
     provider_event_tx: Arc<RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
+
+    /// Limit closes whose submit failed without Oanda saying whether it placed
+    /// them. Repeating the same close looks the earlier order up first.
+    unresolved_limit_closes: Mutex<Vec<OrderRequest>>,
 }
 
 impl OandaAdapter {
@@ -165,6 +177,7 @@ impl OandaAdapter {
             platform,
             circuit_breaker,
             provider_event_tx: Arc::new(RwLock::new(None)),
+            unresolved_limit_closes: Mutex::new(Vec::new()),
         })
     }
 
@@ -618,6 +631,13 @@ impl OandaAdapter {
 
         let status = Self::from_oanda_order_state(&oanda_order.state)?;
 
+        let client_extensions = oanda_order.client_extensions.unwrap_or_default();
+        // Only a limit close is tagged by the gateway; any other tag is the
+        // caller's own.
+        let position_id = client_extensions
+            .tag
+            .filter(|_| is_limit_close_id(client_extensions.id.as_deref()));
+
         let symbol = oanda_order
             .instrument
             .as_deref()
@@ -629,10 +649,7 @@ impl OandaAdapter {
 
         Ok(Order {
             id: oanda_order.id,
-            client_order_id: oanda_order
-                .client_extensions
-                .as_ref()
-                .and_then(|ext| ext.id.clone()),
+            client_order_id: client_extensions.id,
             symbol,
             side,
             order_type,
@@ -658,7 +675,7 @@ impl OandaAdapter {
                 .and_then(|ts| Decimal::from_str(&ts.distance).ok()),
             trailing_type: None,
             reject_reason: None,
-            position_id: None,
+            position_id,
             parent_order_id: None,
             reduce_only: oanda_order
                 .position_fill
@@ -966,6 +983,169 @@ impl OandaAdapter {
         self.close_trade(trade_id, units).await
     }
 
+    /// Close a position, or part of it, with a limit order that waits at Oanda.
+    async fn close_at_limit(
+        &self,
+        position_id: &str,
+        quantity: Option<Decimal>,
+        limit_price: Decimal,
+    ) -> GatewayResult<OrderHandle> {
+        if let PositionTarget::Trade(trade_id) = Self::parse_position_id(position_id) {
+            self.require_only_trade_on_its_side(&trade_id).await?;
+        }
+        let order = limit_close::order_for(self, position_id, quantity, limit_price).await?;
+        let Some(earlier) = self.unresolved_try_of(&order) else {
+            return self.send_limit_close(&order).await;
+        };
+
+        match self.find_limit_close(&earlier).await? {
+            Some(placed) => {
+                self.forget_unresolved(&earlier);
+                // A close that filled long ago answers an old request, not this one.
+                let is_over = placed.status == OrderStatus::Cancelled
+                    || (placed.status == OrderStatus::Filled
+                        && placed.created_at < Utc::now() - RETRY_WINDOW);
+                if is_over {
+                    self.send_limit_close(&order).await
+                } else {
+                    Ok(Self::handle_for(placed))
+                }
+            }
+            None => self.resend_limit_close(&earlier).await,
+        }
+    }
+
+    /// Send a limit close, and remember it if its outcome is unknown.
+    async fn send_limit_close(&self, order: &OrderRequest) -> GatewayResult<OrderHandle> {
+        let result = self.submit_order(order).await;
+        match &result {
+            Ok(_) => self.forget_unresolved(order),
+            Err(
+                GatewayError::ProviderError { .. }
+                | GatewayError::ProviderUnavailable { .. }
+                | GatewayError::Internal { .. },
+            ) => {
+                self.forget_unresolved(order);
+                self.unresolved_limit_closes().push(order.clone());
+            }
+            Err(_) => {}
+        }
+        result.map_err(|e| Self::name_order(e, order))
+    }
+
+    /// Send a limit close again that Oanda does not list, perhaps only not yet.
+    ///
+    /// It keeps its client order id. Oanda refuses one that a pending order
+    /// has, so this cannot leave two orders waiting.
+    async fn resend_limit_close(&self, earlier: &OrderRequest) -> GatewayResult<OrderHandle> {
+        let result = self.send_limit_close(earlier).await;
+        if let Err(GatewayError::InvalidRequest { .. } | GatewayError::OrderRejected { .. }) =
+            &result
+            && let Some(placed) = self.find_limit_close(earlier).await?
+        {
+            self.forget_unresolved(earlier);
+            return Ok(Self::handle_for(placed));
+        }
+        result
+    }
+
+    /// Refuse a trade that shares its instrument and side with another.
+    ///
+    /// Oanda has no limit order that closes one named trade, so it could close
+    /// the other one.
+    async fn require_only_trade_on_its_side(&self, trade_id: &str) -> GatewayResult<()> {
+        let trade = self.get_position(trade_id).await?;
+        let side = match trade.side {
+            PositionSide::Long => "LONG",
+            PositionSide::Short => "SHORT",
+        };
+        let whole_side = format!("{}_{side}", trade.symbol);
+        if self.get_position(&whole_side).await?.quantity > trade.quantity {
+            return Err(GatewayError::unsupported(
+                format!(
+                    "close_position at a limit price for one of several trades \
+                     (close {whole_side} instead)"
+                ),
+                "oanda",
+            ));
+        }
+        Ok(())
+    }
+
+    fn unresolved_limit_closes(&self) -> MutexGuard<'_, Vec<OrderRequest>> {
+        self.unresolved_limit_closes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget_unresolved(&self, order: &OrderRequest) {
+        self.unresolved_limit_closes()
+            .retain(|kept| kept.client_order_id != order.client_order_id);
+    }
+
+    /// The unresolved limit close that `order` repeats, if there is one.
+    ///
+    /// The caller of a limit close cannot name its client order id, so a retry
+    /// arrives under a new one and has to be matched on everything else.
+    fn unresolved_try_of(&self, order: &OrderRequest) -> Option<OrderRequest> {
+        let repeats = |earlier: &&OrderRequest| {
+            let same_id = OrderRequest {
+                client_order_id: earlier.client_order_id.clone(),
+                ..order.clone()
+            };
+            same_id == **earlier
+        };
+        self.unresolved_limit_closes().iter().find(repeats).cloned()
+    }
+
+    /// Look up a limit close by its client order id, in every state.
+    ///
+    /// Only that order is translated: the listing can hold types the gateway
+    /// does not know, and one of those must not hide it.
+    async fn find_limit_close(&self, order: &OrderRequest) -> GatewayResult<Option<Order>> {
+        let url = self.account_url(&format!(
+            "/orders?state=ALL&instrument={}&count={MAX_ORDERS_LISTED}",
+            order.symbol
+        ));
+        let listed: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
+        if let Err(error) = &listed {
+            self.record_if_outage(error).await;
+        }
+
+        listed
+            .map_err(|e| Self::name_order(e, order))?
+            .orders
+            .into_iter()
+            .find(|placed| {
+                let extensions = placed.client_extensions.as_ref();
+                extensions.and_then(|e| e.id.as_ref()) == order.client_order_id.as_ref()
+            })
+            .map(Self::translate_oanda_order)
+            .transpose()
+    }
+
+    fn handle_for(order: Order) -> OrderHandle {
+        OrderHandle {
+            id: order.id,
+            client_order_id: order.client_order_id,
+            correlation_id: None,
+            status: order.status,
+        }
+    }
+
+    /// Add the client order id, which the caller has never seen, to an error
+    /// that leaves the order's outcome unknown.
+    fn name_order(mut error: GatewayError, order: &OrderRequest) -> GatewayError {
+        if let GatewayError::ProviderError { message, .. }
+        | GatewayError::ProviderUnavailable { message }
+        | GatewayError::Internal { message, .. } = &mut error
+            && let Some(id) = &order.client_order_id
+        {
+            message.push_str(&format!(" (client_order_id {id})"));
+        }
+        error
+    }
+
     /// Map HTTP status + response body to `GatewayError`.
     fn map_http_error(status: reqwest::StatusCode, body: &serde_json::Value) -> GatewayError {
         let message = body
@@ -1087,6 +1267,11 @@ fn parse_price(price: Option<&str>) -> Option<Decimal> {
     price.and_then(|p| Decimal::from_str(p).ok())
 }
 
+/// Whether a client order id marks its order as a limit close.
+fn is_limit_close_id(client_order_id: Option<&str>) -> bool {
+    client_order_id.is_some_and(limit_close::is_marker)
+}
+
 /// Map an Oanda reject reason string to a canonical reject code.
 ///
 /// Known Oanda reasons are mapped to `reject_codes::*` constants.
@@ -1119,6 +1304,10 @@ impl TradingAdapter for OandaAdapter {
 
     fn provider_name(&self) -> &'static str {
         "oanda"
+    }
+
+    fn supports_limit_close(&self) -> bool {
+        true
     }
 
     fn provider_event_sender(
@@ -1219,7 +1408,12 @@ impl TradingAdapter for OandaAdapter {
             .filter(|id| !id.is_empty())
             .map(|id| OandaClientExtensions {
                 id: Some(id.to_string()),
-                tag: None,
+                // Oanda does not say which position an order closes, so a limit
+                // close carries it.
+                tag: request
+                    .position_id
+                    .clone()
+                    .filter(|_| limit_close::is_marker(id)),
                 comment: None,
             });
 
@@ -1436,10 +1630,12 @@ impl TradingAdapter for OandaAdapter {
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
         self.check_circuit_breaker().await?;
 
-        let mut url = self.account_url("/orders");
+        // Oanda lists 50 unless asked for more.
+        let count = params.limit.unwrap_or(50).min(MAX_ORDERS_LISTED);
+        let mut url = self.account_url(&format!("/orders?count={count}"));
 
         if let Some(ref symbol) = params.symbol {
-            url = format!("{url}?instrument={symbol}");
+            url = format!("{url}&instrument={symbol}");
         }
 
         let result: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
@@ -1517,6 +1713,15 @@ impl TradingAdapter for OandaAdapter {
             .or(current.stop_price)
             .map(|d| d.to_string());
 
+        // Oanda puts the change on a new order, so a limit close needs a new
+        // marker to stay recognisable as one.
+        let client_extensions =
+            is_limit_close_id(current.client_order_id.as_deref()).then(|| OandaClientExtensions {
+                id: Some(limit_close::new_client_order_id()),
+                tag: current.position_id.clone(),
+                comment: None,
+            });
+
         let replacement = OandaOrderRequestWrapper {
             order: OandaOrderRequest {
                 order_type: oanda_type.to_string(),
@@ -1528,7 +1733,7 @@ impl TradingAdapter for OandaAdapter {
                 stop_loss_on_fill: None,
                 take_profit_on_fill: None,
                 trailing_stop_loss_on_fill: None,
-                client_extensions: None,
+                client_extensions,
             },
         };
 
@@ -1773,7 +1978,11 @@ impl TradingAdapter for OandaAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
-        request.require_market_close("oanda")?;
+        if let Some(limit_price) = request.close_limit_price("oanda")? {
+            return self
+                .close_at_limit(position_id, request.quantity, limit_price)
+                .await;
+        }
         self.check_circuit_breaker().await?;
 
         let (oanda_instrument, requested_side) = match Self::parse_position_id(position_id) {
