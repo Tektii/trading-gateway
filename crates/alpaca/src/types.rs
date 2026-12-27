@@ -91,7 +91,7 @@ pub struct AlpacaActivity {
 }
 
 /// Alpaca order request
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AlpacaOrderRequest {
     pub symbol: String,
     /// Quantity as string
@@ -125,13 +125,13 @@ pub struct AlpacaOrderRequest {
 }
 
 /// Alpaca stop loss configuration for bracket orders
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AlpacaStopLoss {
     pub stop_price: String,
 }
 
 /// Alpaca take profit configuration for bracket orders
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AlpacaTakeProfit {
     pub limit_price: String,
 }

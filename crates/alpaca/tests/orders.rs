@@ -5,8 +5,10 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
+use tektii_gateway_core::exit_management::{ExitEntryStatus, ExitHandler, ExitHandlerConfig};
 use tektii_gateway_core::models::{
     ModifyOrderRequest, OrderQueryParams, OrderRequest, OrderStatus, OrderType, Side, TimeInForce,
+    TradingPlatform,
 };
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
@@ -233,6 +235,16 @@ async fn mount_submit(server: &MockServer, times: u64, response: ResponseTemplat
         .await;
 }
 
+/// Answer the next `times` lookups by client order id with `response`.
+async fn mount_lookup(server: &MockServer, times: u64, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(ORDER_BY_CLIENT_ID))
+        .respond_with(response)
+        .up_to_n_times(times)
+        .mount(server)
+        .await;
+}
+
 /// The `client_order_id` of each order POST received, in order.
 async fn submitted_client_order_ids(server: &MockServer) -> Vec<Option<String>> {
     server
@@ -352,6 +364,8 @@ async fn submit_is_not_resent_while_the_order_lookup_fails() {
         GatewayError::ProviderError { message, .. } => {
             let client_order_id = sent[0].as_deref().unwrap();
             assert!(message.contains(client_order_id), "got: {message}");
+            // Exit management would read this as rate limiting too.
+            assert!(!message.contains("Too Many Requests"), "got: {message}");
         }
         other => panic!("Expected ProviderError, got: {other:?}"),
     }
@@ -421,6 +435,157 @@ async fn submit_accepted_with_an_unreadable_body_returns_the_live_order() {
 
     assert_eq!(handle.id, "order-abc-123");
     assert_eq!(submitted_client_order_ids(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn submit_accepted_but_not_yet_listed_is_looked_up_again_and_not_resent() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    mount_submit(
+        &server,
+        u64::MAX,
+        ResponseTemplate::new(200).set_body_string("{\"id\": \"order-ab"),
+    )
+    .await;
+    mount_lookup(&server, 2, ResponseTemplate::new(404)).await;
+    mount_lookup(
+        &server,
+        u64::MAX,
+        ResponseTemplate::new(200).set_body_json(alpaca_order_json(&json!({}))),
+    )
+    .await;
+
+    let handle = adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap();
+
+    assert_eq!(handle.id, "order-abc-123");
+    assert_eq!(submitted_client_order_ids(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn submit_that_stays_unresolved_names_the_generated_client_order_id() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    mount_submit(&server, u64::MAX, ResponseTemplate::new(504)).await;
+    mount_lookup(&server, u64::MAX, ResponseTemplate::new(404)).await;
+
+    let err = adapter
+        .submit_order(&market_buy("AAPL", dec!(10)))
+        .await
+        .unwrap_err();
+
+    let sent = submitted_client_order_ids(&server).await;
+    let client_order_id = sent[0].as_deref().unwrap();
+    assert!(err.to_string().contains(client_order_id), "got: {err}");
+}
+
+/// The first submit goes live but its response and every lookup in that call
+/// are lost. The broker then rejects any other submit under the same id.
+async fn mount_order_live_but_unconfirmed(server: &MockServer) {
+    mount_submit(server, 1, ResponseTemplate::new(504)).await;
+    mount_submit(
+        server,
+        u64::MAX,
+        ResponseTemplate::new(422)
+            .set_body_json(json!({"message": "client_order_id must be unique"})),
+    )
+    .await;
+    // Three lookups in the retry loop and one before the failure is reported.
+    mount_lookup(server, 4, ResponseTemplate::new(503)).await;
+    mount_lookup(
+        server,
+        u64::MAX,
+        ResponseTemplate::new(200).set_body_json(alpaca_order_json(&json!({"id": "live"}))),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn repeating_an_unresolved_submit_returns_the_live_order() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_order_live_but_unconfirmed(&server).await;
+
+    let mut request = market_buy("AAPL", dec!(10));
+    request.client_order_id = Some("mine".to_string());
+    adapter.submit_order(&request).await.unwrap_err();
+    let handle = adapter.submit_order(&request).await.unwrap();
+
+    assert_eq!(handle.id, "live");
+    assert_eq!(submitted_client_order_ids(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_different_order_under_an_unresolved_id_is_rejected() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_order_live_but_unconfirmed(&server).await;
+
+    let mut request = market_buy("AAPL", dec!(10));
+    request.client_order_id = Some("mine".to_string());
+    adapter.submit_order(&request).await.unwrap_err();
+    request.quantity = dec!(20);
+    let err = adapter.submit_order(&request).await.unwrap_err();
+
+    assert!(
+        matches!(err, GatewayError::OrderRejected { .. }),
+        "Expected OrderRejected, got: {err:?}"
+    );
+}
+
+/// Fill a crypto entry with a stop loss, and return the stop's status once the
+/// gateway has tried to place it.
+async fn place_stop_for(
+    adapter: &tektii_gateway_alpaca::AlpacaAdapter,
+    client_order_id: &str,
+) -> ExitEntryStatus {
+    let exits = ExitHandler::new(
+        TradingPlatform::AlpacaPaper,
+        ExitHandlerConfig {
+            retry_delays: vec![std::time::Duration::from_millis(1)],
+            ..Default::default()
+        },
+    );
+    let mut entry = market_buy("BTCUSD", dec!(1));
+    entry.client_order_id = Some(client_order_id.to_string());
+    entry.stop_loss = Some(dec!(40000));
+    let legs = exits.register("entry-1", &entry).unwrap();
+    exits
+        .handle_fill_internal("entry-1", dec!(1), dec!(1), None, None, adapter)
+        .await;
+    exits.get_status(&legs.stop_loss_id.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn an_exit_that_went_live_unconfirmed_is_tracked_by_its_retry() {
+    let (server, base_url) = start_mock_server().await;
+    mount_order_live_but_unconfirmed(&server).await;
+
+    let status = place_stop_for(&test_adapter(&base_url), "strategy-7").await;
+
+    assert!(
+        matches!(&status, ExitEntryStatus::Placed { .. }),
+        "Expected Placed, got: {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unresolved_exit_fails_whatever_its_client_order_id_spells() {
+    let (server, base_url) = start_mock_server().await;
+    mount_submit(&server, u64::MAX, ResponseTemplate::new(504)).await;
+    mount_lookup(&server, u64::MAX, ResponseTemplate::new(503)).await;
+
+    // Read as an insufficient balance if it reaches the error text.
+    let status = place_stop_for(&test_adapter(&base_url), "rebalance-7").await;
+
+    assert!(
+        matches!(&status, ExitEntryStatus::Failed { .. }),
+        "Expected Failed, got: {status:?}"
+    );
 }
 
 #[tokio::test]
