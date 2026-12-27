@@ -26,6 +26,7 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 secrecy = { workspace = true }
 futures-util = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true
