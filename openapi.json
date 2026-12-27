@@ -1080,7 +1080,7 @@
           "positions"
         ],
         "summary": "Close a position, at market or at a limit price.",
-        "description": "A limit close waits at the broker as a limit order, and the position's\nstop-loss and take-profit stay live while it does. If the broker refuses it\nbecause one of them is live, that refusal is returned. If the position closes\nsome other way first, the gateway cancels the waiting order.",
+        "description": "A limit close waits at the broker as a limit order, and the position's\nstop-loss and take-profit stay live while it does. If the broker refuses it\nbecause one of them is live, that refusal is returned.\n\nOn Alpaca, the gateway cancels the waiting order if the position closes some\nother way first, or if less is left of it than the order would close. Binance\ngets no such cancel. Other providers refuse `LIMIT` as unsupported.",
         "operationId": "close_position",
         "parameters": [
           {

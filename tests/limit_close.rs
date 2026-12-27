@@ -91,6 +91,33 @@ async fn cancelled_after(
     adapter.cancelled_orders()
 }
 
+/// What is left must cover the order, or the rest of it opens a position the
+/// other way. Two orders cannot both count on the same shares.
+#[tokio::test(start_paused = true)]
+async fn a_limit_close_for_more_than_is_left_of_the_position_is_cancelled() {
+    let now = chrono::Utc::now();
+    let sized = |id: &str, remaining, age| Order {
+        created_at: now - Duration::from_secs(age),
+        quantity: dec!(10),
+        filled_quantity: dec!(10) - remaining,
+        remaining_quantity: remaining,
+        ..waiting_sell(id, "AAPL")
+    };
+    let adapter = MockTradingAdapter::new(PLATFORM)
+        .with_limit_close()
+        .with_order(sized("oldest", dec!(4), 30))
+        .with_order(sized("fits-too", dec!(2), 20))
+        .with_order(sized("too-many", dec!(2), 10))
+        .with_position(Position {
+            quantity: dec!(7),
+            ..position("AAPL", PositionSide::Long)
+        });
+
+    let cancelled = cancelled_after_a_stop_fills(adapter).await;
+    assert!(!cancelled.is_empty());
+    assert!(cancelled.iter().all(|id| id == "too-many"), "{cancelled:?}");
+}
+
 /// An order can fill in many parts, and each look costs the broker a request.
 #[tokio::test(start_paused = true)]
 async fn orphans_are_looked_for_when_an_order_ends_not_at_each_partial_fill() {
@@ -145,11 +172,52 @@ async fn orders_that_are_not_orphaned_limit_closes_are_left_alone() {
     assert!(cancelled.is_empty(), "cancelled: {cancelled:?}");
 }
 
+/// The broker may have placed the order even though the submit failed, and may
+/// list it only a moment later.
+#[tokio::test]
+async fn a_failed_limit_close_is_looked_for_even_when_not_listed_at_once() {
+    let adapter = Arc::new(
+        broker()
+            .with_empty_order_listing_first()
+            .with_close_position_response(
+                "AAPL_position",
+                Err(GatewayError::ProviderUnavailable {
+                    message: "unavailable".to_string(),
+                }),
+            ),
+    );
+    let gateway = spawn_test_gateway_with_adapter(Arc::clone(&adapter)).await;
+
+    let response = close_at_limit(&gateway).await;
+
+    assert_eq!(response.status(), 503);
+    assert_cancels_close_1(&adapter).await;
+}
+
+#[tokio::test]
+async fn a_reconnect_that_cannot_read_positions_still_looks_for_orphans() {
+    let refused = GatewayError::ProviderUnavailable {
+        message: "unavailable".to_string(),
+    };
+    let adapter = Arc::new(broker().with_get_positions_error(refused));
+    router_for(&adapter).reconcile_after_reconnect().await;
+    assert_cancels_close_1(&adapter).await;
+}
+
 #[tokio::test]
 async fn a_limit_close_orphaned_during_a_disconnect_is_cancelled_on_reconnect() {
     let adapter = Arc::new(broker());
     router_for(&adapter).reconcile_after_reconnect().await;
     assert_cancels_close_1(&adapter).await;
+}
+
+async fn close_at_limit(gateway: &TestGateway) -> reqwest::Response {
+    reqwest::Client::new()
+        .delete(format!("{}/positions/AAPL_position", gateway.base_url()))
+        .json(&serde_json::json!({"order_type": "LIMIT", "limit_price": "160"}))
+        .send()
+        .await
+        .unwrap()
 }
 
 async fn assert_cancels_close_1(adapter: &MockTradingAdapter) {
@@ -169,12 +237,7 @@ async fn a_limit_close_that_lands_after_its_position_closed_is_cancelled() {
     let adapter = Arc::new(broker());
     let gateway: TestGateway = spawn_test_gateway_with_adapter(Arc::clone(&adapter)).await;
 
-    let response = reqwest::Client::new()
-        .delete(format!("{}/positions/AAPL_position", gateway.base_url()))
-        .json(&serde_json::json!({"order_type": "LIMIT", "limit_price": "160"}))
-        .send()
-        .await
-        .unwrap();
+    let response = close_at_limit(&gateway).await;
 
     assert_eq!(response.status(), 200);
     assert_cancels_close_1(&adapter).await;

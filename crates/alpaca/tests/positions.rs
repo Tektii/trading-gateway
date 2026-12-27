@@ -7,11 +7,11 @@ use serde_json::{Value, json};
 use tektii_gateway_alpaca::AlpacaAdapter;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
-use tektii_gateway_core::limit_close::is_limit_close;
+use tektii_gateway_core::limit_close::{is_marker, new_client_order_id};
 use tektii_gateway_core::models::{
-    ClosePositionRequest, ModifyOrderRequest, Order, OrderStatus, OrderType, PositionSide,
+    ClosePositionRequest, ModifyOrderRequest, OrderQueryParams, OrderStatus, OrderType,
+    PositionSide,
 };
-use tektii_gateway_test_support::models::test_order;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -355,32 +355,123 @@ async fn a_close_whose_price_or_type_cannot_be_honoured_is_refused() {
 /// a limit close or nothing would cancel it when its position closes.
 #[tokio::test]
 async fn repricing_a_limit_close_keeps_it_marked_as_one() {
-    const ORDER_ID: &str = "33333333-3333-3333-3333-333333333333";
-    let (server, adapter) = broker_holding(alpaca_position_json("AAPL")).await;
+    const CLOSE_ID: &str = "33333333-3333-3333-3333-333333333333";
+    const OWN_ID: &str = "44444444-4444-4444-4444-444444444444";
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let marker = new_client_order_id();
+    let close = alpaca_order_json(&json!({"id": CLOSE_ID, "client_order_id": marker}));
+    let own = alpaca_order_json(&json!({"id": OWN_ID, "client_order_id": "limit-close-1"}));
+    mount_json(&server, "GET", "/v2/orders", 200, json!([close, own])).await;
+    for (id, order) in [(CLOSE_ID, &close), (OWN_ID, &own)] {
+        mount_json(
+            &server,
+            "PATCH",
+            &format!("/v2/orders/{id}"),
+            200,
+            order.clone(),
+        )
+        .await;
+    }
     adapter
-        .close_position("AAPL", &limit_close(Some(dec!(160)), None))
+        .get_orders(&OrderQueryParams::default())
         .await
         .unwrap();
-    let marker = orders_sent(&server).await[0]["client_order_id"].clone();
 
-    let path = format!("/v2/orders/{ORDER_ID}");
-    let placed = alpaca_order_json(&json!({"id": ORDER_ID, "client_order_id": marker}));
-    mount_json(&server, "GET", &path, 200, placed.clone()).await;
-    mount_json(&server, "PATCH", &path, 200, placed).await;
     let request = ModifyOrderRequest {
         limit_price: Some(dec!(158)),
         ..ModifyOrderRequest::default()
     };
-    adapter.modify_order(ORDER_ID, &request).await.unwrap();
+    adapter.modify_order(CLOSE_ID, &request).await.unwrap();
+    adapter.modify_order(OWN_ID, &request).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
-    let patch: Value = requests.last().unwrap().body_json().unwrap();
-    let replacement = Order {
-        client_order_id: patch["client_order_id"].as_str().map(String::from),
-        ..test_order()
-    };
-    assert!(is_limit_close(&replacement), "sent: {patch}");
-    assert_ne!(patch["client_order_id"], marker, "Alpaca refuses a used id");
+    let bodies: Vec<Value> = requests[1..]
+        .iter()
+        .map(|r| r.body_json().unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 2, "a modify makes no request of its own");
+    let replacement = bodies[0]["client_order_id"].as_str().unwrap();
+    assert!(is_marker(replacement), "sent: {replacement}");
+    assert_ne!(replacement, marker, "Alpaca refuses a used id");
+    assert!(bodies[1].get("client_order_id").is_none());
+}
+
+/// A broker that holds 10 AAPL, whose orders and lookups all fail with a 503.
+async fn broker_not_answering() -> (MockServer, AlpacaAdapter) {
+    let (server, base_url) = start_mock_server().await;
+    let position = alpaca_position_json("AAPL");
+    mount_json(&server, "GET", "/v2/positions/AAPL", 200, position).await;
+    let down = json!({"message": "unavailable"});
+    Mock::given(path("/v2/orders:by_client_order_id"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(&down))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(&down))
+        .mount(&server)
+        .await;
+    let adapter = test_adapter(&base_url);
+    (server, adapter)
+}
+
+/// Close 4 of 10 while the broker is not answering, and return the id the error
+/// names. The broker then answers a lookup of that order with `status`.
+async fn close_with_unknown_outcome(
+    server: &MockServer,
+    adapter: &AlpacaAdapter,
+    status: &str,
+) -> String {
+    let err = adapter
+        .close_position("AAPL", &limit_close(Some(dec!(160)), Some(dec!(4))))
+        .await
+        .unwrap_err()
+        .to_string();
+    let sent = orders_sent(server).await;
+    let id = sent[0]["client_order_id"].as_str().unwrap().to_string();
+    assert!(
+        err.contains(&id),
+        "the error does not name the order: {err}"
+    );
+
+    let order = json!({"id": "first-try", "client_order_id": id, "status": status});
+    let path = "/v2/orders:by_client_order_id";
+    mount_json(server, "GET", path, 200, alpaca_order_json(&order)).await;
+    id
+}
+
+/// The caller cannot repeat the client order id, so the gateway must notice that
+/// this is the same close. Otherwise 8 of the 10 are on sale, not 4.
+#[tokio::test]
+async fn retrying_a_limit_close_with_an_unknown_outcome_does_not_place_a_second() {
+    let (server, adapter) = broker_not_answering().await;
+    close_with_unknown_outcome(&server, &adapter, "new").await;
+    let sent = orders_sent(&server).await.len();
+
+    let handle = adapter
+        .close_position("AAPL", &limit_close(Some(dec!(160)), Some(dec!(4))))
+        .await
+        .unwrap();
+
+    assert_eq!(handle.id, "first-try");
+    assert_eq!(orders_sent(&server).await.len(), sent);
+}
+
+/// An earlier try that was cancelled closed nothing, so the retry is a new order.
+#[tokio::test]
+async fn retrying_a_limit_close_that_was_cancelled_places_a_new_one() {
+    let (server, adapter) = broker_not_answering().await;
+    let first = close_with_unknown_outcome(&server, &adapter, "canceled").await;
+    let sent = orders_sent(&server).await.len();
+
+    let _ = adapter
+        .close_position("AAPL", &limit_close(Some(dec!(160)), Some(dec!(4))))
+        .await;
+
+    let orders = orders_sent(&server).await;
+    assert!(orders.len() > sent, "nothing was sent");
+    assert_ne!(orders[sent]["client_order_id"], first.as_str());
 }
 
 /// A live stop reserves the shares, so Alpaca refuses the close. The refusal is

@@ -506,8 +506,11 @@ pub async fn get_position(
 ///
 /// A limit close waits at the broker as a limit order, and the position's
 /// stop-loss and take-profit stay live while it does. If the broker refuses it
-/// because one of them is live, that refusal is returned. If the position closes
-/// some other way first, the gateway cancels the waiting order.
+/// because one of them is live, that refusal is returned.
+///
+/// On Alpaca, the gateway cancels the waiting order if the position closes some
+/// other way first, or if less is left of it than the order would close. Binance
+/// gets no such cancel. Other providers refuse `LIMIT` as unsupported.
 #[utoipa::path(
     delete,
     path = "/positions/{position_id}",
@@ -536,12 +539,12 @@ pub async fn close_position(
 
     let adapter = state.adapter();
     let close_request = request.unwrap_or_default();
-    let handle = adapter.close_position(&position_id, &close_request).await?;
+    let result = adapter.close_position(&position_id, &close_request).await;
     if close_request.order_type == Some(OrderType::Limit) {
-        // The position may have closed while the order was on its way.
-        limit_close::cancel_orphans_in_background(adapter);
+        // On an error too: the broker may have placed the order all the same.
+        limit_close::cancel_orphans_after_placing(adapter);
     }
-    Ok(Json(handle))
+    Ok(Json(result?))
 }
 
 /// Move a position's resting stop-loss or take-profit.

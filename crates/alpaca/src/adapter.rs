@@ -15,9 +15,9 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, error, info, instrument, warn};
@@ -92,6 +92,9 @@ pub struct AlpacaAdapter {
     /// Submits that failed without Alpaca saying whether it placed the order,
     /// by client order id. Repeating the same submit looks the order up first.
     unresolved_submits: RwLock<HashMap<String, AlpacaOrderRequest>>,
+
+    /// Ids of the open limit closes seen in Alpaca's responses.
+    limit_closes: Mutex<HashSet<String>>,
 }
 
 impl AlpacaAdapter {
@@ -174,6 +177,7 @@ impl AlpacaAdapter {
             feed,
             bracket_links: Arc::new(BracketLinks::new()),
             unresolved_submits: RwLock::new(HashMap::new()),
+            limit_closes: Mutex::new(HashSet::new()),
         })
     }
 
@@ -474,6 +478,12 @@ impl AlpacaAdapter {
         }
     }
 
+    fn limit_closes(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.limit_closes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Translate one Alpaca order, resolving its native bracket link.
     ///
     /// Alpaca reports a bracket only on the entry, as a `legs` array. This
@@ -512,6 +522,13 @@ impl AlpacaAdapter {
         // and a resolved leg cannot acquire a new one.
         if status.is_terminal() {
             self.bracket_links.release(&alpaca_order.id);
+            self.limit_closes().remove(&alpaca_order.id);
+        } else if alpaca_order
+            .client_order_id
+            .as_deref()
+            .is_some_and(limit_close::is_marker)
+        {
+            self.limit_closes().insert(alpaca_order.id.clone());
         }
 
         Ok(Order {
@@ -1357,18 +1374,61 @@ impl AlpacaAdapter {
             "Request translation completed"
         );
 
+        let id = &translated.client_order_id;
+        if limit_close::is_marker(id)
+            && let Some(earlier) = self.settle_earlier_try(&alpaca_order_request).await?
+        {
+            return Ok(earlier);
+        }
+
         let alpaca_order = self
-            .send_order(&alpaca_order_request, &translated.client_order_id)
+            .send_order(&alpaca_order_request, id)
             .await
             .map_err(|e| match caller_order_id {
                 // Not repeated back: exit management reads error text for words
                 // such as "balance", and a caller's id can contain them.
-                Some(_) => e,
-                None => Self::name_generated_order_id(e, &translated.client_order_id),
+                Some(id) if !limit_close::is_marker(id) => e,
+                _ => Self::name_generated_order_id(e, id),
             })?;
 
         self.translate_alpaca_order(alpaca_order)
             .map_err(|e| GatewayError::internal(format!("Failed to translate order: {e}")))
+    }
+
+    /// Settle an unresolved limit close that `request` repeats, if there is one.
+    ///
+    /// The caller of a limit close cannot name its client order id, so a retry
+    /// arrives under a new one and has to be matched on everything else.
+    /// Returns `None` when `request` should be sent: it repeats nothing, or the
+    /// earlier order ended without filling.
+    async fn settle_earlier_try(
+        &self,
+        request: &AlpacaOrderRequest,
+    ) -> GatewayResult<Option<Order>> {
+        let repeated = self
+            .unresolved_submits
+            .read()
+            .await
+            .iter()
+            .find(|(id, earlier)| {
+                let same_id = AlpacaOrderRequest {
+                    client_order_id: earlier.client_order_id.clone(),
+                    ..request.clone()
+                };
+                limit_close::is_marker(id) && same_id == **earlier
+            })
+            .map(|(id, earlier)| (id.clone(), earlier.clone()));
+        let Some((id, earlier)) = repeated else {
+            return Ok(None);
+        };
+
+        let order = self
+            .send_order(&earlier, &id)
+            .await
+            .map_err(|e| Self::name_generated_order_id(e, &id))
+            .and_then(|order| self.translate_alpaca_order(order))?;
+        let ended_unfilled = order.status.is_terminal() && order.filled_quantity.is_zero();
+        Ok((!ended_unfilled).then_some(order))
     }
 
     /// Send an order, retrying transient failures without placing it twice.
@@ -1718,19 +1778,11 @@ impl AlpacaAdapter {
         let (api_key, api_secret) = self.credentials();
 
         // Alpaca puts the change on a new order with its own client order id, so
-        // a limit close needs a new marker to stay recognisable as one. Limit
-        // orders have no stop price, which spares a moved stop the lookup.
-        let client_order_id = if request.stop_price.is_none() {
-            match self.get_order(order_id).await {
-                Ok(order) if limit_close::is_limit_close(&order) => {
-                    Some(limit_close::new_client_order_id())
-                }
-                Ok(_) | Err(GatewayError::OrderNotFound { .. }) => None,
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
+        // a limit close needs a new marker to stay recognisable as one.
+        let client_order_id = self
+            .limit_closes()
+            .contains(order_id)
+            .then(limit_close::new_client_order_id);
 
         let alpaca_request = AlpacaModifyOrderRequest {
             qty: request.quantity.map(|q| q.to_string()),

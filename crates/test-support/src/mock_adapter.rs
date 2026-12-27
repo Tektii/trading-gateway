@@ -48,6 +48,7 @@ pub struct MockTradingAdapter {
     /// Native bracket links, keyed by exit leg id.
     bracket_links: Mutex<HashMap<String, String>>,
     limit_close: bool,
+    first_order_listing_empty: Mutex<bool>,
 }
 
 impl MockTradingAdapter {
@@ -76,6 +77,7 @@ impl MockTradingAdapter {
             modify_order_responses: Mutex::new(HashMap::new()),
             bracket_links: Mutex::new(HashMap::new()),
             limit_close: false,
+            first_order_listing_empty: Mutex::new(false),
         }
     }
 
@@ -139,6 +141,14 @@ impl MockTradingAdapter {
     #[must_use]
     pub fn with_get_orders_error(self, error: GatewayError) -> Self {
         *self.get_orders_error.lock().expect("lock") = Some(error);
+        self
+    }
+
+    /// Make the first `get_orders()` call return nothing, as a broker does that
+    /// has accepted an order but not listed it yet.
+    #[must_use]
+    pub fn with_empty_order_listing_first(self) -> Self {
+        *self.first_order_listing_empty.lock().expect("lock") = true;
         self
     }
 
@@ -370,6 +380,9 @@ impl TradingAdapter for MockTradingAdapter {
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
         if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
             return Err(err);
+        }
+        if std::mem::take(&mut *self.first_order_listing_empty.lock().expect("lock")) {
+            return Ok(Vec::new());
         }
 
         let mut result: Vec<Order> = {

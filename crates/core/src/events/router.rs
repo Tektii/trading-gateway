@@ -1068,6 +1068,10 @@ impl EventRouter {
             return;
         };
 
+        // A position may have closed during the disconnect. Started first, as the
+        // steps below give up when the broker does not answer.
+        limit_close::cancel_orphans_in_background(adapter);
+
         let order_ids = self.state_manager.get_all_order_ids();
         let order_count = order_ids.len();
         info!(
@@ -1194,9 +1198,6 @@ impl EventRouter {
         };
 
         self.sync_state_from_provider(open_orders, positions);
-
-        // A position may have closed during the disconnect.
-        limit_close::cancel_orphans_in_background(adapter);
 
         // Re-broadcast PositionUnprotected — these may have been dropped during the disconnect.
         let failed_entries = self.exit_handler.get_failed_entries();

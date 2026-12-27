@@ -3,9 +3,9 @@
 //! The close waits at the broker as an ordinary limit order, so it outlives the
 //! position when a stop or another close gets there first. Left alone it could
 //! then fill and open a position nobody asked for. Every limit close therefore
-//! carries a marker in its client order ID, and [`cancel_orphans`] cancels those
-//! whose position is gone. The marker lives at the broker, so a restart of the
-//! gateway does not lose track of them.
+//! carries a marker in its client order ID, and the gateway cancels those that
+//! would sell or buy more than is left of their position. The marker lives at
+//! the broker, so a restart of the gateway does not lose track of them.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,13 +40,21 @@ pub fn new_client_order_id() -> String {
     format!("{CLIENT_ORDER_ID_PREFIX}{}", Uuid::new_v4())
 }
 
+/// Whether [`new_client_order_id`] made this ID.
+///
+/// The UUID is checked too, so that a strategy's own `limit-close-1` is not
+/// taken for one.
+#[must_use]
+pub fn is_marker(client_order_id: &str) -> bool {
+    client_order_id
+        .strip_prefix(CLIENT_ORDER_ID_PREFIX)
+        .is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
 /// Whether `order` was placed to close a position at a limit price.
 #[must_use]
 pub fn is_limit_close(order: &Order) -> bool {
-    order
-        .client_order_id
-        .as_deref()
-        .is_some_and(|id| id.starts_with(CLIENT_ORDER_ID_PREFIX))
+    order.client_order_id.as_deref().is_some_and(is_marker)
 }
 
 const fn closing_side(position: PositionSide) -> Side {
@@ -89,22 +97,33 @@ pub async fn submit(
         .await
 }
 
-/// Run [`cancel_orphans`] in the background, for providers that rest limit closes.
+/// Cancel orphaned limit closes in the background, if the provider rests any.
 pub fn cancel_orphans_in_background(adapter: &Arc<dyn TradingAdapter>) {
+    spawn_cancel_orphans(adapter, false);
+}
+
+/// As [`cancel_orphans_in_background`], just after trying to place a limit close.
+///
+/// The position may have closed while the order was on its way. The broker may
+/// not list the order yet, so finding none waiting does not end the search.
+pub fn cancel_orphans_after_placing(adapter: &Arc<dyn TradingAdapter>) {
+    spawn_cancel_orphans(adapter, true);
+}
+
+fn spawn_cancel_orphans(adapter: &Arc<dyn TradingAdapter>, just_placed: bool) {
     if adapter.supports_limit_close() {
         let adapter = Arc::clone(adapter);
-        tokio::spawn(async move { cancel_orphans(adapter.as_ref()).await });
+        tokio::spawn(async move { cancel_orphans(adapter.as_ref(), just_placed).await });
     }
 }
 
-/// Cancel the limit closes whose position is gone.
-pub async fn cancel_orphans(adapter: &dyn TradingAdapter) {
+async fn cancel_orphans(adapter: &dyn TradingAdapter, just_placed: bool) {
     let mut last_error = None;
     for delay in LOOK_DELAYS {
         tokio::time::sleep(delay).await;
         match without_counting_failures(cancel_orphans_once(adapter)).await {
-            Ok(false) => return,
-            Ok(true) => last_error = None,
+            Ok(false) if !just_placed => return,
+            Ok(_) => last_error = None,
             Err(e) => {
                 warn!(error = %e, "Failed to check for orphaned limit closes");
                 last_error = Some(e);
@@ -135,23 +154,46 @@ async fn cancel_orphans_once(adapter: &dyn TradingAdapter) -> GatewayResult<bool
     if waiting.is_empty() {
         return Ok(false);
     }
+    // The oldest has first call on the position.
+    waiting.sort_by_key(|order| order.created_at);
 
-    let positions = adapter.get_positions(None).await?;
+    let mut positions = adapter.get_positions(None).await?;
     let mut result = Ok(true);
-    for order in waiting {
-        if positions.iter().any(|position| closes(&order, position)) {
-            continue;
-        }
-        match adapter.cancel_order(&order.id).await {
-            Ok(_) => info!(
-                order_id = %order.id,
-                symbol = %order.symbol,
-                "Cancelled a limit close whose position is gone"
-            ),
-            Err(e) => result = Err(e),
+    for listed in waiting {
+        if let Err(e) = cancel_if_orphaned(&listed.id, &mut positions, adapter).await {
+            result = Err(e);
         }
     }
     result
+}
+
+/// Cancel a limit close for more than is left of its position. Otherwise take
+/// what it will close off `positions`, so the next one cannot count on it too.
+async fn cancel_if_orphaned(
+    order_id: &str,
+    positions: &mut [Position],
+    adapter: &dyn TradingAdapter,
+) -> GatewayResult<()> {
+    // Read after the positions: a fill of this order in between would otherwise
+    // make it look too large for what is left.
+    let order = adapter.get_order(order_id).await?;
+    if order.status.is_terminal() {
+        return Ok(());
+    }
+    if let Some(position) = positions.iter_mut().find(|held| closes(&order, held))
+        && order.remaining_quantity <= position.quantity
+    {
+        position.quantity -= order.remaining_quantity;
+        return Ok(());
+    }
+
+    adapter.cancel_order(order_id).await?;
+    info!(
+        order_id,
+        symbol = %order.symbol,
+        "Cancelled a limit close for more than is left of its position"
+    );
+    Ok(())
 }
 
 fn closes(order: &Order, position: &Position) -> bool {
