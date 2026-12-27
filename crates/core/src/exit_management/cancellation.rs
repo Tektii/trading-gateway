@@ -163,10 +163,7 @@ impl ExitHandler {
             .into_iter()
             .filter(|placeholder_id| {
                 self.pending_by_placeholder
-                    .remove_if(placeholder_id, |_, entry| {
-                        entry.status == ExitEntryStatus::Pending
-                            && entry.last_attempted_fill_qty.is_none()
-                    })
+                    .remove_if(placeholder_id, |_, entry| entry.is_awaiting_first_fill())
                     .is_some()
             })
             .collect();
@@ -181,6 +178,9 @@ impl ExitHandler {
     }
 
     /// Cancel every SL/TP order for a symbol whose position closed.
+    ///
+    /// Exits whose own entry order has not filled yet are left alone: they protect a
+    /// position that does not exist yet, not the one that closed.
     ///
     /// An exit is marked `Cancelled`, and returned, only once none of its orders can
     /// still be live. Otherwise it stays tracked with the orders that may be, so the
@@ -212,7 +212,7 @@ impl ExitHandler {
             .iter()
             .filter_map(|entry| {
                 let e = entry.value();
-                if e.symbol != symbol {
+                if e.symbol != symbol || e.is_awaiting_first_fill() {
                     return None;
                 }
 

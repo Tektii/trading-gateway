@@ -598,6 +598,12 @@ impl ExitEntry {
         )
     }
 
+    /// Whether the entry order this exit protects has not filled at all yet.
+    #[must_use]
+    pub(super) fn is_awaiting_first_fill(&self) -> bool {
+        self.status == ExitEntryStatus::Pending && self.last_attempted_fill_qty.is_none()
+    }
+
     /// Checks if this entry is still pending placement.
     #[must_use]
     pub const fn is_pending(&self) -> bool {

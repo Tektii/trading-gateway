@@ -196,6 +196,51 @@ async fn position_close_cancels_placed_exits() {
     );
 }
 
+/// A second entry in the same symbol is still waiting when the first position
+/// closes. Its exits protect a position that does not exist yet.
+#[tokio::test]
+async fn position_close_keeps_exits_of_an_unfilled_entry() {
+    let adapter = Arc::new(
+        MockTradingAdapter::new(PLATFORM)
+            .with_bracket_strategy(BracketStrategy::PendingSlTp)
+            .with_submit_order_response(handle_with_id("held-id"))
+            .with_submit_order_response(handle_with_id("held-sl-id"))
+            .with_submit_order_response(handle_with_id("held-tp-id"))
+            .with_submit_order_response(handle_with_id("waiting-id")),
+    );
+    let gw = spawn_test_gateway_with_exit_management(Arc::clone(&adapter)).await;
+    let mut client = StrategyClient::connect(&gw).await;
+    submit_order(&gw, &order_with_exits_json()).await;
+    inject_fill_and_wait(&gw, &mut client, "held-id").await;
+    submit_order(
+        &gw,
+        &serde_json::json!({
+            "symbol": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "limit_price": "95",
+            "quantity": "1",
+            "stop_loss": "85",
+            "client_order_id": "parent-2"
+        }),
+    )
+    .await;
+
+    inject_position_closed_and_wait(&gw, &mut client).await;
+    let mut cancelled = adapter.cancelled_orders();
+    cancelled.sort();
+    assert_eq!(cancelled, ["held-sl-id", "held-tp-id"]);
+
+    inject_fill_and_wait(&gw, &mut client, "waiting-id").await;
+    let submitted = adapter.submitted_orders();
+    let stop = submitted
+        .iter()
+        .find(|o| o.client_order_id.as_deref() == Some("parent-2-sl"))
+        .expect("stop-loss of the second entry submitted");
+    assert_eq!(stop.stop_price, Some(dec!(85)));
+    assert_eq!(stop.quantity, dec!(1));
+}
+
 #[tokio::test]
 async fn native_bracket_platform_skips_registration() {
     let adapter = Arc::new(
