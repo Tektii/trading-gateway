@@ -526,7 +526,7 @@ async fn cancel_order_success() {
     let (server, base_url) = start_mock_server().await;
     let adapter = test_adapter(&base_url);
 
-    // cancel_order does DELETE then GET
+    // cancel_order does GET, DELETE, GET
     mount_empty(&server, "DELETE", "/api/v1/orders/order-abc-123", 204).await;
     mount_json(
         &server,
@@ -599,8 +599,8 @@ async fn cancel_all_orders_with_symbol() {
 
 /// Helper: mount the full cancel+replace sequence for modify_order.
 ///
-/// `modify_order` calls: GET original → DELETE → GET (inside cancel_order) → POST new → GET new.
-/// The first and third calls both hit `GET /api/v1/orders/{id}`. Since `modify_order` doesn't
+/// `modify_order` calls: GET original → GET, DELETE, GET (cancel_order) → POST new → GET new.
+/// The GETs of the original all hit `GET /api/v1/orders/{id}`. Since `modify_order` doesn't
 /// inspect cancel_order's result (only propagates errors via `?`), we mount a single persistent
 /// GET that always returns the original order. The cancel flow still succeeds.
 async fn mount_modify_sequence(

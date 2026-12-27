@@ -1,14 +1,15 @@
 //! Moving a resting exit leg to a new trigger price.
 //!
 //! Prefers the provider's native modify, which is atomic at the broker. Where
-//! that is unsupported the leg is cancelled and re-placed, and a rejected
-//! replacement is followed by restoring the original exit -- so a failed move
-//! leaves the position exactly as protected as it was before the call.
+//! that is unsupported or not atomic the leg is cancelled and re-placed, and a
+//! rejected replacement is followed by restoring the original exit -- so a failed
+//! move leaves the position as protected as it was, or reports that it is not.
 
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use tracing::{error, info, warn};
 
+use super::coverage::calculate_active_coverage;
 use super::handler::ExitHandler;
 use super::types::{ActualOrder, ActualOrderStatus, ExitEntry, ExitEntryStatus, ExitLegType};
 use crate::adapter::TradingAdapter;
@@ -93,11 +94,43 @@ impl ExitHandler {
         }
 
         let mut order_ids = Vec::with_capacity(resting.len());
-        for order in &resting {
-            order_ids.push(
-                self.move_resting_order(placeholder_id, &entry, order, new_trigger_price, adapter)
+        if adapter.modify_is_atomic() {
+            for order in &resting {
+                order_ids.push(
+                    self.move_resting_order(
+                        placeholder_id,
+                        &entry,
+                        order,
+                        new_trigger_price,
+                        adapter,
+                    )
                     .await?,
-            );
+                );
+            }
+        } else {
+            // A failed modify may already have cancelled the exit, and its error
+            // does not say so.
+            let position_qty = self.position_to_cover(&entry, &resting, adapter).await?;
+            for order in &resting {
+                let covered = self.covered_by_others(&entry, std::slice::from_ref(order));
+                let quantity = order.remaining_qty().min(position_qty - covered);
+                if quantity <= Decimal::ZERO {
+                    // The leg's later orders cover all that is left of the position.
+                    self.cancel_surplus(placeholder_id, order, adapter).await?;
+                    continue;
+                }
+                order_ids.push(
+                    self.cancel_and_replace(
+                        placeholder_id,
+                        &entry,
+                        order,
+                        quantity,
+                        new_trigger_price,
+                        adapter,
+                    )
+                    .await?,
+                );
+            }
         }
 
         Ok(ExitLegPlacement {
@@ -130,18 +163,99 @@ impl ExitHandler {
                     new_trigger_price = %new_trigger_price,
                     "Moved exit leg via provider modify"
                 );
-                self.record_moved_leg(placeholder_id, resting, order_id.clone(), new_trigger_price);
+                self.record_moved_leg(
+                    placeholder_id,
+                    resting,
+                    order_id.clone(),
+                    resting.remaining_qty(),
+                    new_trigger_price,
+                );
                 Ok(order_id)
             }
             Err(GatewayError::UnsupportedOperation { .. }) => {
-                self.cancel_and_replace(placeholder_id, entry, resting, new_trigger_price, adapter)
-                    .await
+                // Only the unfilled remainder still needs covering -- re-placing the
+                // order's original size would over-hedge a partially filled exit.
+                self.cancel_and_replace(
+                    placeholder_id,
+                    entry,
+                    resting,
+                    resting.remaining_qty(),
+                    new_trigger_price,
+                    adapter,
+                )
+                .await
             }
             Err(e) => Err(ReplaceExitLegError::StillProtected(e)),
         }
     }
 
-    /// Move a resting order on a provider that cannot modify in place.
+    /// Size of the position this leg protects, read before anything is cancelled.
+    ///
+    /// The position may have been partly closed since the exit was placed. A
+    /// reduce-only order for more than is left can be refused, and restoring the
+    /// original would be refused with it, which would lose the exit.
+    async fn position_to_cover(
+        &self,
+        entry: &ExitEntry,
+        resting: &[ActualOrder],
+        adapter: &dyn TradingAdapter,
+    ) -> Result<Decimal, ReplaceExitLegError> {
+        let Some(position_id) = entry.position_id.as_deref() else {
+            return Ok(resting.iter().map(ActualOrder::remaining_qty).sum());
+        };
+        let position = adapter
+            .get_position(position_id)
+            .await
+            .map_err(ReplaceExitLegError::StillProtected)?;
+
+        if position.quantity <= self.covered_by_others(entry, resting) {
+            return Err(ReplaceExitLegError::StillProtected(
+                GatewayError::OrderNotModifiable {
+                    order_id: entry.placeholder_id.clone(),
+                    reason: format!(
+                        "other {} orders already cover the whole position",
+                        entry.order_type
+                    ),
+                },
+            ));
+        }
+        Ok(position.quantity)
+    }
+
+    /// How much of the position orders of the same type cover, leaving out `except`.
+    fn covered_by_others(&self, entry: &ExitEntry, except: &[ActualOrder]) -> Decimal {
+        self.pending_by_placeholder
+            .iter()
+            .filter(|other| other.position_id.is_some() && other.position_id == entry.position_id)
+            .map(|other| {
+                let mut orders = other.status.actual_orders().to_vec();
+                orders.retain(|order| except.iter().all(|e| e.order_id != order.order_id));
+                calculate_active_coverage(&orders, entry.order_type)
+            })
+            .sum()
+    }
+
+    /// Cancel an order whose share of the position has already been closed.
+    async fn cancel_surplus(
+        &self,
+        placeholder_id: &str,
+        resting: &ActualOrder,
+        adapter: &dyn TradingAdapter,
+    ) -> Result<(), ReplaceExitLegError> {
+        adapter
+            .cancel_order(&resting.order_id)
+            .await
+            .map_err(ReplaceExitLegError::StillProtected)?;
+        info!(
+            placeholder_id,
+            order_id = %resting.order_id,
+            "Cancelled an exit order the smaller position no longer needs"
+        );
+        self.record_cancelled_order(placeholder_id, &resting.order_id);
+        Ok(())
+    }
+
+    /// Move a resting order on a provider that cannot modify in place atomically.
     ///
     /// The exit is off the book between the cancel and the replacement being
     /// accepted; a rejected replacement is followed by re-placing the original,
@@ -151,6 +265,7 @@ impl ExitHandler {
         placeholder_id: &str,
         entry: &ExitEntry,
         resting: &ActualOrder,
+        quantity: Decimal,
         new_trigger_price: Decimal,
         adapter: &dyn TradingAdapter,
     ) -> Result<String, ReplaceExitLegError> {
@@ -158,10 +273,6 @@ impl ExitHandler {
             .cancel_order(&resting.order_id)
             .await
             .map_err(ReplaceExitLegError::StillProtected)?;
-
-        // Only the unfilled remainder still needs covering -- re-placing the
-        // order's original size would over-hedge a partially filled exit.
-        let quantity = resting.remaining_qty();
 
         let mut moved = entry.clone();
         moved.trigger_price = new_trigger_price;
@@ -185,6 +296,7 @@ impl ExitHandler {
                     placeholder_id,
                     resting,
                     handle.id.clone(),
+                    quantity,
                     new_trigger_price,
                 );
                 return Ok(handle.id);
@@ -212,7 +324,13 @@ impl ExitHandler {
                     order_id = %handle.id,
                     "Original exit restored after a rejected replacement"
                 );
-                self.record_moved_leg(placeholder_id, resting, handle.id, entry.trigger_price);
+                self.record_moved_leg(
+                    placeholder_id,
+                    resting,
+                    handle.id,
+                    quantity,
+                    entry.trigger_price,
+                );
                 Err(ReplaceExitLegError::StillProtected(
                     GatewayError::OrderNotModifiable {
                         order_id: resting.order_id.clone(),
@@ -241,18 +359,19 @@ impl ExitHandler {
         }
     }
 
-    /// Orders placed for this entry so far, which seeds the replacement's
-    /// `client_order_id`. Read live so successive moves never reuse an id.
+    /// [`ExitEntry::orders_placed`], read live so successive moves count.
     fn placed_count(&self, placeholder_id: &str) -> usize {
         self.pending_by_placeholder
             .get(placeholder_id)
-            .map_or(0, |entry| entry.value().status.actual_orders().len())
+            .map_or(0, |entry| entry.value().orders_placed())
     }
 
-    /// Record that a failed leg's order was cancelled, so it no longer counts as live.
+    /// Record that a leg's order was cancelled, so it no longer counts as live.
     fn record_cancelled_order(&self, placeholder_id: &str, order_id: &str) {
         if let Some(mut entry) = self.pending_by_placeholder.get_mut(placeholder_id)
-            && let ExitEntryStatus::Failed { actual_orders, .. } = &mut entry.status
+            && let ExitEntryStatus::Failed { actual_orders, .. }
+            | ExitEntryStatus::Placed { actual_orders }
+            | ExitEntryStatus::PartiallyTriggered { actual_orders, .. } = &mut entry.status
             && let Some(order) = actual_orders.iter_mut().find(|o| o.order_id == order_id)
         {
             order.status = ActualOrderStatus::Cancelled {
@@ -269,6 +388,7 @@ impl ExitHandler {
         placeholder_id: &str,
         previous: &ActualOrder,
         new_order_id: String,
+        quantity: Decimal,
         trigger_price: Decimal,
     ) {
         let Some(mut entry) = self.pending_by_placeholder.get_mut(placeholder_id) else {
@@ -285,7 +405,7 @@ impl ExitHandler {
             entry.status.actual_orders().iter().cloned().collect();
         let replacement = ActualOrder {
             order_id: new_order_id,
-            quantity: previous.remaining_qty(),
+            quantity,
             placed_at: chrono::Utc::now(),
             status: ActualOrderStatus::Open,
             leg_type: previous.leg_type,
@@ -304,6 +424,7 @@ impl ExitHandler {
             orders.push(replacement);
         }
 
+        entry.moves += 1;
         entry.trigger_price = trigger_price;
         entry.status = match &entry.status {
             ExitEntryStatus::PartiallyTriggered {

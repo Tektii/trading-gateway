@@ -403,6 +403,11 @@ impl TradingAdapter for TektiiAdapter {
         self.get_orders(params).await
     }
 
+    /// The engine has no modify, so [`Self::modify_order`] cancels first.
+    fn modify_is_atomic(&self) -> bool {
+        false
+    }
+
     #[instrument(skip(self, request), name = "tektii_modify_order")]
     async fn modify_order(
         &self,
@@ -483,6 +488,10 @@ impl TradingAdapter for TektiiAdapter {
 
     #[instrument(skip(self), name = "tektii_cancel_order")]
     async fn cancel_order(&self, order_id: &str) -> GatewayResult<CancelOrderResult> {
+        // Read first: once the cancel has gone through, a failed read must not
+        // report it as failed, and there would be no order to return.
+        let mut before = self.get_order(order_id).await?;
+
         let start = Instant::now();
         let response = self
             .client
@@ -510,7 +519,14 @@ impl TradingAdapter for TektiiAdapter {
             return Err(Self::provider_error(body));
         }
 
-        let cancelled_order = self.get_order(order_id).await?;
+        let cancelled_order = match self.get_order(order_id).await {
+            Ok(order) => order,
+            Err(e) => {
+                warn!(order_id, error = %e, "Order cancelled, but reading it back failed");
+                before.status = OrderStatus::Cancelled;
+                before
+            }
+        };
 
         Ok(CancelOrderResult {
             success: true,
