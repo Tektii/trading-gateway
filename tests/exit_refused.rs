@@ -20,6 +20,7 @@ use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::{test_order, test_order_request};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
+const SYMBOL: &str = "BTCUSD";
 const PARENT: &str = "parent-1";
 const SL_ID: &str = "exit:sl:parent-1";
 
@@ -54,6 +55,7 @@ impl Fixture {
             },
         ));
         let mut order = test_order_request();
+        order.symbol = SYMBOL.to_string();
         order.quantity = dec!(2);
         order.stop_loss = Some(dec!(90));
         exits.register(PARENT, &order).expect("register exit");
@@ -80,11 +82,23 @@ impl Fixture {
     async fn fill_parent(&self, event: OrderEventType, filled: Decimal) {
         let order = Order {
             id: PARENT.to_string(),
+            symbol: SYMBOL.to_string(),
             quantity: dec!(2),
             filled_quantity: filled,
             ..test_order()
         };
         self.router.handle_order_event(event, &order, None).await;
+    }
+
+    /// The gateway works out position events from the quantity left after each fill.
+    async fn position_after_fill(&self, quantity: Decimal) {
+        let order = Order {
+            symbol: SYMBOL.to_string(),
+            ..test_order()
+        };
+        self.router
+            .synthesize_position_from_fill(&order, quantity)
+            .await;
     }
 
     /// The failed exits of each `PositionUnprotected` sent since the last call.
@@ -147,5 +161,27 @@ async fn refusal_on_a_partial_fill_alerts_the_strategy_and_is_retried_on_the_nex
         assert_eq!(orders.len(), 1, "{reason}");
         assert_eq!(orders[0].order_id, "sl-1", "{reason}");
         assert_eq!(orders[0].quantity, dec!(2), "{reason}");
+    }
+}
+
+/// Closing the position settles the exit: a reconnect must not then report the
+/// closed position as unprotected. While the position is open it must.
+#[tokio::test]
+async fn reconnect_repeats_the_alert_only_while_the_position_is_open() {
+    for reason in REFUSALS {
+        for closed in [false, true] {
+            let mut f = Fixture::new(refusing(reason));
+            f.fill_parent(OrderEventType::OrderFilled, dec!(2)).await;
+            f.position_after_fill(dec!(2)).await;
+            if closed {
+                f.position_after_fill(dec!(0)).await;
+            }
+            assert_eq!(f.alerts().len(), 1, "{reason}: the refusal itself");
+
+            f.router.reconcile_after_reconnect().await;
+
+            let repeated = f.alerts().len();
+            assert_eq!(repeated, usize::from(!closed), "{reason}, closed: {closed}");
+        }
     }
 }
