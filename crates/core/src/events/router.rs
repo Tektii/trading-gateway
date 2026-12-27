@@ -390,7 +390,12 @@ impl EventRouter {
             return;
         }
 
-        if let Err(e) = self.exit_handler.handle_cancellation(&order.id).await {
+        let released = if event == OrderEventType::OrderRejected {
+            self.exit_handler.handle_rejection(&order.id).await
+        } else {
+            self.exit_handler.handle_cancellation(&order.id).await
+        };
+        if let Err(e) = released {
             warn!(
                 order_id = %order.id,
                 error = %e,

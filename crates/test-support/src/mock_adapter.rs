@@ -44,7 +44,7 @@ pub struct MockTradingAdapter {
     cancel_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<CancelOrderResult>>>>,
     close_position_responses: Mutex<HashMap<String, GatewayResult<OrderHandle>>>,
     modified_orders: Mutex<Vec<(String, ModifyOrderRequest)>>,
-    modify_order_responses: Mutex<HashMap<String, GatewayResult<ModifyOrderResult>>>,
+    modify_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<ModifyOrderResult>>>>,
     modify_order_delay: Duration,
     /// Native bracket links, keyed by exit leg id.
     bracket_links: Mutex<HashMap<String, String>>,
@@ -249,7 +249,7 @@ impl MockTradingAdapter {
         self
     }
 
-    /// Set the response for `modify_order()` on a specific order ID.
+    /// Enqueue a response for the next `modify_order()` call on a specific order ID (FIFO).
     #[must_use]
     pub fn with_modify_order_response(
         self,
@@ -259,7 +259,9 @@ impl MockTradingAdapter {
         self.modify_order_responses
             .lock()
             .expect("lock")
-            .insert(order_id.to_string(), response);
+            .entry(order_id.to_string())
+            .or_default()
+            .push_back(response);
         self
     }
 
@@ -435,7 +437,8 @@ impl TradingAdapter for MockTradingAdapter {
             .modify_order_responses
             .lock()
             .expect("lock")
-            .remove(order_id)
+            .get_mut(order_id)
+            .and_then(VecDeque::pop_front)
         {
             return response;
         }

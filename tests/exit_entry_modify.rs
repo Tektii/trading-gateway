@@ -45,8 +45,12 @@ fn adapter(response: GatewayResult<ModifyOrderResult>) -> MockTradingAdapter {
 }
 
 fn replaced() -> GatewayResult<ModifyOrderResult> {
+    replaced_by(REPLACEMENT)
+}
+
+fn replaced_by(id: &str) -> GatewayResult<ModifyOrderResult> {
     let mut order = test_order();
-    order.id = REPLACEMENT.to_string();
+    order.id = id.to_string();
     order.client_order_id = Some("client-2".to_string());
     order.quantity = dec!(3);
     Ok(ModifyOrderResult {
@@ -252,6 +256,76 @@ async fn original_filling_after_the_modify_still_gets_its_exits() {
         (vec![(dec!(90), dec!(3))], vec![(dec!(120), dec!(3))])
     );
     assert!(!f.exits().has_pending_for_primary(REPLACEMENT));
+}
+
+/// The original may still rest at the broker, so its exits go back to waiting on
+/// it, whether the rejection arrives before or after the modify returns.
+#[tokio::test]
+async fn rejected_replacement_returns_the_exits_to_the_original() {
+    for rejected_first in [true, false] {
+        let mut f = Fixture::new(adapter(replaced()), both_exits()).await;
+        if rejected_first {
+            f.event(OrderEventType::OrderRejected, REPLACEMENT, dec!(0))
+                .await;
+        }
+        assert_eq!(f.modify(json!({ "stop_loss": "95" })).await, 200);
+        if !rejected_first {
+            f.event(OrderEventType::OrderRejected, REPLACEMENT, dec!(0))
+                .await;
+        }
+
+        assert_eq!(f.exits().waiting_exits(ORIGINAL).len(), 2);
+        assert!(!f.exits().has_pending_for_primary(REPLACEMENT));
+        f.event(OrderEventType::OrderFilled, ORIGINAL, dec!(3))
+            .await;
+        assert_eq!(
+            f.placed(),
+            (vec![(dec!(90), dec!(3))], vec![(dec!(120), dec!(3))])
+        );
+    }
+}
+
+/// The replacement being cancelled shows it took over; the original's own end is
+/// final even if the replacement is then rejected.
+#[tokio::test]
+async fn exits_do_not_return_to_an_original_that_is_gone() {
+    for ended in [vec![REPLACEMENT], vec![ORIGINAL, REPLACEMENT]] {
+        let mut f = Fixture::new(adapter(replaced()), both_exits()).await;
+        assert_eq!(f.modify(json!({ "limit_price": "101" })).await, 200);
+
+        f.event(OrderEventType::OrderCancelled, ended[0], dec!(0))
+            .await;
+        for order_id in &ended[1..] {
+            f.event(OrderEventType::OrderRejected, order_id, dec!(0))
+                .await;
+        }
+
+        assert_eq!(f.exits().pending_count(), 0, "{ended:?}");
+    }
+}
+
+/// The second modify must find the exits even if no rejection event was seen.
+#[tokio::test]
+async fn retrying_the_modify_after_a_rejected_replacement_keeps_the_exits() {
+    for rejection_seen in [true, false] {
+        let adapter =
+            adapter(replaced()).with_modify_order_response(ORIGINAL, replaced_by("entry-3"));
+        let mut f = Fixture::new(adapter, both_exits()).await;
+        assert_eq!(f.modify(json!({ "limit_price": "101" })).await, 200);
+        if rejection_seen {
+            f.event(OrderEventType::OrderRejected, REPLACEMENT, dec!(0))
+                .await;
+        }
+
+        assert_eq!(f.modify(json!({ "limit_price": "102" })).await, 200);
+        f.event(OrderEventType::OrderFilled, "entry-3", dec!(3))
+            .await;
+
+        assert_eq!(
+            f.placed(),
+            (vec![(dec!(90), dec!(3))], vec![(dec!(120), dec!(3))])
+        );
+    }
 }
 
 #[tokio::test]

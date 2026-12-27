@@ -392,7 +392,10 @@ async fn move_exits_to_replacement(
     let Some(exit_handler) = state.exit_handler_registry().get(&state.platform()) else {
         return;
     };
-    if !exit_handler.detach_replaced_exits(original_id).await {
+    if !exit_handler
+        .detach_replaced_exits(original_id, &replacement.id)
+        .await
+    {
         error!(
             original_id,
             replacement_id = %replacement.id,

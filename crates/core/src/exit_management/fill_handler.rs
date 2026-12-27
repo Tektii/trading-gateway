@@ -219,8 +219,8 @@ impl ExitHandler {
         let results = self.replay_buffered_fill(primary_order_id, adapter).await;
 
         // After the fill, so legs that cover it are no longer waiting.
-        if self.ended_primaries.remove(primary_order_id).is_some() {
-            self.release_waiting_exits(primary_order_id).await;
+        if let Some((_, (_, rejected))) = self.ended_primaries.remove(primary_order_id) {
+            self.release_waiting_exits(primary_order_id, rejected).await;
         }
         results
     }
