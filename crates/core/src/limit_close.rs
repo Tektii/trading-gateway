@@ -107,6 +107,22 @@ pub async fn order_for(
     })
 }
 
+/// Cancel limit closes orphaned by an order that ended, before the strategy is
+/// told that it did.
+///
+/// A live broker's events are not held up for this: the work goes on in the
+/// background. A simulation moves on once the strategy acknowledges the event,
+/// and its next price could fill the orphan, so there the first look is awaited.
+pub async fn cancel_orphans_of_ended_order(adapter: &Arc<dyn TradingAdapter>) {
+    if adapter.supports_limit_close() && adapter.market_waits_for_strategy() {
+        match without_counting_failures(cancel_orphans_once(adapter.as_ref())).await {
+            Ok(_) => return,
+            Err(e) => warn!(error = %e, "Failed to check for orphaned limit closes"),
+        }
+    }
+    cancel_orphans_in_background(adapter);
+}
+
 /// Cancel orphaned limit closes in the background, if the provider rests any.
 pub fn cancel_orphans_in_background(adapter: &Arc<dyn TradingAdapter>) {
     spawn_cancel_orphans(adapter, false);
@@ -190,9 +206,16 @@ async fn cancel_if_orphaned(
     if order.status.is_terminal() {
         return Ok(());
     }
-    let held = positions
-        .iter()
-        .position(|held| closes(&order, held) && order.remaining_quantity <= held.quantity);
+    // A listed position that the order names is the only one it can close.
+    let named = order
+        .position_id
+        .as_deref()
+        .filter(|id| positions.iter().any(|held| held.id == *id));
+    let held = positions.iter().position(|held| {
+        named.is_none_or(|id| held.id == id)
+            && closes(&order, held)
+            && order.remaining_quantity <= held.quantity
+    });
     if let Some(held) = held
         && named_position_covers(&order, positions, adapter).await?
     {

@@ -49,6 +49,7 @@ pub struct MockTradingAdapter {
     /// Native bracket links, keyed by exit leg id.
     bracket_links: Mutex<HashMap<String, String>>,
     limit_close: bool,
+    market_waits: bool,
     first_order_listing_empty: Mutex<bool>,
 }
 
@@ -79,6 +80,7 @@ impl MockTradingAdapter {
             modify_order_delay: Duration::ZERO,
             bracket_links: Mutex::new(HashMap::new()),
             limit_close: false,
+            market_waits: false,
             first_order_listing_empty: Mutex::new(false),
         }
     }
@@ -235,6 +237,13 @@ impl MockTradingAdapter {
         self
     }
 
+    /// Report that the market stands still until the strategy acknowledges an event.
+    #[must_use]
+    pub fn with_market_that_waits(mut self) -> Self {
+        self.market_waits = true;
+        self
+    }
+
     /// Set the response for `close_position()` on a specific position ID.
     #[must_use]
     pub fn with_close_position_response(
@@ -355,6 +364,10 @@ impl TradingAdapter for MockTradingAdapter {
 
     fn supports_limit_close(&self) -> bool {
         self.limit_close
+    }
+
+    fn market_waits_for_strategy(&self) -> bool {
+        self.market_waits
     }
 
     fn parent_order_id_for(&self, order_id: &str, status: OrderStatus) -> Option<String> {

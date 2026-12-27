@@ -20,6 +20,7 @@ use tektii_gateway_core::adapter::capabilities::{BracketStrategy, ProviderCapabi
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::handler::ExitHandler;
+use tektii_gateway_core::limit_close;
 use tektii_gateway_core::models::TradingPlatform;
 use tektii_gateway_core::models::{
     Account, AssetClass, Bar, BarParams, CancelOrderResult, Capabilities, ClosePositionRequest,
@@ -445,6 +446,10 @@ impl TradingAdapter for MockProviderAdapter {
         "mock"
     }
 
+    fn supports_limit_close(&self) -> bool {
+        true
+    }
+
     async fn get_account(&self) -> GatewayResult<Account> {
         Ok(Account {
             balance: dec!(100_000),
@@ -773,7 +778,9 @@ impl TradingAdapter for MockProviderAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
-        request.require_market_close("mock")?;
+        if let Some(limit_price) = request.close_limit_price("mock")? {
+            return limit_close::submit(self, position_id, request.quantity, limit_price).await;
+        }
 
         let mut positions = self.state.positions.write();
 
@@ -1025,25 +1032,66 @@ mod tests {
         assert_eq!(close_order.side, Side::Sell);
     }
 
-    #[tokio::test]
-    async fn closing_at_a_limit_is_refused_and_leaves_the_position() {
-        let adapter = make_adapter();
+    /// An adapter holding 10 MSFT, asked to close them at `limit_price`.
+    async fn closing_msft_at(limit_price: Decimal) -> (Arc<MockProviderAdapter>, OrderHandle) {
+        let adapter = Arc::new(make_adapter());
         adapter
             .state
             .upsert_position("MSFT", Side::Buy, dec!(10), dec!(100));
-
         let request = ClosePositionRequest {
             order_type: Some(OrderType::Limit),
-            limit_price: Some(dec!(999)),
+            limit_price: Some(limit_price),
             quantity: None,
         };
-        let err = adapter
+        let handle = adapter
             .close_position("mock-pos-MSFT", &request)
             .await
-            .unwrap_err();
+            .unwrap();
+        (adapter, handle)
+    }
 
-        assert!(matches!(err, GatewayError::UnsupportedOperation { .. }));
-        assert_eq!(adapter.get_positions(Some("MSFT")).await.unwrap().len(), 1);
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_close_waits_while_the_price_is_not_met() {
+        let (adapter, handle) = closing_msft_at(dec!(99_999)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+        let order = adapter.get_order(&handle.id).await.unwrap();
+        assert_eq!(order.status, OrderStatus::Open);
+        assert_eq!(order.order_type, OrderType::Limit);
+        assert_eq!(order.side, Side::Sell);
+        assert_eq!(order.limit_price, Some(dec!(99_999)));
+        let position = adapter.get_position("mock-pos-MSFT").await.unwrap();
+        assert_eq!(position.quantity, dec!(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_close_whose_price_is_met_closes_the_position() {
+        let (adapter, handle) = closing_msft_at(dec!(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+        let order = adapter.get_order(&handle.id).await.unwrap();
+        assert_eq!(order.status, OrderStatus::Filled);
+        assert!(adapter.get_positions(None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_limit_close_is_cancelled_when_the_position_closes_at_market() {
+        let (adapter, limit_close) = closing_msft_at(dec!(99_999)).await;
+        let router = adapter.event_router();
+        assert!(router.set_adapter(adapter.clone()).is_ok());
+
+        let market_close = adapter
+            .close_position("mock-pos-MSFT", &ClosePositionRequest::default())
+            .await
+            .unwrap();
+        let filled = adapter.get_order(&market_close.id).await.unwrap();
+        router
+            .handle_order_event(OrderEventType::OrderFilled, &filled, None)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+
+        let order = adapter.get_order(&limit_close.id).await.unwrap();
+        assert_eq!(order.status, OrderStatus::Cancelled);
     }
 
     #[tokio::test]

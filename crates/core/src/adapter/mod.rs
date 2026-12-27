@@ -91,8 +91,18 @@ pub trait TradingAdapter: Send + Sync {
     /// Whether `close_position` can leave a limit order waiting at the broker.
     ///
     /// When it can, the gateway looks for limit closes that outlived their
-    /// position after every order that filled; see [`crate::limit_close`].
+    /// position after every order that filled; see [`crate::limit_close`]. A
+    /// provider that keeps no orders from before this process started may answer
+    /// `false` until it has placed one, and so save those requests.
     fn supports_limit_close(&self) -> bool {
+        false
+    }
+
+    /// Whether the market stands still until the strategy acknowledges an event.
+    ///
+    /// True of a simulation. Work that must be done before the next price then
+    /// has to finish before the event reaches the strategy.
+    fn market_waits_for_strategy(&self) -> bool {
         false
     }
 

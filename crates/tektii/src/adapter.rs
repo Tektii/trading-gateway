@@ -4,6 +4,7 @@
 //! another "exchange" like Alpaca or Binance.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ use tektii_gateway_core::adapter::{ProviderCapabilities, TradingAdapter};
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{ExitHandler, ExitHandlerConfig};
+use tektii_gateway_core::limit_close;
 use tektii_gateway_core::models::{
     Account, BarParams, CancelAllResult, CancelOrderResult, Capabilities, ClosePositionRequest,
     ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order, OrderHandle, OrderQueryParams,
@@ -78,6 +80,7 @@ pub struct TektiiAdapter {
     state_manager: Arc<StateManager>,
     exit_handler: Arc<ExitHandler>,
     event_router: Arc<EventRouter>,
+    limit_close_placed: AtomicBool,
 }
 
 impl TektiiAdapter {
@@ -123,6 +126,7 @@ impl TektiiAdapter {
             state_manager,
             exit_handler,
             event_router,
+            limit_close_placed: AtomicBool::new(false),
         })
     }
 
@@ -277,6 +281,17 @@ impl TradingAdapter for TektiiAdapter {
         "tektii"
     }
 
+    /// The engine starts its run when the gateway connects, so one not placed
+    /// here does not exist. Most runs place none, and are spared the requests.
+    fn supports_limit_close(&self) -> bool {
+        self.limit_close_placed.load(Ordering::Relaxed)
+    }
+
+    /// The engine holds its clock until the strategy acknowledges each event.
+    fn market_waits_for_strategy(&self) -> bool {
+        true
+    }
+
     #[instrument(skip(self), name = "tektii_get_account")]
     async fn get_account(&self) -> GatewayResult<Account> {
         let start = Instant::now();
@@ -371,6 +386,10 @@ impl TradingAdapter for TektiiAdapter {
                 .join(",");
             request = request.query(&[("status", statuses)]);
         }
+        // The engine lists 100 orders unless told otherwise.
+        if let Some(limit) = params.limit {
+            request = request.query(&[("limit", limit)]);
+        }
 
         let start = Instant::now();
         let response = request
@@ -456,7 +475,9 @@ impl TradingAdapter for TektiiAdapter {
             trailing_type: original_order.trailing_type,
             client_order_id: original_order.client_order_id.clone(),
             position_id: original_order.position_id.clone(),
-            reduce_only: original_order.reduce_only.unwrap_or(false),
+            // The engine does not report this flag, but a limit close always had it.
+            reduce_only: original_order.reduce_only.unwrap_or(false)
+                || limit_close::is_limit_close(&original_order),
             post_only: original_order.post_only.unwrap_or(false),
             hidden: original_order.hidden.unwrap_or(false),
             display_quantity: original_order.display_quantity,
@@ -642,7 +663,12 @@ impl TradingAdapter for TektiiAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
-        request.require_market_close("tektii")?;
+        if let Some(limit_price) = request.close_limit_price("tektii")? {
+            // Set first: a submit that fails may still have placed the order.
+            self.limit_close_placed.store(true, Ordering::Relaxed);
+            return limit_close::submit(self, position_id, request.quantity, limit_price).await;
+        }
+
         let position = self.get_position(position_id).await?;
 
         use tektii_gateway_core::models::{OrderType, PositionSide, Side, TimeInForce};
