@@ -498,6 +498,8 @@ pub struct ExitEntry {
     pub sibling_id: Option<String>,
     /// Last fill quantity that was attempted for placement.
     pub last_attempted_fill_qty: Option<Decimal>,
+    /// How many times an order of this leg was replaced by a move.
+    pub moves: usize,
     /// Version counter for optimistic concurrency control.
     pub version: u64,
 }
@@ -522,6 +524,7 @@ impl std::fmt::Debug for ExitEntry {
             .field("platform", &self.platform)
             .field("sibling_id", &self.sibling_id)
             .field("last_attempted_fill_qty", &self.last_attempted_fill_qty)
+            .field("moves", &self.moves)
             .field("version", &self.version)
             .finish()
     }
@@ -552,8 +555,17 @@ impl ExitEntry {
             platform: params.platform,
             sibling_id: None,
             last_attempted_fill_qty: None,
+            moves: 0,
             version: 0,
         }
+    }
+
+    /// Orders accepted for this leg so far, which numbers the next one's
+    /// `client_order_id`. A moved order takes the slot of the one it replaces, so
+    /// the slots alone would give two live orders the same id.
+    #[must_use]
+    pub fn orders_placed(&self) -> usize {
+        self.status.actual_orders().len() + self.moves
     }
 
     /// Updates the status and sets the `updated_at` timestamp.

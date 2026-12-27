@@ -437,6 +437,7 @@ async fn failed_exit_entries_rebroadcast_on_reconnect() {
         platform: PLATFORM,
         sibling_id: None,
         last_attempted_fill_qty: Some(dec!(1)),
+        moves: 0,
         version: 1,
     };
     exit_handler.insert_entry(entry);

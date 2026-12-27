@@ -446,7 +446,7 @@ impl ExitHandler {
         total_qty: Decimal,
         position_qty: Option<Decimal>,
         is_partial_fill: bool,
-    ) -> Result<(Decimal, Vec<ActualOrder>), Box<PlacementResult>> {
+    ) -> Result<Decimal, Box<PlacementResult>> {
         let existing_orders = Self::get_actual_orders_from_entry(entry);
         let already_covered = calculate_active_coverage(&existing_orders, entry.order_type);
 
@@ -475,7 +475,7 @@ impl ExitHandler {
             )));
         }
 
-        Ok((qty_to_place, existing_orders))
+        Ok(qty_to_place)
     }
 
     /// Process a single entry for a fill event.
@@ -497,7 +497,7 @@ impl ExitHandler {
 
         self.update_last_attempted_fill_qty(placeholder_id, &filled_qty);
 
-        let (qty_to_place, existing_orders) = match self.calculate_exit_quantity(
+        let qty_to_place = match self.calculate_exit_quantity(
             placeholder_id,
             &entry,
             filled_qty,
@@ -523,7 +523,7 @@ impl ExitHandler {
         let order_request = Self::build_exit_order_request(
             &entry,
             qty_to_place,
-            existing_orders.len(),
+            entry.orders_placed(),
             position_id,
         );
         let placement_result = self
