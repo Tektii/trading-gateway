@@ -1138,6 +1138,8 @@ impl EventRouter {
                             self.route_fill_to_exit_handler(&provider_order, adapter.as_ref())
                                 .await;
                         }
+                        self.release_exits_of_ended_order(event_type, &provider_order)
+                            .await;
 
                         self.broadcast_order_event(event_type, &provider_order, None);
                         self.order_events_processed.fetch_add(1, Ordering::Relaxed);

@@ -598,7 +598,9 @@ impl ExitEntry {
         )
     }
 
-    /// Whether the entry order this exit protects has not filled at all yet.
+    /// Whether this exit has been given no fill of its entry order yet.
+    ///
+    /// A fill that beat registration may still be waiting in the handler's buffer.
     #[must_use]
     pub(super) fn is_awaiting_first_fill(&self) -> bool {
         self.status == ExitEntryStatus::Pending && self.last_attempted_fill_qty.is_none()

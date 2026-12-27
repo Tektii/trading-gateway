@@ -13,7 +13,8 @@ use crate::error::GatewayError;
 
 use super::fill_handler::EARLY_EVENT_TTL;
 use super::{
-    ActualOrder, CancelExitResultInternal, CancellationReason, CancelledExitInfo, ExitEntryStatus,
+    ActualOrder, CancelExitResultInternal, CancellationReason, CancelledExitInfo, ExitEntry,
+    ExitEntryStatus,
 };
 
 use super::ExitHandler;
@@ -177,6 +178,13 @@ impl ExitHandler {
         released.into_iter().collect()
     }
 
+    /// Whether no fill of the exit's entry order has arrived, not even one still
+    /// buffered because it came before the exit was registered.
+    fn is_entry_order_unfilled(&self, entry: &ExitEntry) -> bool {
+        entry.is_awaiting_first_fill()
+            && !self.unmatched_fills.contains_key(&entry.primary_order_id)
+    }
+
     /// Cancel every SL/TP order for a symbol whose position closed.
     ///
     /// Exits whose own entry order has not filled yet are left alone: they protect a
@@ -212,7 +220,7 @@ impl ExitHandler {
             .iter()
             .filter_map(|entry| {
                 let e = entry.value();
-                if e.symbol != symbol || e.is_awaiting_first_fill() {
+                if e.symbol != symbol || self.is_entry_order_unfilled(e) {
                     return None;
                 }
 

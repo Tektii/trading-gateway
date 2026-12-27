@@ -54,11 +54,16 @@ struct Fixture {
 impl Fixture {
     /// `submissions` are the broker's answers to each exit placement, in order.
     fn new(submissions: Vec<GatewayResult<OrderHandle>>) -> Self {
-        let adapter = submissions
-            .into_iter()
-            .fold(MockTradingAdapter::new(PLATFORM), |adapter, response| {
-                adapter.with_submit_order_response(response)
-            });
+        Self::with_broker(
+            submissions
+                .into_iter()
+                .fold(MockTradingAdapter::new(PLATFORM), |adapter, response| {
+                    adapter.with_submit_order_response(response)
+                }),
+        )
+    }
+
+    fn with_broker(adapter: MockTradingAdapter) -> Self {
         let exits = Arc::new(ExitHandler::with_defaults(PLATFORM));
         let router = EventRouter::new(
             Arc::new(StateManager::new()),
@@ -266,4 +271,60 @@ async fn buffered_fill_wins_over_a_cancel_that_reports_no_fill() {
 
         assert_eq!(f.cancelled_on_position_close().await, ["sl-1", "tp-1"]);
     }
+}
+
+/// The fill is buffered, and the position closes before the submit path gets to
+/// replay it, because another symbol's fill is being handled.
+#[tokio::test(start_paused = true)]
+async fn buffered_fill_places_nothing_once_its_position_has_closed() {
+    let f = Fixture::with_broker(
+        MockTradingAdapter::new(PLATFORM).with_get_order_delay(Duration::from_millis(150)),
+    )
+    .with_adapter_set();
+    let mut other = test_order_request();
+    other.symbol = "MSFT".to_string();
+    other.stop_loss = Some(dec!(50));
+    f.exits.register("other", &other).expect("register exit");
+    f.event(OrderEventType::OrderFilled, PARENT, dec!(2)).await;
+
+    tokio::join!(
+        f.event(OrderEventType::OrderFilled, "other", dec!(2)),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            f.exits
+                .cancel_for_position_close(SYMBOL, f.adapter.as_ref())
+                .await;
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            f.register_exits();
+            f.exits
+                .process_buffered_fill(PARENT, f.adapter.as_ref())
+                .await;
+        }
+    );
+
+    let submitted = f.adapter.submitted_orders();
+    assert_eq!(submitted.len(), 1, "only the other symbol's stop");
+    assert_eq!(submitted[0].symbol, "MSFT");
+}
+
+#[tokio::test]
+async fn parent_cancelled_while_disconnected_releases_its_waiting_exits() {
+    let mut order = test_order();
+    order.id = PARENT.to_string();
+    order.symbol = SYMBOL.to_string();
+    order.filled_quantity = dec!(0);
+    order.status = OrderStatus::Cancelled;
+    let f = Fixture::with_broker(MockTradingAdapter::new(PLATFORM).with_order(order.clone()))
+        .with_adapter_set();
+    f.register_exits();
+    order.status = OrderStatus::Open;
+    f.router
+        .handle_order_event(OrderEventType::OrderCreated, &order, None)
+        .await;
+
+    f.router.reconcile_after_reconnect().await;
+
+    assert_eq!(f.exits.pending_count(), 0);
 }
