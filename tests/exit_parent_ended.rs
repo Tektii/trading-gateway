@@ -107,7 +107,7 @@ impl Fixture {
 
     async fn cancelled_on_position_close(&self) -> Vec<String> {
         self.exits
-            .cancel_for_position_close(SYMBOL, self.adapter.as_ref())
+            .cancel_for_position_close(SYMBOL, None, self.adapter.as_ref())
             .await;
         let mut cancelled = self.adapter.cancelled_orders();
         cancelled.sort();
@@ -292,7 +292,7 @@ async fn buffered_fill_places_nothing_once_its_position_has_closed() {
         async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             f.exits
-                .cancel_for_position_close(SYMBOL, f.adapter.as_ref())
+                .cancel_for_position_close(SYMBOL, None, f.adapter.as_ref())
                 .await;
         },
         async {

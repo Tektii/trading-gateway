@@ -258,7 +258,7 @@ async fn replacement_filled_and_closed_before_its_exits_move_places_nothing() {
         async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             f.exits()
-                .cancel_for_position_close("AAPL", f.adapter.as_ref())
+                .cancel_for_position_close("AAPL", None, f.adapter.as_ref())
                 .await
         },
         async {

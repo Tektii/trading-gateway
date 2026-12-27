@@ -53,7 +53,7 @@ use crate::error::GatewayError;
 use crate::exit_management::{ExitHandling, FailedExitInfo, PlacementOutcome, PlacementResult};
 use crate::limit_close;
 use crate::models::{
-    Order, OrderQueryParams, OrderStatus, Position, PositionSide, TradingPlatform,
+    Order, OrderQueryParams, OrderStatus, Position, PositionSide, Side, TradingPlatform,
 };
 use crate::state::StateManager;
 use crate::trailing_stop::TrailingStopHandler;
@@ -421,13 +421,56 @@ impl EventRouter {
     /// - `non-zero -> different non-zero` = `PositionModified`
     /// - `non-zero -> 0` = `PositionClosed`
     pub async fn synthesize_position_from_fill(&self, order: &Order, position_qty: Decimal) {
+        let previous = self
+            .state_manager
+            .get_position_by_symbol(&order.symbol)
+            .map_or(Decimal::ZERO, |p| match p.side {
+                PositionSide::Long => p.quantity,
+                PositionSide::Short => -p.quantity,
+            });
+        let id = format!("{}_position", order.symbol);
+        self.synthesize_position(order, id, previous, position_qty)
+            .await;
+    }
+
+    /// Whether this provider's fills name the position they changed.
+    #[must_use]
+    pub fn fills_name_positions(&self) -> bool {
+        self.adapter
+            .get()
+            .is_some_and(|adapter| adapter.capabilities().fills_name_positions())
+    }
+
+    /// Synthesize and broadcast a position event from a fill of `quantity` that names
+    /// its position. Other positions in the symbol are not affected.
+    pub async fn synthesize_named_position_from_fill(
+        &self,
+        order: &Order,
+        position_id: &str,
+        quantity: Decimal,
+    ) {
+        let change = match order.side {
+            Side::Buy => quantity,
+            Side::Sell => -quantity,
+        };
+        let (previous, current) = self
+            .state_manager
+            .add_to_filled_position(position_id, change);
+        self.synthesize_position(order, position_id.to_string(), previous, current)
+            .await;
+    }
+
+    /// Broadcast the change of a position from one signed size to another.
+    async fn synthesize_position(
+        &self,
+        order: &Order,
+        id: String,
+        previous: Decimal,
+        position_qty: Decimal,
+    ) {
         let symbol = &order.symbol;
         let position_qty_decimal = position_qty.abs();
-
-        let previous_position = self.state_manager.get_position_by_symbol(symbol);
-        let previous_qty = previous_position
-            .as_ref()
-            .map_or(Decimal::ZERO, |p| p.quantity);
+        let previous_qty = previous.abs();
 
         let event_type = match (previous_qty.is_zero(), position_qty_decimal.is_zero()) {
             (true, false) => PositionEventType::PositionOpened,
@@ -446,20 +489,21 @@ impl EventRouter {
             }
         };
 
-        let position_side = match position_qty.cmp(&Decimal::ZERO) {
-            std::cmp::Ordering::Greater => PositionSide::Long,
-            std::cmp::Ordering::Less => PositionSide::Short,
-            std::cmp::Ordering::Equal => {
-                // Position closed — use previous side or default to Long
-                previous_position
-                    .as_ref()
-                    .map_or(PositionSide::Long, |p| p.side)
-            }
+        // A closed position keeps the side it had.
+        let sided_qty = if position_qty.is_zero() {
+            previous
+        } else {
+            position_qty
+        };
+        let position_side = if sided_qty < Decimal::ZERO {
+            PositionSide::Short
+        } else {
+            PositionSide::Long
         };
 
         let now = Utc::now();
         let position = Position {
-            id: format!("{symbol}_position"),
+            id,
             symbol: symbol.clone(),
             side: position_side,
             quantity: position_qty_decimal,
@@ -970,9 +1014,10 @@ impl EventRouter {
                 let _ = self.state_manager.remove_position(&position.id);
 
                 if let Some(adapter) = self.adapter.get() {
+                    let position_id = self.fills_name_positions().then_some(position.id.as_str());
                     let cancelled = self
                         .exit_handler
-                        .cancel_for_position_close(&position.symbol, adapter.as_ref())
+                        .cancel_for_position_close(&position.symbol, position_id, adapter.as_ref())
                         .await;
 
                     if !cancelled.is_empty() {

@@ -102,7 +102,9 @@ async fn old_placed_legs_are_still_cancelled_on_position_close() {
 
     assert_eq!(sweep_after_ttl(&handler).await, 0);
 
-    handler.cancel_for_position_close(SYMBOL, &adapter).await;
+    handler
+        .cancel_for_position_close(SYMBOL, None, &adapter)
+        .await;
     let mut cancelled = adapter.cancelled_orders();
     cancelled.sort();
     assert_eq!(cancelled, ["sl-1", "tp-1"]);

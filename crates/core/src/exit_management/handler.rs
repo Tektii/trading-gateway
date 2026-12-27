@@ -73,11 +73,14 @@ pub trait ExitHandling: Send + Sync {
 
     /// Cancel exit orders when a position closes.
     ///
+    /// With a `position_id`, exits known to protect another position are left alone.
+    ///
     /// Returns placeholder IDs that were cancelled. An exit with an order that may
     /// still be live is not among them and stays tracked.
     async fn cancel_for_position_close(
         &self,
         symbol: &str,
+        position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<String>;
 
@@ -638,10 +641,11 @@ impl ExitHandling for ExitHandler {
     async fn cancel_for_position_close(
         &self,
         symbol: &str,
+        position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<String> {
         let cancelled_entries = self
-            .cancel_for_position_close_internal(symbol, adapter)
+            .cancel_for_position_close_internal(symbol, position_id, adapter)
             .await;
         cancelled_entries
             .iter()
@@ -1222,7 +1226,7 @@ mod tests {
         handler.insert_entry(partly_filled);
 
         let cancelled = handler
-            .cancel_for_position_close_internal("BTCUSD", &adapter)
+            .cancel_for_position_close_internal("BTCUSD", None, &adapter)
             .await;
         assert_eq!(cancelled.len(), 2);
     }
@@ -1245,7 +1249,7 @@ mod tests {
         ));
 
         let cancelled = handler
-            .cancel_for_position_close_internal("BTCUSD", &adapter)
+            .cancel_for_position_close_internal("BTCUSD", None, &adapter)
             .await;
         assert!(cancelled.is_empty());
     }

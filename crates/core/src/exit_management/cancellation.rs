@@ -294,7 +294,27 @@ impl ExitHandler {
         }
     }
 
+    /// Whether the exit may protect the position that closed: it is in the symbol, and
+    /// not known to protect another position. The position of an entry fill still
+    /// buffered counts as known.
+    fn may_protect(&self, entry: &ExitEntry, symbol: &str, position_id: Option<&str>) -> bool {
+        if entry.symbol != symbol {
+            return false;
+        }
+        let buffered = self.unmatched_fills.get(&entry.primary_order_id);
+        let protected = entry
+            .position_id
+            .as_ref()
+            .or_else(|| buffered.as_ref()?.position_id.as_ref());
+        match (protected, position_id) {
+            (Some(protected), Some(closed)) => protected == closed,
+            _ => true,
+        }
+    }
+
     /// Cancel every SL/TP order for a symbol whose position closed.
+    ///
+    /// With a `position_id`, exits known to protect another position are left alone.
     ///
     /// Exits whose own entry order has not filled yet are left alone: they protect a
     /// position that does not exist yet, not the one that closed.
@@ -308,6 +328,7 @@ impl ExitHandler {
     pub async fn cancel_for_position_close_internal(
         &self,
         symbol: &str,
+        position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<CancelledExitInfo> {
         let _fill_guard = self.fill_processing_lock.lock().await;
@@ -316,7 +337,10 @@ impl ExitHandler {
         // reconnect would announce a position that no longer exists as unprotected.
         for mut entry in self.pending_by_placeholder.iter_mut() {
             let failed = matches!(entry.status, ExitEntryStatus::Failed { .. });
-            if entry.symbol == symbol && failed && entry.status.finished_at().is_some() {
+            if failed
+                && entry.status.finished_at().is_some()
+                && self.may_protect(&entry, symbol, position_id)
+            {
                 entry.set_status(ExitEntryStatus::Cancelled {
                     cancelled_at: Utc::now(),
                     reason: CancellationReason::PositionClosed,
@@ -329,7 +353,7 @@ impl ExitHandler {
             .iter()
             .filter_map(|entry| {
                 let e = entry.value();
-                if e.symbol != symbol || self.is_entry_order_unfilled(e) {
+                if !self.may_protect(e, symbol, position_id) || self.is_entry_order_unfilled(e) {
                     return None;
                 }
 

@@ -45,6 +45,10 @@ impl ProviderCapabilities for TektiiCapabilities {
         BracketStrategy::PendingSlTp
     }
 
+    fn fills_name_positions(&self) -> bool {
+        true
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             supported_asset_classes: vec![AssetClass::Stock, AssetClass::Crypto],

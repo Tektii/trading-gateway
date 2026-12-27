@@ -67,7 +67,7 @@ async fn brief_outage_during_a_close_leaves_the_breaker_closed() {
 
     let cancelled = handler_with_placed_exits()
         .await
-        .cancel_for_position_close(SYMBOL, &adapter)
+        .cancel_for_position_close(SYMBOL, None, &adapter)
         .await;
 
     let breaker = adapter.circuit_breaker_status().await.expect("breaker");

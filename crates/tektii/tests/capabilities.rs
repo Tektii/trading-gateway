@@ -49,6 +49,8 @@ async fn capabilities_features_and_order_types() {
     assert!(!caps.supports_bracket_orders("AAPL"));
     assert!(!caps.supports_oco_orders("AAPL"));
     assert!(!caps.supports_oto_orders("AAPL"));
+
+    assert!(caps.fills_name_positions());
 }
 
 #[tokio::test]
