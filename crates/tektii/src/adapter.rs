@@ -403,6 +403,11 @@ impl TradingAdapter for TektiiAdapter {
         self.get_orders(params).await
     }
 
+    /// The engine has no modify, so [`Self::modify_order`] cancels first.
+    fn modify_is_atomic(&self) -> bool {
+        false
+    }
+
     #[instrument(skip(self, request), name = "tektii_modify_order")]
     async fn modify_order(
         &self,

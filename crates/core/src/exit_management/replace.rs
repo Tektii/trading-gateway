@@ -1,9 +1,9 @@
 //! Moving a resting exit leg to a new trigger price.
 //!
 //! Prefers the provider's native modify, which is atomic at the broker. Where
-//! that is unsupported the leg is cancelled and re-placed, and a rejected
-//! replacement is followed by restoring the original exit -- so a failed move
-//! leaves the position exactly as protected as it was before the call.
+//! that is unsupported or not atomic the leg is cancelled and re-placed, and a
+//! rejected replacement is followed by restoring the original exit -- so a failed
+//! move leaves the position as protected as it was, or reports that it is not.
 
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
@@ -115,6 +115,14 @@ impl ExitHandler {
         new_trigger_price: Decimal,
         adapter: &dyn TradingAdapter,
     ) -> Result<String, ReplaceExitLegError> {
+        // A failed modify that is not atomic may already have cancelled the exit,
+        // and its error does not say so.
+        if !adapter.modify_is_atomic() {
+            return self
+                .cancel_and_replace(placeholder_id, entry, resting, new_trigger_price, adapter)
+                .await;
+        }
+
         match adapter
             .modify_order(
                 &resting.order_id,
@@ -141,7 +149,7 @@ impl ExitHandler {
         }
     }
 
-    /// Move a resting order on a provider that cannot modify in place.
+    /// Move a resting order on a provider that cannot modify in place atomically.
     ///
     /// The exit is off the book between the cancel and the replacement being
     /// accepted; a rejected replacement is followed by re-placing the original,

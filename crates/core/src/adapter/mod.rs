@@ -103,6 +103,15 @@ pub trait TradingAdapter: Send + Sync {
     /// Get order history (filled, cancelled, etc.).
     async fn get_order_history(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>>;
 
+    /// Whether a failed [`Self::modify_order`] leaves the original order resting.
+    ///
+    /// An adapter that modifies by cancelling and submitting a new order returns
+    /// `false`: a rejected replacement leaves nothing resting. Exit legs are then
+    /// moved by the gateway, which restores the original if the move fails.
+    fn modify_is_atomic(&self) -> bool {
+        true
+    }
+
     /// Modify an existing order.
     async fn modify_order(
         &self,
