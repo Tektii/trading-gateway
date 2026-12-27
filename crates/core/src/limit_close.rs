@@ -31,7 +31,7 @@ const LOOK_DELAYS: [Duration; 3] = [
     Duration::from_secs(3),
 ];
 
-/// Most open orders to ask for: the largest page Alpaca serves.
+/// Most open orders to ask for: the largest page Alpaca and Oanda serve.
 const OPEN_ORDERS_LIMIT: u32 = 500;
 
 /// A new client order ID that marks its order as a limit close.
@@ -74,6 +74,17 @@ pub async fn submit(
     quantity: Option<Decimal>,
     limit_price: Decimal,
 ) -> GatewayResult<OrderHandle> {
+    let order = order_for(adapter, position_id, quantity, limit_price).await?;
+    adapter.submit_order(&order).await
+}
+
+/// The order that [`submit`] places, for an adapter that places it itself.
+pub async fn order_for(
+    adapter: &dyn TradingAdapter,
+    position_id: &str,
+    quantity: Option<Decimal>,
+    limit_price: Decimal,
+) -> GatewayResult<OrderRequest> {
     let position = adapter.get_position(position_id).await?;
     let quantity = quantity.unwrap_or(position.quantity);
     if quantity <= Decimal::ZERO || quantity > position.quantity {
@@ -88,13 +99,12 @@ pub async fn submit(
     }
 
     let side = closing_side(position.side);
-    adapter
-        .submit_order(&OrderRequest {
-            client_order_id: Some(new_client_order_id()),
-            reduce_only: true,
-            ..OrderRequest::limit(position.symbol, side, quantity, limit_price)
-        })
-        .await
+    Ok(OrderRequest {
+        client_order_id: Some(new_client_order_id()),
+        position_id: Some(position.id),
+        reduce_only: true,
+        ..OrderRequest::limit(position.symbol, side, quantity, limit_price)
+    })
 }
 
 /// Cancel orphaned limit closes in the background, if the provider rests any.
@@ -180,10 +190,13 @@ async fn cancel_if_orphaned(
     if order.status.is_terminal() {
         return Ok(());
     }
-    if let Some(position) = positions.iter_mut().find(|held| closes(&order, held))
-        && order.remaining_quantity <= position.quantity
+    let held = positions
+        .iter()
+        .position(|held| closes(&order, held) && order.remaining_quantity <= held.quantity);
+    if let Some(held) = held
+        && named_position_covers(&order, positions, adapter).await?
     {
-        position.quantity -= order.remaining_quantity;
+        positions[held].quantity -= order.remaining_quantity;
         return Ok(());
     }
 
@@ -194,6 +207,28 @@ async fn cancel_if_orphaned(
         "Cancelled a limit close for more than is left of its position"
     );
     Ok(())
+}
+
+/// Whether the position `order` names, if it names one, still holds enough.
+///
+/// Oanda can hold several trades on one symbol and side, and lists them as one
+/// position. An order for a trade that closed must not close another instead.
+async fn named_position_covers(
+    order: &Order,
+    listed: &[Position],
+    adapter: &dyn TradingAdapter,
+) -> GatewayResult<bool> {
+    let Some(id) = &order.position_id else {
+        return Ok(true);
+    };
+    if listed.iter().any(|position| position.id == *id) {
+        return Ok(true);
+    }
+    match adapter.get_position(id).await {
+        Ok(position) => Ok(order.remaining_quantity <= position.quantity),
+        Err(GatewayError::PositionNotFound { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn closes(order: &Order, position: &Position) -> bool {
