@@ -374,7 +374,7 @@ fn missing_field(order_type: &str, field: &str) -> GatewayError {
 }
 
 /// Reject an unexpected field that should not be set for this order type.
-fn reject_unexpected(
+pub(super) fn reject_unexpected(
     order_type: &str,
     field: &str,
     value: Option<&Decimal>,
@@ -390,7 +390,7 @@ fn reject_unexpected(
 }
 
 /// Require a field to be present and positive. Returns the value on success.
-fn require_positive(
+pub(super) fn require_positive(
     order_type: &str,
     field: &str,
     value: Option<&Decimal>,

@@ -1122,6 +1122,7 @@ impl TradingAdapter for SaxoAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
+        request.require_market_close("saxo")?;
         self.check_circuit_breaker().await?;
 
         let position = self.get_position(position_id).await?;

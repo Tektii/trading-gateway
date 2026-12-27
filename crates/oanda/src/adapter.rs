@@ -1773,6 +1773,7 @@ impl TradingAdapter for OandaAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
+        request.require_market_close("oanda")?;
         self.check_circuit_breaker().await?;
 
         let (oanda_instrument, requested_side) = match Self::parse_position_id(position_id) {

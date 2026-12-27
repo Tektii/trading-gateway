@@ -51,6 +51,7 @@ use rust_decimal::Decimal;
 use crate::adapter::TradingAdapter;
 use crate::error::GatewayError;
 use crate::exit_management::{ExitHandling, FailedExitInfo, PlacementOutcome, PlacementResult};
+use crate::limit_close;
 use crate::models::{
     Order, OrderQueryParams, OrderStatus, Position, PositionSide, TradingPlatform,
 };
@@ -354,6 +355,16 @@ impl EventRouter {
 
         // Broadcast to strategies AFTER exit handler completes
         self.broadcast_order_event(event, order, parent_order_id);
+
+        // The order may have closed a position that a limit close is waiting on.
+        // Looked at once it ends, not at each partial fill: an order can fill in
+        // many parts, and every look is a request to the broker.
+        if order.status.is_terminal()
+            && !order.filled_quantity.is_zero()
+            && let Some(adapter) = self.adapter.get()
+        {
+            limit_close::cancel_orphans_in_background(adapter);
+        }
 
         self.order_events_processed.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
@@ -1056,6 +1067,10 @@ impl EventRouter {
             error!("Cannot reconcile: no adapter set. Call set_adapter() first.");
             return;
         };
+
+        // A position may have closed during the disconnect. Started first, as the
+        // steps below give up when the broker does not answer.
+        limit_close::cancel_orphans_in_background(adapter);
 
         let order_ids = self.state_manager.get_all_order_ids();
         let order_count = order_ids.len();

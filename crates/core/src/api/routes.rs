@@ -21,6 +21,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::circuit_breaker::CircuitBreakerSnapshot;
 use crate::error::{ApiError, ErrorCode, GatewayError};
 use crate::exit_management::{ExitLegType, ReplaceExitLegError};
+use crate::limit_close;
 use crate::models::{
     Account, AssetClass, Bar, BarParams, CancelAllResult, CancelOrderResult, Capabilities,
     ClosePositionRequest, ConnectionStatus, DetailedHealthStatus, ExitLegPlacement, HealthStatus,
@@ -501,7 +502,15 @@ pub async fn get_position(
     Ok(Json(position))
 }
 
-/// Close a position.
+/// Close a position, at market or at a limit price.
+///
+/// A limit close waits at the broker as a limit order, and the position's
+/// stop-loss and take-profit stay live while it does. If the broker refuses it
+/// because one of them is live, that refusal is returned.
+///
+/// On Alpaca, the gateway cancels the waiting order if the position closes some
+/// other way first, or if less is left of it than the order would close. Binance
+/// gets no such cancel. Other providers refuse `LIMIT` as unsupported.
 #[utoipa::path(
     delete,
     path = "/positions/{position_id}",
@@ -511,7 +520,10 @@ pub async fn get_position(
     request_body(content = Option<ClosePositionRequest>, description = "Optional close parameters"),
     responses(
         (status = 200, description = "Position close order created", body = OrderHandle),
+        (status = 400, description = "Invalid close request", body = ApiError),
         (status = 404, description = "Position not found", body = ApiError),
+        (status = 422, description = "Close order refused by the broker", body = ApiError),
+        (status = 501, description = "Provider does not support this order type for a close", body = ApiError),
         (status = 503, description = "Provider unavailable", body = ApiError)
     ),
     tag = "positions"
@@ -527,8 +539,12 @@ pub async fn close_position(
 
     let adapter = state.adapter();
     let close_request = request.unwrap_or_default();
-    let handle = adapter.close_position(&position_id, &close_request).await?;
-    Ok(Json(handle))
+    let result = adapter.close_position(&position_id, &close_request).await;
+    if close_request.order_type == Some(OrderType::Limit) {
+        // On an error too: the broker may have placed the order all the same.
+        limit_close::cancel_orphans_after_placing(adapter);
+    }
+    Ok(Json(result?))
 }
 
 /// Move a position's resting stop-loss or take-profit.

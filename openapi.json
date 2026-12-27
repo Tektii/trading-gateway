@@ -1079,7 +1079,8 @@
         "tags": [
           "positions"
         ],
-        "summary": "Close a position.",
+        "summary": "Close a position, at market or at a limit price.",
+        "description": "A limit close waits at the broker as a limit order, and the position's\nstop-loss and take-profit stay live while it does. If the broker refuses it\nbecause one of them is live, that refusal is returned.\n\nOn Alpaca, the gateway cancels the waiting order if the position closes some\nother way first, or if less is left of it than the order would close. Binance\ngets no such cancel. Other providers refuse `LIMIT` as unsupported.",
         "operationId": "close_position",
         "parameters": [
           {
@@ -1120,8 +1121,38 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid close request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Position not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Close order refused by the broker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Provider does not support this order type for a close",
             "content": {
               "application/json": {
                 "schema": {
@@ -1783,7 +1814,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/OrderType",
-                "description": "Order type for close (default: MARKET)"
+                "description": "Order type for close: `MARKET` (default) or `LIMIT`. A provider that\ncannot close at a limit price refuses `LIMIT` as unsupported."
               },
               {
                 "type": "null"

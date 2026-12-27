@@ -47,6 +47,8 @@ pub struct MockTradingAdapter {
     modify_order_responses: Mutex<HashMap<String, GatewayResult<ModifyOrderResult>>>,
     /// Native bracket links, keyed by exit leg id.
     bracket_links: Mutex<HashMap<String, String>>,
+    limit_close: bool,
+    first_order_listing_empty: Mutex<bool>,
 }
 
 impl MockTradingAdapter {
@@ -74,6 +76,8 @@ impl MockTradingAdapter {
             modified_orders: Mutex::new(Vec::new()),
             modify_order_responses: Mutex::new(HashMap::new()),
             bracket_links: Mutex::new(HashMap::new()),
+            limit_close: false,
+            first_order_listing_empty: Mutex::new(false),
         }
     }
 
@@ -137,6 +141,14 @@ impl MockTradingAdapter {
     #[must_use]
     pub fn with_get_orders_error(self, error: GatewayError) -> Self {
         *self.get_orders_error.lock().expect("lock") = Some(error);
+        self
+    }
+
+    /// Make the first `get_orders()` call return nothing, as a broker does that
+    /// has accepted an order but not listed it yet.
+    #[must_use]
+    pub fn with_empty_order_listing_first(self) -> Self {
+        *self.first_order_listing_empty.lock().expect("lock") = true;
         self
     }
 
@@ -211,6 +223,13 @@ impl MockTradingAdapter {
             .entry(order_id.to_string())
             .or_default()
             .push_back(response);
+        self
+    }
+
+    /// Report that this provider can rest a limit close.
+    #[must_use]
+    pub fn with_limit_close(mut self) -> Self {
+        self.limit_close = true;
         self
     }
 
@@ -323,6 +342,10 @@ impl TradingAdapter for MockTradingAdapter {
         Ok(test_order_handle())
     }
 
+    fn supports_limit_close(&self) -> bool {
+        self.limit_close
+    }
+
     fn parent_order_id_for(&self, order_id: &str, status: OrderStatus) -> Option<String> {
         let mut links = self.bracket_links.lock().expect("lock");
         let parent = links.get(order_id).cloned();
@@ -357,6 +380,9 @@ impl TradingAdapter for MockTradingAdapter {
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
         if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
             return Err(err);
+        }
+        if std::mem::take(&mut *self.first_order_listing_empty.lock().expect("lock")) {
+            return Ok(Vec::new());
         }
 
         let mut result: Vec<Order> = {

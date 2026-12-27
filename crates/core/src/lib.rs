@@ -7,6 +7,7 @@ pub mod error;
 pub mod events;
 pub mod exit_management;
 pub mod http;
+pub mod limit_close;
 pub mod metrics;
 pub mod models;
 pub mod shutdown;

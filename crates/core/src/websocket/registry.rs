@@ -27,6 +27,7 @@ use crate::adapter::TradingAdapter;
 use crate::config::ReconnectionConfig;
 use crate::correlation::CorrelationStore;
 use crate::events::router::EventRouter;
+use crate::limit_close;
 use crate::models::{Order, PositionSide, Side, TradingPlatform};
 use crate::subscription::filter::SubscriptionFilter;
 use crate::websocket::ack::AckBridge;
@@ -305,6 +306,9 @@ impl ProviderRegistry {
                 "EventRouter adapter already set for platform {platform} — double registration is a bug",
             )));
         }
+
+        // A position may have closed while the gateway was down.
+        limit_close::cancel_orphans_in_background(&adapter);
 
         {
             let mut routers = self.event_routers.write().await;
