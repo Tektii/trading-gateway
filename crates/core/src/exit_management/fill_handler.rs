@@ -97,7 +97,27 @@ impl ExitHandler {
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
         let _fill_guard = self.fill_processing_lock.lock().await;
+        self.handle_fill_locked(
+            primary_order_id,
+            filled_qty,
+            total_qty,
+            position_qty,
+            position_id,
+            adapter,
+        )
+        .await
+    }
 
+    /// [`Self::handle_fill_internal`], for a caller holding the fill-processing lock.
+    async fn handle_fill_locked(
+        &self,
+        primary_order_id: &str,
+        filled_qty: Decimal,
+        total_qty: Decimal,
+        position_qty: Option<Decimal>,
+        position_id: Option<&str>,
+        adapter: &dyn TradingAdapter,
+    ) -> Vec<PlacementResult> {
         // Validate quantities before any branch — the exit-leg path below is
         // destructive and must not run on malformed events.
         if filled_qty <= Decimal::ZERO || total_qty <= Decimal::ZERO {
@@ -195,29 +215,46 @@ impl ExitHandler {
         primary_order_id: &str,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
-        let results = if let Some((_, fill)) = self.unmatched_fills.remove(primary_order_id) {
-            info!(
-                primary_order_id,
-                "Replaying fill that arrived before exit registration"
-            );
-            self.handle_fill_internal(
-                primary_order_id,
-                fill.filled_qty,
-                fill.total_qty,
-                fill.position_qty,
-                fill.position_id.as_deref(),
-                adapter,
-            )
-            .await
-        } else {
-            Vec::new()
-        };
+        let results = self.replay_buffered_fill(primary_order_id, adapter).await;
 
         // After the fill, so legs that cover it are no longer waiting.
         if self.ended_primaries.remove(primary_order_id).is_some() {
             self.release_waiting_exits(primary_order_id).await;
         }
         results
+    }
+
+    /// Place the exits of an order whose fill was buffered, if one was.
+    async fn replay_buffered_fill(
+        &self,
+        primary_order_id: &str,
+        adapter: &dyn TradingAdapter,
+    ) -> Vec<PlacementResult> {
+        // Copied first, because the buffer may drop an old fill during a long wait
+        // for the lock. Removed only under the lock, so that a position close finds
+        // the fill either there or recorded on the exits.
+        let Some(fill) = self
+            .unmatched_fills
+            .get(primary_order_id)
+            .map(|fill| fill.clone())
+        else {
+            return Vec::new();
+        };
+        let _fill_guard = self.fill_processing_lock.lock().await;
+        self.unmatched_fills.remove(primary_order_id);
+        info!(
+            primary_order_id,
+            "Replaying fill that arrived before exit registration"
+        );
+        self.handle_fill_locked(
+            primary_order_id,
+            fill.filled_qty,
+            fill.total_qty,
+            fill.position_qty,
+            fill.position_id.as_deref(),
+            adapter,
+        )
+        .await
     }
 
     /// Buffer a fill that matched no pending exits, in case its registration

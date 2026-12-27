@@ -1185,12 +1185,15 @@ mod tests {
                 actual_orders: smallvec::smallvec![create_test_actual_order("actual-1", dec!(0.5))],
             },
         ));
-        handler.insert_entry(create_test_entry(
+        // Still pending, but its entry order has partly filled.
+        let mut partly_filled = create_test_entry(
             "order-2",
             ExitLegType::TakeProfit,
             "BTCUSD",
             ExitEntryStatus::Pending,
-        ));
+        );
+        partly_filled.last_attempted_fill_qty = Some(dec!(1));
+        handler.insert_entry(partly_filled);
 
         let cancelled = handler
             .cancel_for_position_close_internal("BTCUSD", &adapter)
