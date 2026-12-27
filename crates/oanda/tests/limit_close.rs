@@ -319,7 +319,7 @@ async fn close_with_unknown_outcome(listed: Option<(&str, i64)>) -> (MockServer,
     let err = close_4000(&adapter).await.unwrap_err().to_string();
 
     let sent = orders_sent(&server).await;
-    let id = sent[0]["clientExtensions"]["id"].as_str().unwrap();
+    let id = client_id(&sent[0]);
     assert!(err.contains(id), "the error does not name the order: {err}");
 
     let listed: Vec<Value> = listed
@@ -332,14 +332,29 @@ async fn close_with_unknown_outcome(listed: Option<(&str, i64)>) -> (MockServer,
             }))
         })
         .into_iter()
+        // Order types the gateway cannot read must not hide the one it wants.
+        .chain(["GUARANTEED_STOP_LOSS", "FIXED_PRICE"].map(|unread| {
+            oanda_order_json(&json!({"id": unread, "type": unread, "state": "FILLED"}))
+        }))
         .collect();
-    Mock::given(method("GET"))
+    lists_every_order(&server, json!(listed), None).await;
+    (server, adapter)
+}
+
+/// Answer a listing of orders in every state, only `times` times if given.
+async fn lists_every_order(server: &MockServer, orders: Value, times: Option<u64>) {
+    let mock = Mock::given(method("GET"))
         .and(path(format!("{ACCOUNT}/orders")))
         .and(query_param("state", "ALL"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"orders": listed})))
-        .mount(&server)
-        .await;
-    (server, adapter)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"orders": orders})));
+    match times {
+        Some(times) => mock.up_to_n_times(times).mount(server).await,
+        None => mock.mount(server).await,
+    }
+}
+
+fn client_id(order: &Value) -> &str {
+    order["clientExtensions"]["id"].as_str().unwrap()
 }
 
 async fn close_4000(
@@ -372,11 +387,65 @@ async fn retrying_a_limit_close_with_an_unknown_outcome_does_not_place_a_second(
 /// with it would report the position closed while it is still open.
 #[tokio::test]
 async fn a_limit_close_whose_earlier_try_is_over_is_sent() {
-    for listed in [None, Some(("CANCELLED", 1)), Some(("FILLED", 60))] {
-        let (server, adapter) = close_with_unknown_outcome(listed).await;
+    for listed in [("CANCELLED", 1), ("FILLED", 60)] {
+        let (server, adapter) = close_with_unknown_outcome(Some(listed)).await;
 
         let _ = close_4000(&adapter).await;
 
-        assert_eq!(orders_sent(&server).await.len(), 2, "listed: {listed:?}");
+        let sent = orders_sent(&server).await;
+        assert_eq!(sent.len(), 2, "listed: {listed:?}");
+        assert_ne!(client_id(&sent[0]), client_id(&sent[1]));
     }
+}
+
+/// An order missing from the listing may still be on its way. Oanda refuses the
+/// client id of a pending order, so reusing it cannot leave two waiting.
+#[tokio::test]
+async fn a_retry_whose_earlier_try_is_not_listed_reuses_its_client_order_id() {
+    let (server, adapter) = close_with_unknown_outcome(None).await;
+
+    for _ in 0..2 {
+        let _ = close_4000(&adapter).await;
+    }
+
+    let sent = orders_sent(&server).await;
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|o| client_id(o) == client_id(&sent[0])));
+}
+
+/// The first try turned up between the listing and the retry.
+#[tokio::test]
+async fn a_retry_refused_because_the_first_try_is_live_returns_the_first_try() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let position = json!({"position": oanda_position_json("EUR_USD", "10000", "0")});
+    let url = format!("{ACCOUNT}/positions/EUR_USD");
+    mount_json(&server, "GET", &url, 200, position).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let duplicate = json!({
+        "errorMessage": "The client Order ID is already in use",
+        "orderRejectTransaction": {"rejectReason": "CLIENT_ORDER_ID_ALREADY_EXISTS"}
+    });
+    mount_json(
+        &server,
+        "POST",
+        &format!("{ACCOUNT}/orders"),
+        400,
+        duplicate,
+    )
+    .await;
+    close_4000(&adapter).await.unwrap_err();
+    let sent = orders_sent(&server).await;
+    lists_every_order(&server, json!([]), Some(1)).await;
+    let first = waiting_close("first-try", client_id(&sent[0]));
+    lists_every_order(&server, json!([first]), None).await;
+
+    let handle = close_4000(&adapter).await.unwrap();
+
+    assert_eq!(handle.id, "first-try");
+    assert_eq!(handle.status, OrderStatus::Open);
 }

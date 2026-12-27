@@ -994,19 +994,57 @@ impl OandaAdapter {
             self.require_only_trade_on_its_side(&trade_id).await?;
         }
         let order = limit_close::order_for(self, position_id, quantity, limit_price).await?;
-        if let Some(earlier) = self.settle_earlier_try(&order).await? {
-            return Ok(earlier);
-        }
+        let Some(earlier) = self.unresolved_try_of(&order) else {
+            return self.send_limit_close(&order).await;
+        };
 
-        let result = self.submit_order(&order).await;
-        if let Err(
-            GatewayError::ProviderError { .. }
-            | GatewayError::ProviderUnavailable { .. }
-            | GatewayError::Internal { .. },
-        ) = &result
+        match self.find_limit_close(&earlier).await? {
+            Some(placed) => {
+                self.forget_unresolved(&earlier);
+                // A close that filled long ago answers an old request, not this one.
+                let is_over = placed.status == OrderStatus::Cancelled
+                    || (placed.status == OrderStatus::Filled
+                        && placed.created_at < Utc::now() - RETRY_WINDOW);
+                if is_over {
+                    self.send_limit_close(&order).await
+                } else {
+                    Ok(Self::handle_for(placed))
+                }
+            }
+            None => self.resend_limit_close(&earlier).await,
+        }
+    }
+
+    /// Send a limit close, and remember it if its outcome is unknown.
+    async fn send_limit_close(&self, order: &OrderRequest) -> GatewayResult<OrderHandle> {
+        let result = self.submit_order(order).await;
+        match &result {
+            Ok(_) => self.forget_unresolved(order),
+            Err(
+                GatewayError::ProviderError { .. }
+                | GatewayError::ProviderUnavailable { .. }
+                | GatewayError::Internal { .. },
+            ) => {
+                self.forget_unresolved(order);
+                self.unresolved_limit_closes().push(order.clone());
+            }
+            Err(_) => {}
+        }
+        result.map_err(|e| Self::name_order(e, order))
+    }
+
+    /// Send a limit close again that Oanda does not list, perhaps only not yet.
+    ///
+    /// It keeps its client order id. Oanda refuses one that a pending order
+    /// has, so this cannot leave two orders waiting.
+    async fn resend_limit_close(&self, earlier: &OrderRequest) -> GatewayResult<OrderHandle> {
+        let result = self.send_limit_close(earlier).await;
+        if let Err(GatewayError::InvalidRequest { .. } | GatewayError::OrderRejected { .. }) =
+            &result
+            && let Some(placed) = self.find_limit_close(earlier).await?
         {
-            self.unresolved_limit_closes().push(order.clone());
-            return result.map_err(|e| Self::name_order(e, &order));
+            self.forget_unresolved(earlier);
+            return Ok(Self::handle_for(placed));
         }
         result
     }
@@ -1040,59 +1078,59 @@ impl OandaAdapter {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Settle an unresolved limit close that `order` repeats, if there is one.
+    fn forget_unresolved(&self, order: &OrderRequest) {
+        self.unresolved_limit_closes()
+            .retain(|kept| kept.client_order_id != order.client_order_id);
+    }
+
+    /// The unresolved limit close that `order` repeats, if there is one.
     ///
     /// The caller of a limit close cannot name its client order id, so a retry
     /// arrives under a new one and has to be matched on everything else.
-    /// Returns `None` when `order` should be sent: it repeats nothing, or the
-    /// earlier order was cancelled, never placed, or filled too long ago for
-    /// this to be a retry of it.
-    async fn settle_earlier_try(&self, order: &OrderRequest) -> GatewayResult<Option<OrderHandle>> {
-        let repeats = |earlier: &OrderRequest| {
+    fn unresolved_try_of(&self, order: &OrderRequest) -> Option<OrderRequest> {
+        let repeats = |earlier: &&OrderRequest| {
             let same_id = OrderRequest {
                 client_order_id: earlier.client_order_id.clone(),
                 ..order.clone()
             };
-            same_id == *earlier
+            same_id == **earlier
         };
-        let repeated = self
-            .unresolved_limit_closes()
-            .iter()
-            .find(|earlier| repeats(earlier))
-            .cloned();
-        let Some(earlier) = repeated else {
-            return Ok(None);
-        };
+        self.unresolved_limit_closes().iter().find(repeats).cloned()
+    }
 
-        // Listed in every state, because the order may have filled since.
-        let params = OrderQueryParams {
-            symbol: Some(earlier.symbol.clone()),
-            limit: Some(MAX_ORDERS_LISTED),
-            ..OrderQueryParams::default()
-        };
-        let placed = self
-            .get_order_history(&params)
-            .await
-            .map_err(|e| Self::name_order(e, &earlier))?
+    /// Look up a limit close by its client order id, in every state.
+    ///
+    /// Only that order is translated: the listing can hold types the gateway
+    /// does not know, and one of those must not hide it.
+    async fn find_limit_close(&self, order: &OrderRequest) -> GatewayResult<Option<Order>> {
+        let url = self.account_url(&format!(
+            "/orders?state=ALL&instrument={}&count={MAX_ORDERS_LISTED}",
+            order.symbol
+        ));
+        let listed: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
+        if let Err(error) = &listed {
+            self.record_if_outage(error).await;
+        }
+
+        listed
+            .map_err(|e| Self::name_order(e, order))?
+            .orders
             .into_iter()
-            .find(|placed| placed.client_order_id == earlier.client_order_id);
-        self.unresolved_limit_closes()
-            .retain(|kept| kept.client_order_id != earlier.client_order_id);
-
-        // A close that filled long ago answers an old request, not this one.
-        let oldest_retried = Utc::now() - RETRY_WINDOW;
-        Ok(placed
-            .filter(|placed| match placed.status {
-                OrderStatus::Cancelled => false,
-                OrderStatus::Filled => placed.created_at > oldest_retried,
-                _ => true,
+            .find(|placed| {
+                let extensions = placed.client_extensions.as_ref();
+                extensions.and_then(|e| e.id.as_ref()) == order.client_order_id.as_ref()
             })
-            .map(|placed| OrderHandle {
-                id: placed.id,
-                client_order_id: placed.client_order_id,
-                correlation_id: None,
-                status: placed.status,
-            }))
+            .map(Self::translate_oanda_order)
+            .transpose()
+    }
+
+    fn handle_for(order: Order) -> OrderHandle {
+        OrderHandle {
+            id: order.id,
+            client_order_id: order.client_order_id,
+            correlation_id: None,
+            status: order.status,
+        }
     }
 
     /// Add the client order id, which the caller has never seen, to an error
