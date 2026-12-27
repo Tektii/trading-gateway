@@ -392,10 +392,7 @@ async fn move_exits_to_replacement(
     let Some(exit_handler) = state.exit_handler_registry().get(&state.platform()) else {
         return;
     };
-    if !exit_handler
-        .detach_replaced_exits(original_id, &replacement.id)
-        .await
-    {
+    if exit_handler.has_filled(original_id) {
         error!(
             original_id,
             replacement_id = %replacement.id,
@@ -425,7 +422,12 @@ async fn move_exits_to_replacement(
         .clone_from(&replacement.client_order_id);
     order.stop_loss = price(request.stop_loss, ExitLegType::StopLoss);
     order.take_profit = price(request.take_profit, ExitLegType::TakeProfit);
+    // Registered before anything waits, as on submit, so that a position close in the
+    // meantime finds the replacement's exits.
     register_pending_exits(state, &order, &replacement.id).await;
+    exit_handler
+        .detach_replaced_exits(original_id, &replacement.id)
+        .await;
 }
 
 /// Cancel an order.

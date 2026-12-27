@@ -149,10 +149,14 @@ impl ExitHandler {
         // Recorded before the lookup: the submit path registers exits first and
         // checks for this record second, so one of the two always sees the other.
         self.ended_primaries
-            .retain(|_, (ended_at, _)| ended_at.elapsed() <= EARLY_EVENT_TTL);
+            .retain(|_, ended_at| ended_at.elapsed() <= EARLY_EVENT_TTL);
         self.ended_primaries
-            .insert(primary_order_id.to_string(), (Instant::now(), rejected));
-        self.replaced_exits.remove(primary_order_id);
+            .insert(primary_order_id.to_string(), Instant::now());
+        // An order that could be modified was live, so a rejection of it is not its
+        // end: Alpaca's `pending_replace` is reported that way.
+        if !rejected {
+            self.replaced_exits.remove(primary_order_id);
+        }
 
         // Checked before locking so an unrelated order's event never waits. With a
         // buffered fill, the submit path replays the fill first and then this.
@@ -221,28 +225,33 @@ impl ExitHandler {
             .collect()
     }
 
-    /// Take the exits off an order that a modify replaced with a new one.
+    /// Whether an order with tracked exits has filled at all, even if that fill is
+    /// still buffered.
+    #[must_use]
+    pub fn has_filled(&self, primary_order_id: &str) -> bool {
+        self.get_placeholders_for_primary(primary_order_id)
+            .iter()
+            .filter_map(|placeholder_id| self.get_entry(placeholder_id))
+            .any(|entry| {
+                entry.last_attempted_fill_qty.is_some()
+                    || self.unmatched_fills.contains_key(primary_order_id)
+            })
+    }
+
+    /// Take the exits off an order once its replacement's are registered.
     ///
-    /// Returns `false`, changing nothing, if the order has filled at all: its exits
-    /// then cover a real position. The exits are set aside, because a broker can
-    /// accept a replace and still fill the original or leave it resting.
-    pub async fn detach_replaced_exits(
-        &self,
-        primary_order_id: &str,
-        replacement_id: &str,
-    ) -> bool {
+    /// They stay if the order has filled at all, as they then cover a real position,
+    /// or if the replacement has already ended. Otherwise they are set aside, because
+    /// a broker can accept a replace and still fill the original or leave it resting.
+    pub async fn detach_replaced_exits(&self, primary_order_id: &str, replacement_id: &str) {
         let _fill_guard = self.fill_processing_lock.lock().await;
         self.restore_replaced_exits(primary_order_id);
 
-        let placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
-        let has_filled = placeholder_ids
-            .iter()
-            .filter_map(|placeholder_id| self.get_entry(placeholder_id))
-            .any(|entry| entry.last_attempted_fill_qty.is_some());
-        if has_filled {
-            return false;
+        if self.has_filled(primary_order_id) || !self.has_pending_for_primary(replacement_id) {
+            return;
         }
 
+        let placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
         let waiting: Vec<ExitEntry> = placeholder_ids
             .iter()
             .filter_map(|placeholder_id| self.pending_by_placeholder.remove(placeholder_id))
@@ -269,7 +278,6 @@ impl ExitHandler {
                 },
             );
         }
-        true
     }
 
     /// Put back the exits of a modified order that turned out not to be replaced.
@@ -602,8 +610,8 @@ mod tests {
         order.stop_loss = Some(dec!(90));
 
         handler.register("original", &order).unwrap();
-        assert!(handler.detach_replaced_exits("original", "new").await);
         handler.register("new", &order).unwrap();
+        handler.detach_replaced_exits("original", "new").await;
         let long_ago = Instant::now().checked_sub(EARLY_EVENT_TTL * 2).unwrap();
         handler
             .replaced_exits
@@ -611,6 +619,7 @@ mod tests {
             .unwrap()
             .detached_at = long_ago;
 
+        handler.register("other-new", &order).unwrap();
         handler.detach_replaced_exits("other", "other-new").await;
         assert_eq!(handler.waiting_exits("original").len(), 1);
 

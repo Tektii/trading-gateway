@@ -328,3 +328,53 @@ async fn parent_cancelled_while_disconnected_releases_its_waiting_exits() {
 
     assert_eq!(f.exits.pending_count(), 0);
 }
+
+/// A modify moved the exits to a replacement, and the disconnect hid how it ended.
+/// Alpaca reports an order still waiting to be replaced as rejected.
+#[tokio::test]
+async fn reconnect_settles_the_exits_of_a_modified_parent() {
+    use OrderStatus::{Cancelled, Open, Rejected};
+    for (parent_status, replacement_status, on_parent, on_replacement) in [
+        (Cancelled, Open, 0, 2),
+        (Open, Rejected, 2, 0),
+        (Cancelled, Rejected, 0, 0),
+        (Rejected, Open, 2, 2),
+    ] {
+        let order = |id: &str, status| {
+            let mut order = test_order();
+            order.id = id.to_string();
+            order.symbol = SYMBOL.to_string();
+            order.status = status;
+            order
+        };
+        let f = Fixture::with_broker(
+            MockTradingAdapter::new(PLATFORM)
+                .with_order(order(PARENT, parent_status))
+                .with_order(order("replacement", replacement_status)),
+        )
+        .with_adapter_set();
+        f.register_exits();
+        let mut request = test_order_request();
+        request.stop_loss = Some(dec!(90));
+        request.take_profit = Some(dec!(120));
+        f.exits
+            .register("replacement", &request)
+            .expect("register exits");
+        f.exits.detach_replaced_exits(PARENT, "replacement").await;
+        for id in [PARENT, "replacement"] {
+            f.router
+                .handle_order_event(OrderEventType::OrderCreated, &order(id, Open), None)
+                .await;
+        }
+
+        f.router.reconcile_after_reconnect().await;
+
+        let case = format!("parent {parent_status:?}, replacement {replacement_status:?}");
+        assert_eq!(f.exits.waiting_exits(PARENT).len(), on_parent, "{case}");
+        assert_eq!(
+            f.exits.waiting_exits("replacement").len(),
+            on_replacement,
+            "{case}"
+        );
+    }
+}

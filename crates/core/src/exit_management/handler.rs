@@ -119,9 +119,8 @@ pub struct ExitHandler {
     pub(super) pending_by_placeholder: DashMap<String, ExitEntry>,
     pub(super) pending_by_primary: DashMap<String, Vec<String>>,
     pub(super) unmatched_fills: DashMap<String, BufferedFill>,
-    /// Orders that ended unfilled with no exits registered yet, when, and whether
-    /// they were rejected.
-    pub(super) ended_primaries: DashMap<String, (std::time::Instant, bool)>,
+    /// Orders that ended unfilled with no exits registered yet, and when.
+    pub(super) ended_primaries: DashMap<String, std::time::Instant>,
     /// Keyed by the replaced order. Put back if it fills, or if its replacement is
     /// rejected.
     pub(super) replaced_exits: DashMap<String, ReplacedExits>,

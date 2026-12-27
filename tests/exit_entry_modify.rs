@@ -15,7 +15,7 @@ use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tektii_gateway_core::adapter::BracketStrategy;
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
-use tektii_gateway_core::exit_management::ExitHandler;
+use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
 use tektii_gateway_core::models::{
     ModifyOrderResult, OrderHandle, OrderStatus, OrderType, TradingPlatform,
 };
@@ -24,7 +24,7 @@ use tektii_gateway_test_support::harness::{
     StrategyClient, TestGateway, spawn_test_gateway_with_exit_management,
 };
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
-use tektii_gateway_test_support::models::test_order;
+use tektii_gateway_test_support::models::{test_order, test_order_request};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -237,6 +237,38 @@ async fn replacement_filling_before_the_modify_returns_gets_its_exits() {
         f.placed(),
         (vec![(dec!(90), dec!(3))], vec![(dec!(120), dec!(3))])
     );
+}
+
+/// As above, but the position closes before the exits have moved, because another
+/// symbol's fill is being handled. Nothing is left for them to protect.
+#[tokio::test]
+async fn replacement_filled_and_closed_before_its_exits_move_places_nothing() {
+    let adapter = adapter(replaced()).with_get_order_delay(Duration::from_millis(500));
+    let mut f = Fixture::new(adapter, both_exits()).await;
+    let mut other = test_order_request();
+    other.symbol = "MSFT".to_string();
+    other.stop_loss = Some(dec!(50));
+    f.exits().register("other", &other).expect("register exit");
+    f.event(OrderEventType::OrderFilled, REPLACEMENT, dec!(3))
+        .await;
+
+    let exits = f.exits();
+    let (_, _, modified) = tokio::join!(
+        exits.handle_fill("other", dec!(1), dec!(1), None, None, f.adapter.as_ref()),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            f.exits()
+                .cancel_for_position_close("AAPL", f.adapter.as_ref())
+                .await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            f.modify(json!({ "limit_price": "101" })).await
+        },
+    );
+
+    assert_eq!(modified, 200);
+    assert_eq!(f.placed(), (vec![(dec!(50), dec!(1))], vec![]));
 }
 
 /// Alpaca accepts a replace before it takes effect. If the original fills first,
