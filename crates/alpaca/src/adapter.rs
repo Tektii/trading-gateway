@@ -35,6 +35,7 @@ use tektii_gateway_core::exit_management::{ExitHandler, ExitHandlerConfig, ExitH
 use tektii_gateway_core::http::{
     RetryConfig, default_error_mapper, execute_once, retry_with_backoff,
 };
+use tektii_gateway_core::limit_close;
 use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::websocket::messages::WsMessage;
 
@@ -724,6 +725,10 @@ impl TradingAdapter for AlpacaAdapter {
         Some(Arc::clone(&self.bracket_links))
     }
 
+    fn supports_limit_close(&self) -> bool {
+        true
+    }
+
     #[instrument(skip(self), name = "alpaca_get_account")]
     async fn get_account(&self) -> GatewayResult<Account> {
         self.check_circuit_breaker().await?;
@@ -1078,6 +1083,10 @@ impl TradingAdapter for AlpacaAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
+        if let Some(limit_price) = request.close_limit_price("alpaca")? {
+            return limit_close::submit(self, position_id, request.quantity, limit_price).await;
+        }
+
         let (api_key, api_secret) = self.credentials();
 
         // Strip synthetic _position suffix if present (list_positions returns "{symbol}_position")
@@ -1708,12 +1717,27 @@ impl AlpacaAdapter {
 
         let (api_key, api_secret) = self.credentials();
 
+        // Alpaca puts the change on a new order with its own client order id, so
+        // a limit close needs a new marker to stay recognisable as one. Limit
+        // orders have no stop price, which spares a moved stop the lookup.
+        let client_order_id = if request.stop_price.is_none() {
+            match self.get_order(order_id).await {
+                Ok(order) if limit_close::is_limit_close(&order) => {
+                    Some(limit_close::new_client_order_id())
+                }
+                Ok(_) | Err(GatewayError::OrderNotFound { .. }) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+
         let alpaca_request = AlpacaModifyOrderRequest {
             qty: request.quantity.map(|q| q.to_string()),
             time_in_force: None,
             limit_price: request.limit_price.map(|p| p.to_string()),
             stop_price: request.stop_price.map(|p| p.to_string()),
-            client_order_id: None,
+            client_order_id,
         };
 
         debug!(?alpaca_request, "Sending PATCH request to modify order");

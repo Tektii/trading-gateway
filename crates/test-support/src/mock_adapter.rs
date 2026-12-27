@@ -47,6 +47,7 @@ pub struct MockTradingAdapter {
     modify_order_responses: Mutex<HashMap<String, GatewayResult<ModifyOrderResult>>>,
     /// Native bracket links, keyed by exit leg id.
     bracket_links: Mutex<HashMap<String, String>>,
+    limit_close: bool,
 }
 
 impl MockTradingAdapter {
@@ -74,6 +75,7 @@ impl MockTradingAdapter {
             modified_orders: Mutex::new(Vec::new()),
             modify_order_responses: Mutex::new(HashMap::new()),
             bracket_links: Mutex::new(HashMap::new()),
+            limit_close: false,
         }
     }
 
@@ -214,6 +216,13 @@ impl MockTradingAdapter {
         self
     }
 
+    /// Report that this provider can rest a limit close.
+    #[must_use]
+    pub fn with_limit_close(mut self) -> Self {
+        self.limit_close = true;
+        self
+    }
+
     /// Set the response for `close_position()` on a specific position ID.
     #[must_use]
     pub fn with_close_position_response(
@@ -321,6 +330,10 @@ impl TradingAdapter for MockTradingAdapter {
         }
 
         Ok(test_order_handle())
+    }
+
+    fn supports_limit_close(&self) -> bool {
+        self.limit_close
     }
 
     fn parent_order_id_for(&self, order_id: &str, status: OrderStatus) -> Option<String> {

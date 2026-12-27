@@ -51,6 +51,7 @@ use rust_decimal::Decimal;
 use crate::adapter::TradingAdapter;
 use crate::error::GatewayError;
 use crate::exit_management::{ExitHandling, FailedExitInfo, PlacementOutcome, PlacementResult};
+use crate::limit_close;
 use crate::models::{
     Order, OrderQueryParams, OrderStatus, Position, PositionSide, TradingPlatform,
 };
@@ -354,6 +355,13 @@ impl EventRouter {
 
         // Broadcast to strategies AFTER exit handler completes
         self.broadcast_order_event(event, order, parent_order_id);
+
+        // The fill may have closed a position that a limit close is waiting on.
+        if Self::is_fill_event(event)
+            && let Some(adapter) = self.adapter.get()
+        {
+            limit_close::cancel_orphans_in_background(adapter);
+        }
 
         self.order_events_processed.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
@@ -1183,6 +1191,9 @@ impl EventRouter {
         };
 
         self.sync_state_from_provider(open_orders, positions);
+
+        // A position may have closed during the disconnect.
+        limit_close::cancel_orphans_in_background(adapter);
 
         // Re-broadcast PositionUnprotected — these may have been dropped during the disconnect.
         let failed_entries = self.exit_handler.get_failed_entries();

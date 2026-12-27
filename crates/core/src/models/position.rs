@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
 
+use super::order::{reject_unexpected, require_positive};
 use super::{MarginMode, OrderType, PositionSide};
+use crate::error::GatewayError;
 
 /// Position details.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -59,7 +61,8 @@ pub struct Position {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, Validate)]
 #[serde(rename_all = "snake_case")]
 pub struct ClosePositionRequest {
-    /// Order type for close (default: MARKET)
+    /// Order type for close: `MARKET` (default) or `LIMIT`. A provider that
+    /// cannot close at a limit price refuses `LIMIT` as unsupported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_type: Option<OrderType>,
 
@@ -70,6 +73,41 @@ pub struct ClosePositionRequest {
     /// Quantity to close (None = close entire position)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantity: Option<Decimal>,
+}
+
+impl ClosePositionRequest {
+    /// The limit price to close at, or `None` to close at market.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a request that would otherwise close at a price the caller did
+    /// not ask for: a missing or stray `limit_price`, or another order type.
+    pub fn close_limit_price(&self, provider: &str) -> Result<Option<Decimal>, GatewayError> {
+        let price = self.limit_price.as_ref();
+        match self.order_type.unwrap_or(OrderType::Market) {
+            OrderType::Market => reject_unexpected("Market", "limit_price", price).map(|()| None),
+            OrderType::Limit => require_positive("Limit", "limit_price", price).map(Some),
+            other => Err(GatewayError::unsupported(
+                format!("close_position with order type {other:?}"),
+                provider,
+            )),
+        }
+    }
+
+    /// Refuse anything but a market close, for a provider with no limit close.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::close_limit_price`], and refuses `LIMIT` as unsupported.
+    pub fn require_market_close(&self, provider: &str) -> Result<(), GatewayError> {
+        match self.close_limit_price(provider)? {
+            None => Ok(()),
+            Some(_) => Err(GatewayError::unsupported(
+                "close_position at a limit price",
+                provider,
+            )),
+        }
+    }
 }
 
 /// Request to move a position's resting stop-loss or take-profit.

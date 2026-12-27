@@ -275,7 +275,7 @@ curl http://localhost:8080/v1/positions
 curl -X DELETE http://localhost:8080/v1/positions/pos_xyz
 ```
 
-This sends a market sell for the full position. You can also close partially by passing `{"quantity": "5"}` in the request body.
+This sends a market sell for the full position. You can also close partially by passing `{"quantity": "5"}` in the request body, or on Alpaca close at a limit price with `{"order_type": "LIMIT", "limit_price": "190"}`.
 
 For the full API reference, see the [Swagger UI](http://localhost:8080/swagger-ui) or the REST API section below.
 

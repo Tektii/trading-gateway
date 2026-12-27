@@ -626,6 +626,7 @@ impl TradingAdapter for TektiiAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
+        request.require_market_close("tektii")?;
         let position = self.get_position(position_id).await?;
 
         use tektii_gateway_core::models::{OrderType, PositionSide, Side, TimeInForce};

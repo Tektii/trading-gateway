@@ -773,6 +773,8 @@ impl TradingAdapter for MockProviderAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
+        request.require_market_close("mock")?;
+
         let mut positions = self.state.positions.write();
 
         let (key, position) = positions
@@ -1021,6 +1023,27 @@ mod tests {
         let close_order = adapter.get_order(&handle.id).await.unwrap();
         assert_eq!(close_order.status, OrderStatus::Filled);
         assert_eq!(close_order.side, Side::Sell);
+    }
+
+    #[tokio::test]
+    async fn closing_at_a_limit_is_refused_and_leaves_the_position() {
+        let adapter = make_adapter();
+        adapter
+            .state
+            .upsert_position("MSFT", Side::Buy, dec!(10), dec!(100));
+
+        let request = ClosePositionRequest {
+            order_type: Some(OrderType::Limit),
+            limit_price: Some(dec!(999)),
+            quantity: None,
+        };
+        let err = adapter
+            .close_position("mock-pos-MSFT", &request)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, GatewayError::UnsupportedOperation { .. }));
+        assert_eq!(adapter.get_positions(Some("MSFT")).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
