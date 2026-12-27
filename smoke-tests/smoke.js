@@ -2,7 +2,7 @@
 //
 // Validates that a running gateway instance correctly handles REST API requests
 // against a real broker sandbox. Adapter-agnostic: the same tests run against
-// any provider (Alpaca Paper, Binance Testnet, Oanda Practice, etc).
+// any provider (Alpaca Paper, Oanda Practice, etc).
 //
 // Usage:
 //   k6 run smoke-tests/smoke.js \

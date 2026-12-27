@@ -36,7 +36,6 @@ body:
       label: Broker adapter
       options:
         - Alpaca
-        - Binance
         - Oanda
         - Saxo
         - Tektii

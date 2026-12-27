@@ -242,7 +242,7 @@ pub enum TradingPlatformKind {
 }
 
 /// Valid values for `GATEWAY_PROVIDER`.
-pub const VALID_PROVIDERS: &str = "alpaca, binance_spot, mock, oanda, saxo, tektii";
+pub const VALID_PROVIDERS: &str = "alpaca, mock, oanda, saxo, tektii";
 
 impl TradingPlatformKind {
     /// Get all platforms for this kind.
@@ -323,6 +323,7 @@ impl FromStr for TradingPlatformKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "alpaca" => Ok(Self::Alpaca),
+            // Switched off, but parsed so that startup can say why
             "binance_spot" => Ok(Self::BinanceSpot),
             // UK-restricted: Binance derivatives/margin unavailable to UK retail (FCA)
             // "binance_futures" => Ok(Self::BinanceFutures),

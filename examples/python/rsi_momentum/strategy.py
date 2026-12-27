@@ -55,7 +55,7 @@ Because the size depends on the entry price, the position quantity is stored on
 entry and sold in full on the overbought exit.
 
 The helper returns a full-precision quantity. The mock provider used in
-backtests accepts it as-is; real brokers (Alpaca, Binance, Oanda) require it
+backtests accepts it as-is; real brokers (Alpaca, Oanda) require it
 rounded to the instrument's lot size before submitting.
 
 Local run
@@ -258,8 +258,8 @@ def bracket_prices(
     placing the bracket legs.
 
     Note: the raw multiplication returns full-precision ``Decimal`` values.
-    The mock provider accepts these, but real brokers (Alpaca, Binance,
-    Oanda) reject prices that violate an instrument's tick size. Before
+    The mock provider accepts these, but real brokers (Alpaca, Oanda)
+    reject prices that violate an instrument's tick size. Before
     submitting against a real broker, ``Decimal.quantize(...)`` the SL/TP to
     the instrument's tick.
     """

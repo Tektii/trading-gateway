@@ -38,7 +38,7 @@ security research conducted in accordance with this policy to be authorised.
 ## Scope
 
 This policy covers the `tektii-gateway` repository. Vulnerabilities in
-third-party broker APIs (Alpaca, Binance, Oanda, Saxo) should be reported
+third-party broker APIs (Alpaca, Oanda, Saxo) should be reported
 directly to those providers.
 
 ## Important Note

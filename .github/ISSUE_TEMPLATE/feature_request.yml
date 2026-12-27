@@ -17,7 +17,6 @@ body:
       options:
         - All / General
         - Alpaca
-        - Binance
         - Oanda
         - Saxo
         - Tektii
