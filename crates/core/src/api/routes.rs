@@ -14,13 +14,14 @@ use axum::{
     extract::{Path, Query, State},
     response::IntoResponse,
 };
+use rust_decimal::Decimal;
 use tracing::{debug, error, info, instrument};
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::circuit_breaker::CircuitBreakerSnapshot;
 use crate::error::{ApiError, ErrorCode, GatewayError};
-use crate::exit_management::{ExitLegType, ReplaceExitLegError};
+use crate::exit_management::{ExitEntry, ExitLegType, ReplaceExitLegError};
 use crate::limit_close;
 use crate::models::{
     Account, AssetClass, Bar, BarParams, CancelAllResult, CancelOrderResult, Capabilities,
@@ -363,9 +364,70 @@ pub async fn modify_order(
     let platform = state.platform();
     tracing::Span::current().record("platform", platform.to_string());
 
+    // Read before the modify: the original's cancel event releases these, and can
+    // arrive before the broker's response does.
+    let waiting_exits = state
+        .exit_handler_registry()
+        .get(&platform)
+        .map(|exits| exits.waiting_exits(&order_id))
+        .unwrap_or_default();
+
     let adapter = state.adapter();
     let result = adapter.modify_order(&order_id, &request).await?;
+    if result.order.id != order_id {
+        move_exits_to_replacement(&state, &order_id, &waiting_exits, &request, &result.order).await;
+    }
     Ok(Json(result))
+}
+
+/// Move the exits waiting on a modified order to the new order that replaced it,
+/// with any new exit prices from the request applied.
+async fn move_exits_to_replacement(
+    state: &GatewayState,
+    original_id: &str,
+    waiting_exits: &[ExitEntry],
+    request: &ModifyOrderRequest,
+    replacement: &Order,
+) {
+    let Some(exit_handler) = state.exit_handler_registry().get(&state.platform()) else {
+        return;
+    };
+    if exit_handler.has_filled(original_id) {
+        error!(
+            original_id,
+            replacement_id = %replacement.id,
+            "Modified order had already filled at least in part — its replacement has no SL/TP"
+        );
+        return;
+    }
+
+    // An unusable price must not cost the order the exit it already has.
+    let price = |requested: Option<Decimal>, leg_type| {
+        requested
+            .filter(|price| *price > Decimal::ZERO)
+            .or_else(|| {
+                let mut exits = waiting_exits.iter();
+                exits
+                    .find(|exit| exit.order_type == leg_type)
+                    .map(|exit| exit.trigger_price)
+            })
+    };
+    // Position events are matched to exits by the symbol the entry was submitted with.
+    let symbol = waiting_exits
+        .first()
+        .map_or(&replacement.symbol, |exit| &exit.symbol);
+    let mut order = OrderRequest::market(symbol, replacement.side, replacement.quantity);
+    order
+        .client_order_id
+        .clone_from(&replacement.client_order_id);
+    order.stop_loss = price(request.stop_loss, ExitLegType::StopLoss);
+    order.take_profit = price(request.take_profit, ExitLegType::TakeProfit);
+    // Registered before anything waits, as on submit, so that a position close in the
+    // meantime finds the replacement's exits.
+    register_pending_exits(state, &order, &replacement.id).await;
+    exit_handler
+        .detach_replaced_exits(original_id, &replacement.id)
+        .await;
 }
 
 /// Cancel an order.

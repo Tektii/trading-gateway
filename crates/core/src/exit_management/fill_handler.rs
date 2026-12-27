@@ -128,6 +128,7 @@ impl ExitHandler {
             return Vec::new();
         }
 
+        self.restore_replaced_exits(primary_order_id);
         let mut placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
 
         if placeholder_ids.is_empty() {
@@ -219,7 +220,7 @@ impl ExitHandler {
 
         // After the fill, so legs that cover it are no longer waiting.
         if self.ended_primaries.remove(primary_order_id).is_some() {
-            self.release_waiting_exits(primary_order_id).await;
+            self.release_waiting_exits(primary_order_id, false).await;
         }
         results
     }

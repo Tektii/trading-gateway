@@ -18,6 +18,7 @@ use super::{
 };
 
 use super::ExitHandler;
+use super::handler::ReplacedExits;
 
 /// Most time a position close spends following up cancels that failed. The task
 /// doing it handles every symbol's events, and one request can hang for 30 s.
@@ -138,14 +139,24 @@ impl ExitHandler {
     ///
     /// Only untouched `Pending` legs are dropped. A leg that has seen a fill, or
     /// has orders at the provider, stays tracked: it covers a real position.
-    /// Returns the placeholder IDs that were dropped.
-    pub(super) async fn release_waiting_exits(&self, primary_order_id: &str) -> Vec<String> {
+    /// If the order was `rejected` and was to replace another, that one gets its
+    /// exits back. Returns the placeholder IDs that were dropped.
+    pub(super) async fn release_waiting_exits(
+        &self,
+        primary_order_id: &str,
+        rejected: bool,
+    ) -> Vec<String> {
         // Recorded before the lookup: the submit path registers exits first and
         // checks for this record second, so one of the two always sees the other.
         self.ended_primaries
             .retain(|_, ended_at| ended_at.elapsed() <= EARLY_EVENT_TTL);
         self.ended_primaries
             .insert(primary_order_id.to_string(), Instant::now());
+        // An order that could be modified was live, so a rejection of it is not its
+        // end: Alpaca's `pending_replace` is reported that way.
+        if !rejected {
+            self.replaced_exits.remove(primary_order_id);
+        }
 
         // Checked before locking so an unrelated order's event never waits. With a
         // buffered fill, the submit path replays the fill first and then this.
@@ -175,6 +186,16 @@ impl ExitHandler {
             released_count = released.len(),
             "Primary order ended unfilled — released its waiting exits"
         );
+        if rejected {
+            let original_id = self
+                .replaced_exits
+                .iter()
+                .find(|replaced| replaced.replacement_id == primary_order_id)
+                .map(|replaced| replaced.key().clone());
+            if let Some(original_id) = original_id {
+                self.restore_replaced_exits(&original_id);
+            }
+        }
         released.into_iter().collect()
     }
 
@@ -183,6 +204,94 @@ impl ExitHandler {
     fn is_entry_order_unfilled(&self, entry: &ExitEntry) -> bool {
         entry.is_awaiting_first_fill()
             && !self.unmatched_fills.contains_key(&entry.primary_order_id)
+    }
+
+    /// The exits still waiting for a primary order's first fill, including any set
+    /// aside by an earlier modify: an order modified again was not replaced.
+    #[must_use]
+    pub fn waiting_exits(&self, primary_order_id: &str) -> Vec<ExitEntry> {
+        let placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
+        if placeholder_ids.is_empty() {
+            return self
+                .replaced_exits
+                .get(primary_order_id)
+                .map(|replaced| replaced.exits.clone())
+                .unwrap_or_default();
+        }
+        placeholder_ids
+            .iter()
+            .filter_map(|placeholder_id| self.get_entry(placeholder_id))
+            .filter(ExitEntry::is_awaiting_first_fill)
+            .collect()
+    }
+
+    /// Whether an order with tracked exits has filled at all, even if that fill is
+    /// still buffered.
+    #[must_use]
+    pub fn has_filled(&self, primary_order_id: &str) -> bool {
+        self.get_placeholders_for_primary(primary_order_id)
+            .iter()
+            .filter_map(|placeholder_id| self.get_entry(placeholder_id))
+            .any(|entry| {
+                entry.last_attempted_fill_qty.is_some()
+                    || self.unmatched_fills.contains_key(primary_order_id)
+            })
+    }
+
+    /// Take the exits off an order once its replacement's are registered.
+    ///
+    /// They stay if the order has filled at all, as they then cover a real position,
+    /// or if the replacement has already ended. Otherwise they are set aside, because
+    /// a broker can accept a replace and still fill the original or leave it resting.
+    pub async fn detach_replaced_exits(&self, primary_order_id: &str, replacement_id: &str) {
+        let _fill_guard = self.fill_processing_lock.lock().await;
+        self.restore_replaced_exits(primary_order_id);
+
+        if self.has_filled(primary_order_id) || !self.has_pending_for_primary(replacement_id) {
+            return;
+        }
+
+        let placeholder_ids = self.get_placeholders_for_primary(primary_order_id);
+        let waiting: Vec<ExitEntry> = placeholder_ids
+            .iter()
+            .filter_map(|placeholder_id| self.pending_by_placeholder.remove(placeholder_id))
+            .map(|(_, entry)| entry)
+            .filter(ExitEntry::is_awaiting_first_fill)
+            .collect();
+        self.remove_batch_from_secondary_index(
+            primary_order_id,
+            &placeholder_ids.into_iter().collect(),
+        );
+
+        // While the replacement's own exits are tracked, it may yet be rejected.
+        self.replaced_exits.retain(|_, replaced| {
+            replaced.detached_at.elapsed() <= EARLY_EVENT_TTL
+                || self.has_pending_for_primary(&replaced.replacement_id)
+        });
+        if !waiting.is_empty() {
+            self.replaced_exits.insert(
+                primary_order_id.to_string(),
+                ReplacedExits {
+                    exits: waiting,
+                    replacement_id: replacement_id.to_string(),
+                    detached_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    /// Put back the exits of a modified order that turned out not to be replaced.
+    pub(super) fn restore_replaced_exits(&self, primary_order_id: &str) {
+        if let Some((_, replaced)) = self.replaced_exits.remove(primary_order_id) {
+            info!(
+                primary_order_id,
+                replacement_id = %replaced.replacement_id,
+                "Modified order was not replaced — restoring its exits"
+            );
+            for entry in replaced.exits {
+                self.insert_entry_inner(entry);
+            }
+        }
     }
 
     /// Cancel every SL/TP order for a symbol whose position closed.
@@ -483,5 +592,39 @@ impl ExitHandler {
         let cleaned_count = expired_placeholders.len();
         info!(cleaned_count, "TTL cleanup complete");
         cleaned_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+
+    use super::*;
+    use crate::models::{OrderRequest, Side, TradingPlatform};
+
+    /// A modify of any order sweeps the exits set aside by earlier ones.
+    #[tokio::test]
+    async fn sweep_keeps_set_aside_exits_until_the_replacement_is_resolved() {
+        let handler = ExitHandler::with_defaults(TradingPlatform::AlpacaPaper);
+        let mut order = OrderRequest::limit("BTC/USD", Side::Buy, dec!(1), dec!(100));
+        order.stop_loss = Some(dec!(90));
+
+        handler.register("original", &order).unwrap();
+        handler.register("new", &order).unwrap();
+        handler.detach_replaced_exits("original", "new").await;
+        let long_ago = Instant::now().checked_sub(EARLY_EVENT_TTL * 2).unwrap();
+        handler
+            .replaced_exits
+            .get_mut("original")
+            .unwrap()
+            .detached_at = long_ago;
+
+        handler.register("other-new", &order).unwrap();
+        handler.detach_replaced_exits("other", "other-new").await;
+        assert_eq!(handler.waiting_exits("original").len(), 1);
+
+        handler.release_waiting_exits("new", false).await;
+        handler.detach_replaced_exits("other", "other-new").await;
+        assert!(handler.waiting_exits("original").is_empty());
     }
 }

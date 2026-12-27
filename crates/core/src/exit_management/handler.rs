@@ -58,6 +58,13 @@ pub trait ExitHandling: Send + Sync {
     /// Returns a simplified `CancelExitResult` with lists of cancelled and failed IDs.
     async fn handle_cancellation(&self, primary_order_id: &str) -> GatewayResult<CancelExitResult>;
 
+    /// As [`Self::handle_cancellation`], for a primary order the broker rejected.
+    ///
+    /// If it was to replace another order, that one may still be live.
+    async fn handle_rejection(&self, primary_order_id: &str) -> GatewayResult<CancelExitResult> {
+        self.handle_cancellation(primary_order_id).await
+    }
+
     /// Check if there are pending exit orders for a primary order.
     fn has_pending_for_primary(&self, primary_order_id: &str) -> bool;
 
@@ -99,6 +106,14 @@ pub(super) struct BufferedFill {
     pub(super) buffered_at: std::time::Instant,
 }
 
+/// Exits taken off an order that a modify replaced, in case it is still live.
+#[derive(Debug)]
+pub(super) struct ReplacedExits {
+    pub(super) exits: Vec<ExitEntry>,
+    pub(super) replacement_id: String,
+    pub(super) detached_at: std::time::Instant,
+}
+
 /// Each adapter has its own `ExitHandler`, isolating exit order state per provider.
 pub struct ExitHandler {
     pub(super) pending_by_placeholder: DashMap<String, ExitEntry>,
@@ -106,6 +121,9 @@ pub struct ExitHandler {
     pub(super) unmatched_fills: DashMap<String, BufferedFill>,
     /// Orders that ended unfilled with no exits registered yet, and when.
     pub(super) ended_primaries: DashMap<String, std::time::Instant>,
+    /// Keyed by the replaced order. Put back if it fills, or if its replacement is
+    /// rejected.
+    pub(super) replaced_exits: DashMap<String, ReplacedExits>,
     /// Serializes fill processing. Fills normally arrive on the event-router
     /// task, but `process_buffered_fill` runs on the submit task; interleaved
     /// processing of successive fills for the same parent could double-place
@@ -139,6 +157,7 @@ impl ExitHandler {
             pending_by_primary: DashMap::new(),
             unmatched_fills: DashMap::new(),
             ended_primaries: DashMap::new(),
+            replaced_exits: DashMap::new(),
             fill_processing_lock: tokio::sync::Mutex::new(()),
             config,
             circuit_breaker: RwLock::new(circuit_breaker),
@@ -335,7 +354,7 @@ impl ExitHandler {
         self.insert_entry_inner(entry);
     }
 
-    fn insert_entry_inner(&self, entry: ExitEntry) {
+    pub(super) fn insert_entry_inner(&self, entry: ExitEntry) {
         let placeholder_id = entry.placeholder_id.clone();
         let primary_order_id = entry.primary_order_id.clone();
 
@@ -596,7 +615,14 @@ impl ExitHandling for ExitHandler {
 
     async fn handle_cancellation(&self, primary_order_id: &str) -> GatewayResult<CancelExitResult> {
         Ok(CancelExitResult {
-            cancelled: self.release_waiting_exits(primary_order_id).await,
+            cancelled: self.release_waiting_exits(primary_order_id, false).await,
+            failed: Vec::new(),
+        })
+    }
+
+    async fn handle_rejection(&self, primary_order_id: &str) -> GatewayResult<CancelExitResult> {
+        Ok(CancelExitResult {
+            cancelled: self.release_waiting_exits(primary_order_id, true).await,
             failed: Vec::new(),
         })
     }

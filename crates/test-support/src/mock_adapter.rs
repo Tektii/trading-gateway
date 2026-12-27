@@ -44,7 +44,8 @@ pub struct MockTradingAdapter {
     cancel_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<CancelOrderResult>>>>,
     close_position_responses: Mutex<HashMap<String, GatewayResult<OrderHandle>>>,
     modified_orders: Mutex<Vec<(String, ModifyOrderRequest)>>,
-    modify_order_responses: Mutex<HashMap<String, GatewayResult<ModifyOrderResult>>>,
+    modify_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<ModifyOrderResult>>>>,
+    modify_order_delay: Duration,
     /// Native bracket links, keyed by exit leg id.
     bracket_links: Mutex<HashMap<String, String>>,
     limit_close: bool,
@@ -75,6 +76,7 @@ impl MockTradingAdapter {
             close_position_responses: Mutex::new(HashMap::new()),
             modified_orders: Mutex::new(Vec::new()),
             modify_order_responses: Mutex::new(HashMap::new()),
+            modify_order_delay: Duration::ZERO,
             bracket_links: Mutex::new(HashMap::new()),
             limit_close: false,
             first_order_listing_empty: Mutex::new(false),
@@ -247,7 +249,7 @@ impl MockTradingAdapter {
         self
     }
 
-    /// Set the response for `modify_order()` on a specific order ID.
+    /// Enqueue a response for the next `modify_order()` call on a specific order ID (FIFO).
     #[must_use]
     pub fn with_modify_order_response(
         self,
@@ -257,7 +259,16 @@ impl MockTradingAdapter {
         self.modify_order_responses
             .lock()
             .expect("lock")
-            .insert(order_id.to_string(), response);
+            .entry(order_id.to_string())
+            .or_default()
+            .push_back(response);
+        self
+    }
+
+    /// Make every `modify_order()` call take this long to answer.
+    #[must_use]
+    pub const fn with_modify_order_delay(mut self, delay: Duration) -> Self {
+        self.modify_order_delay = delay;
         self
     }
 
@@ -418,11 +429,16 @@ impl TradingAdapter for MockTradingAdapter {
             .expect("lock")
             .push((order_id.to_string(), request.clone()));
 
+        if !self.modify_order_delay.is_zero() {
+            tokio::time::sleep(self.modify_order_delay).await;
+        }
+
         if let Some(response) = self
             .modify_order_responses
             .lock()
             .expect("lock")
-            .remove(order_id)
+            .get_mut(order_id)
+            .and_then(VecDeque::pop_front)
         {
             return response;
         }
