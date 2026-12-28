@@ -330,7 +330,6 @@ async fn parent_cancelled_while_disconnected_releases_its_waiting_exits() {
 }
 
 /// A modify moved the exits to a replacement, and the disconnect hid how it ended.
-/// Alpaca reports an order still waiting to be replaced as rejected.
 #[tokio::test]
 async fn reconnect_settles_the_exits_of_a_modified_parent() {
     use OrderStatus::{Cancelled, Open, Rejected};

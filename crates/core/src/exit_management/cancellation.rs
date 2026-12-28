@@ -152,8 +152,8 @@ impl ExitHandler {
             .retain(|_, ended_at| ended_at.elapsed() <= EARLY_EVENT_TTL);
         self.ended_primaries
             .insert(primary_order_id.to_string(), Instant::now());
-        // An order that could be modified was live, so a rejection of it is not its
-        // end: Alpaca's `pending_replace` is reported that way.
+        // An order that could be modified was live, so a rejection of it is not
+        // taken as its end.
         if !rejected {
             self.replaced_exits.remove(primary_order_id);
         }
