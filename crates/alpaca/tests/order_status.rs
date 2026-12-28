@@ -5,7 +5,8 @@
 
 mod helpers;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use helpers::{alpaca_order_json, test_adapter};
 use rust_decimal_macros::dec;
@@ -16,6 +17,8 @@ use tektii_gateway_core::models::{OrderQueryParams, OrderStatus};
 use tektii_gateway_core::websocket::messages::OrderEventType;
 use tektii_gateway_test_support::models::{test_order, test_order_request};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, Request, ResponseTemplate};
 
 const ORDER_ID: &str = "11111111-1111-1111-1111-111111111111";
 
@@ -159,4 +162,63 @@ async fn a_leftover_limit_close_already_being_cancelled_is_not_cancelled_again()
     };
     assert!(count("GET") > 0, "nothing was checked");
     assert_eq!(count("DELETE"), 0);
+}
+
+/// Another look can cancel the order after this one read it. The refusal that
+/// follows must not be reported as a limit close that may still be live.
+#[tokio::test]
+async fn a_cancel_refused_because_another_is_under_way_is_not_reported_as_a_failure() {
+    let (server, base_url) = start_mock_server().await;
+    let marker = new_client_order_id();
+    let close = |status: &str| {
+        alpaca_order_json(&json!({
+            "id": ORDER_ID,
+            "client_order_id": marker,
+            "side": "sell",
+            "type": "limit",
+            "status": status,
+        }))
+    };
+    let by_id = format!("/v2/orders/{ORDER_ID}");
+    mount_json(&server, "GET", "/v2/orders", 200, json!([close("new")])).await;
+    mount_json(&server, "GET", "/v2/positions", 200, json!([])).await;
+    let refusal = json!({"message": "order is already pending cancel"});
+    mount_json(&server, "DELETE", &by_id, 422, refusal).await;
+    // Every look reads the order as live before its cancel, and not after.
+    let reads = AtomicUsize::new(0);
+    let answers = [close("new"), close("pending_cancel")];
+    Mock::given(method("GET"))
+        .and(path(by_id))
+        .respond_with(move |_: &Request| {
+            let read = reads.fetch_add(1, Ordering::Relaxed);
+            ResponseTemplate::new(200).set_body_json(&answers[read % 2])
+        })
+        .mount(&server)
+        .await;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(Arc::new(LogWriter(Arc::clone(&log))))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    cancel_orphans(&test_adapter(&base_url)).await;
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().any(|r| r.method.as_str() == "DELETE"));
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log, "");
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for &LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
