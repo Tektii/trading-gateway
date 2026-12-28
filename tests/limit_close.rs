@@ -176,6 +176,94 @@ async fn a_limit_close_for_one_of_two_trades_is_cancelled_when_that_trade_closes
     );
 }
 
+/// A simulation moves on as soon as the strategy acknowledges the fill, and its
+/// next price could fill a limit close that is still waiting.
+#[tokio::test(start_paused = true)]
+async fn in_a_simulation_the_cancel_comes_before_the_strategy_sees_the_fill() {
+    let adapter = Arc::new(
+        broker()
+            .with_market_that_waits()
+            .with_get_order_delay(Duration::from_millis(100)),
+    );
+    let router = router_for(&adapter);
+    let mut strategy = router.broadcaster().subscribe();
+    let seen_with_fill = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        async move {
+            strategy.recv().await.unwrap();
+            adapter.cancelled_orders()
+        }
+    });
+    let stop = Order {
+        id: "stop-1".to_string(),
+        status: OrderStatus::Filled,
+        filled_quantity: dec!(1),
+        ..test_order()
+    };
+    router
+        .handle_order_event(OrderEventType::OrderFilled, &stop, None)
+        .await;
+
+    assert_eq!(seen_with_fill.await.unwrap(), ["close-1"]);
+}
+
+/// The strategy must not be held up by the later looks, which wait seconds.
+#[tokio::test(start_paused = true)]
+async fn in_a_simulation_a_failed_cancel_is_tried_again_without_holding_the_fill() {
+    let refused = Err(GatewayError::ProviderUnavailable {
+        message: "connection reset".to_string(),
+    });
+    let adapter = broker()
+        .with_market_that_waits()
+        .with_cancel_order_response("close-1", refused);
+    let adapter = Arc::new(adapter);
+    let started = tokio::time::Instant::now();
+    router_for(&adapter)
+        .handle_order_event(
+            OrderEventType::OrderFilled,
+            &Order {
+                status: OrderStatus::Filled,
+                filled_quantity: dec!(1),
+                ..test_order()
+            },
+            None,
+        )
+        .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(adapter.cancelled_orders(), ["close-1"]);
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(adapter.cancelled_orders().len() > 1);
+}
+
+/// Where each trade is a position of its own, an order must be checked against
+/// the one it names, not against another on the same symbol and side.
+#[tokio::test(start_paused = true)]
+async fn limit_closes_for_two_positions_on_one_side_are_checked_separately() {
+    let now = chrono::Utc::now();
+    let closing = |position: &str, quantity, age| Order {
+        position_id: Some(position.to_string()),
+        quantity,
+        remaining_quantity: quantity,
+        created_at: now - Duration::from_secs(age),
+        ..waiting_sell(&format!("close-{position}"), "AAPL")
+    };
+    let held = |id: &str, quantity| Position {
+        id: id.to_string(),
+        quantity,
+        ..position("AAPL", PositionSide::Long)
+    };
+    let adapter = MockTradingAdapter::new(PLATFORM)
+        .with_limit_close()
+        .with_order(closing("small", dec!(5), 20))
+        .with_order(closing("large", dec!(10), 10))
+        .with_position(held("large", dec!(10)))
+        .with_position(held("small", dec!(5)));
+
+    let cancelled = cancelled_after_a_stop_fills(adapter).await;
+    assert!(cancelled.is_empty(), "cancelled: {cancelled:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_cancel_of_an_orphaned_limit_close_is_tried_again() {
     let refused = Err(GatewayError::ProviderUnavailable {

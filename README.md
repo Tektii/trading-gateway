@@ -275,7 +275,7 @@ curl http://localhost:8080/v1/positions
 curl -X DELETE http://localhost:8080/v1/positions/pos_xyz
 ```
 
-This sends a market sell for the full position. You can also close partially by passing `{"quantity": "5"}` in the request body, or on Alpaca and Oanda close at a limit price with `{"order_type": "LIMIT", "limit_price": "190"}`.
+This sends a market sell for the full position. You can also close partially by passing `{"quantity": "5"}` in the request body, or, on every provider except Saxo, close at a limit price with `{"order_type": "LIMIT", "limit_price": "190"}`. The position's stop-loss and take-profit stay live while a limit close waits. A provider can refuse a limit close (`422`) when they already cover the whole position; expect that on Tektii when positions are netted.
 
 For the full API reference, see the [Swagger UI](http://localhost:8080/swagger-ui) or the REST API section below.
 

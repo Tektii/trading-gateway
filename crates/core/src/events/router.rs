@@ -353,9 +353,6 @@ impl EventRouter {
             self.cancel_oco_siblings(order, adapter.as_ref()).await;
         }
 
-        // Broadcast to strategies AFTER exit handler completes
-        self.broadcast_order_event(event, order, parent_order_id);
-
         // The order may have closed a position that a limit close is waiting on.
         // Looked at once it ends, not at each partial fill: an order can fill in
         // many parts, and every look is a request to the broker.
@@ -363,8 +360,11 @@ impl EventRouter {
             && !order.filled_quantity.is_zero()
             && let Some(adapter) = self.adapter.get()
         {
-            limit_close::cancel_orphans_in_background(adapter);
+            limit_close::cancel_orphans_of_ended_order(adapter).await;
         }
+
+        // Broadcast to strategies AFTER exit handler completes
+        self.broadcast_order_event(event, order, parent_order_id);
 
         self.order_events_processed.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(

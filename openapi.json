@@ -1080,7 +1080,7 @@
           "positions"
         ],
         "summary": "Close a position, at market or at a limit price.",
-        "description": "A limit close waits at the broker as a limit order, and the position's\nstop-loss and take-profit stay live while it does. If the broker refuses it\nbecause one of them is live, that refusal is returned.\n\nOn Alpaca and Oanda, the gateway cancels the waiting order if the position\ncloses some other way first, or if less is left of it than the order would\nclose. Binance gets no such cancel. Other providers refuse `LIMIT` as\nunsupported, and so does Oanda for one of several trades on the same side.",
+        "description": "A limit close waits at the broker as a limit order, and the position's\nstop-loss and take-profit stay live while it does. If the broker refuses it\nbecause one of them is live, that refusal is returned.\n\nThe gateway cancels the waiting order if the position closes some other way\nfirst, or if less is left of it than the order would close. Binance gets no\nsuch cancel. Saxo refuses `LIMIT` as unsupported, and so does Oanda for one\nof several trades on the same side.",
         "operationId": "close_position",
         "parameters": [
           {
