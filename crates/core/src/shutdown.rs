@@ -211,7 +211,7 @@ pub async fn write_exit_state_snapshot(
 
 /// On startup, check for a previous exit state snapshot and log a warning.
 ///
-/// Does NOT delete the file — reconciliation (story 4.4) will consume it.
+/// Restores nothing and does NOT delete the file: it is a record for the operator.
 pub async fn read_exit_state_on_startup(path: &Path) {
     match tokio::fs::read_to_string(path).await {
         Ok(content) => match serde_json::from_str::<ExitStateSnapshot>(&content) {

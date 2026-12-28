@@ -465,12 +465,14 @@ Configuration: `SL_TP_TTL_HOURS` and `EXIT_STATE_FILE` — see [Configuration](#
 - An entry order that was waiting to fill gets no stop-loss or take-profit when it fills.
 - An exit order already live at the broker stays live, but the gateway no longer cancels it when the position closes or the other exit fills. Left alone, it can fill later and open a position you did not want.
 
-A clean shutdown writes these exits to `EXIT_STATE_FILE`, and the next start logs each one as a warning. In a container, point it at a mounted volume so that it outlives the container. A crash or a forced kill writes nothing, so compare your open orders and positions at the broker instead.
+A clean shutdown writes these exits to `EXIT_STATE_FILE`, and the next start logs each one as a warning. A crash or a forced kill writes nothing. Nor does the supplied container with the default path, which is not writable there: set `EXIT_STATE_FILE` to a path on a mounted volume that the container's user can write to.
 
-Before you let a strategy trade again, for each entry in the file:
+Before you let a strategy trade again, check your open orders and positions at the broker. The file is a guide, not proof: it has one entry for each stop-loss or take-profit, and an empty `actual_order_ids` means only that the gateway recorded no order for that one. For each entry order (`primary_order_id`):
 
-1. **`actual_order_ids` is empty** — no exit order is live. If the entry order (`primary_order_id`) has not filled, cancel it and submit it again with its `stop_loss` and `take_profit`. If it has filled, place the exits yourself or close the position.
-2. **`actual_order_ids` lists orders** — these may still be live at the broker. Check that they cover the whole position. If the entry order is still filling, cancel the rest of it, because later fills get no exit. Cancel these orders yourself once the position closes or one of them fills.
+1. **Not filled** — cancel it and submit it again with its `stop_loss` and `take_profit`.
+2. **Partly filled** — cancel the rest, then treat the filled part as below.
+3. **Filled, position open** — place only the exits that are missing or too small, or close the position. Cancel leftover exits yourself once the position closes or one of them fills.
+4. **Position already closed** — cancel any of its exits still open.
 
 Then delete the file. The gateway never deletes it, so an old one can be reported again on a later start.
 
