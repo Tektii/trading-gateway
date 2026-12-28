@@ -204,10 +204,7 @@ async fn register_pending_exits(state: &GatewayState, request: &OrderRequest, or
             );
 
             // The fill may have arrived on the event stream before this
-            // registration; if so it was buffered — replay it now. Unlike
-            // fills processed on the event-router task, replay failures are
-            // log-only: the route has no broadcaster to push
-            // PositionUnprotected to the strategy.
+            // registration; if so it was buffered — replay it now.
             let replayed = exit_handler
                 .process_buffered_fill(order_id, adapter.as_ref())
                 .await;
@@ -223,6 +220,11 @@ async fn register_pending_exits(state: &GatewayState, request: &OrderRequest, or
                     placed = replayed.len(),
                     "Replayed buffered fill for newly registered exits"
                 );
+            }
+            if let Some(router) = state.provider_registry().get_event_router(platform).await {
+                router
+                    .broadcast_unprotected_position_if_needed(order_id, &request.symbol, &replayed)
+                    .await;
             }
         }
         Err(e) => {

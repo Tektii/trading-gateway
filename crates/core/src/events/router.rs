@@ -57,6 +57,7 @@ use crate::models::{
 };
 use crate::state::StateManager;
 use crate::trailing_stop::TrailingStopHandler;
+use crate::websocket::connection::WsConnectionManager;
 use crate::websocket::messages::{
     ConnectionEventType, OrderEventType, PositionEventType, WsErrorCode, WsMessage,
 };
@@ -108,6 +109,12 @@ pub struct EventRouter {
     /// read-lock overhead on every fill/position event.
     adapter: OnceLock<Arc<dyn TradingAdapter>>,
 
+    /// Connections of the strategies that alerts are sent to.
+    ///
+    /// Only alerts go this way: the `ProviderRegistry` forwards order and position
+    /// events itself, so sending those here too would deliver them twice.
+    strategy_connections: OnceLock<Arc<WsConnectionManager>>,
+
     /// Count of order events processed.
     order_events_processed: AtomicU64,
 
@@ -118,7 +125,7 @@ pub struct EventRouter {
     fills_routed: AtomicU64,
 
     /// Count of critical notifications (e.g., `PositionUnprotected`) that could not
-    /// be delivered because no WebSocket receivers were connected.
+    /// be delivered because no strategy was connected, or none had room for them.
     critical_notifications_dropped: AtomicU64,
 
     /// Guard to prevent concurrent reconciliation runs.
@@ -189,6 +196,7 @@ impl EventRouter {
             platform,
             config: EventRouterConfig::default(),
             adapter: OnceLock::new(),
+            strategy_connections: OnceLock::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -214,6 +222,7 @@ impl EventRouter {
             platform,
             config,
             adapter: OnceLock::new(),
+            strategy_connections: OnceLock::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -237,6 +246,11 @@ impl EventRouter {
         adapter: Arc<dyn TradingAdapter>,
     ) -> Result<(), Arc<dyn TradingAdapter>> {
         self.adapter.set(adapter)
+    }
+
+    /// Set the strategy connections that alerts are sent to. Later calls do nothing.
+    pub(crate) fn set_strategy_connections(&self, connections: Arc<WsConnectionManager>) {
+        let _ = self.strategy_connections.set(connections);
     }
 
     /// Set the trailing stop handler for activating tracking on fills.
@@ -280,7 +294,7 @@ impl EventRouter {
         self.fills_routed.load(Ordering::Relaxed)
     }
 
-    /// Get the number of critical notifications dropped due to no WebSocket receivers.
+    /// Get the number of critical notifications that reached no strategy.
     #[must_use]
     pub fn critical_notifications_dropped(&self) -> u64 {
         self.critical_notifications_dropped.load(Ordering::Relaxed)
@@ -350,7 +364,8 @@ impl EventRouter {
             OrderEventType::OrderFilled | OrderEventType::OrderRejected
         ) && let Some(adapter) = self.adapter.get()
         {
-            self.cancel_oco_siblings(order, adapter.as_ref()).await;
+            self.cancel_oco_siblings(event, order, adapter.as_ref())
+                .await;
         }
 
         // The order may have closed a position that a limit close is waiting on.
@@ -715,7 +730,7 @@ impl EventRouter {
             );
         }
 
-        self.broadcast_unprotected_position_if_needed(order, &results)
+        self.broadcast_unprotected_position_if_needed(&order.id, &order.symbol, &results)
             .await;
 
         self.fills_routed.fetch_add(1, Ordering::Relaxed);
@@ -725,9 +740,10 @@ impl EventRouter {
     ///
     /// This notifies the strategy that their position may not have SL/TP protection,
     /// allowing them to take manual action (e.g., close the position).
-    async fn broadcast_unprotected_position_if_needed(
+    pub(crate) async fn broadcast_unprotected_position_if_needed(
         &self,
-        order: &Order,
+        order_id: &str,
+        symbol: &str,
         results: &[PlacementResult],
     ) {
         if results.is_empty() {
@@ -762,15 +778,15 @@ impl EventRouter {
         let circuit_breaker_open = self.exit_handler.is_circuit_breaker_open().await;
 
         let details = serde_json::json!({
-            "order_id": order.id,
-            "symbol": order.symbol,
+            "order_id": order_id,
+            "symbol": symbol,
             "failed_exits": failed_exits,
             "circuit_breaker_open": circuit_breaker_open,
         });
 
         error!(
-            order_id = %order.id,
-            symbol = %order.symbol,
+            order_id,
+            symbol,
             failed_count = failed_exits.len(),
             circuit_breaker_open,
             "Position unprotected — exit order placement failed"
@@ -778,19 +794,31 @@ impl EventRouter {
 
         let message = WsMessage::error_with_details(
             WsErrorCode::PositionUnprotected,
-            format!(
-                "Exit order placement failed for {} — position may be unprotected",
-                order.symbol
-            ),
+            format!("Exit order placement failed for {symbol} — position may be unprotected"),
             details,
         );
 
-        if self.broadcaster.send(message).is_err() {
+        if !self.send_alert(message).await {
             error!(
-                order_id = %order.id,
-                symbol = %order.symbol,
-                "CRITICAL: PositionUnprotected notification dropped — no WebSocket receivers connected. Strategy may not know position is unprotected."
+                order_id,
+                symbol,
+                "CRITICAL: PositionUnprotected notification dropped — it reached no strategy. Strategy may not know position is unprotected."
             );
+        }
+    }
+
+    /// Send an alert to the connected strategies, counting it as dropped if none got it.
+    ///
+    /// Returns whether it was delivered. A router with no strategy connections set
+    /// has only its channel to deliver to.
+    async fn send_alert(&self, message: WsMessage) -> bool {
+        let on_channel = self.broadcaster.send(message.clone()).is_ok();
+        let delivered = match self.strategy_connections.get() {
+            Some(connections) => connections.broadcast(message).await > 0,
+            None => on_channel,
+        };
+
+        if !delivered {
             self.critical_notifications_dropped
                 .fetch_add(1, Ordering::Relaxed);
             metrics::counter!(
@@ -799,6 +827,7 @@ impl EventRouter {
             )
             .increment(1);
         }
+        delivered
     }
 
     /// Cancel OCO sibling orders when one order fills or is rejected.
@@ -819,8 +848,14 @@ impl EventRouter {
     /// If two orders fill simultaneously (race condition at the provider), both
     /// fill events arrive and both attempt to cancel the other. The second fill
     /// is detected via `record_oco_fill` and triggers an `OcoDoubleExit` alert
-    /// to connected strategies so they can take corrective action.
-    async fn cancel_oco_siblings(&self, filled_order: &Order, adapter: &dyn TradingAdapter) {
+    /// to connected strategies so they can take corrective action. A rejection
+    /// exits nothing, so it never counts as one of the two fills.
+    async fn cancel_oco_siblings(
+        &self,
+        event: OrderEventType,
+        filled_order: &Order,
+        adapter: &dyn TradingAdapter,
+    ) {
         // Fall back to StateManager lookup — provider WebSocket events may not
         // populate oco_group_id on the order itself.
         let group_id = filled_order
@@ -832,13 +867,20 @@ impl EventRouter {
             return;
         };
 
-        if let Some(previous_fill) = self.state_manager.record_oco_fill(
-            &group_id,
-            &filled_order.id,
-            filled_order.filled_quantity,
-            &filled_order.symbol,
-            filled_order.side,
-        ) {
+        // Some providers route every order event here twice.
+        if !self.state_manager.end_oco_order(&filled_order.id) {
+            return;
+        }
+
+        if event == OrderEventType::OrderFilled
+            && let Some(previous_fill) = self.state_manager.record_oco_fill(
+                &group_id,
+                &filled_order.id,
+                filled_order.filled_quantity,
+                &filled_order.symbol,
+                filled_order.side,
+            )
+        {
             let total_exit_qty = previous_fill.first_filled_qty + filled_order.filled_quantity;
 
             error!(
@@ -858,7 +900,8 @@ impl EventRouter {
             )
             .increment(1);
 
-            self.broadcast_oco_double_exit(&group_id, &previous_fill, filled_order, total_exit_qty);
+            self.broadcast_oco_double_exit(&group_id, &previous_fill, filled_order, total_exit_qty)
+                .await;
 
             return;
         }
@@ -914,7 +957,7 @@ impl EventRouter {
     }
 
     /// Broadcast an OCO double-exit alert to connected strategies.
-    fn broadcast_oco_double_exit(
+    async fn broadcast_oco_double_exit(
         &self,
         oco_group_id: &str,
         first_fill: &crate::state::OcoFillRecord,
@@ -946,19 +989,12 @@ impl EventRouter {
             details,
         );
 
-        if self.broadcaster.send(message).is_err() {
+        if !self.send_alert(message).await {
             error!(
                 oco_group = %oco_group_id,
                 symbol = %second_fill.symbol,
-                "CRITICAL: OcoDoubleExit notification dropped — no WebSocket receivers connected"
+                "CRITICAL: OcoDoubleExit notification dropped — it reached no strategy"
             );
-            self.critical_notifications_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            metrics::counter!(
-                "gateway_critical_notifications_dropped_total",
-                "platform" => self.platform.header_value()
-            )
-            .increment(1);
         }
     }
 
@@ -1130,6 +1166,9 @@ impl EventRouter {
         // steps below give up when the broker does not answer.
         limit_close::cancel_orphans_in_background(adapter);
 
+        // An exit that fails below raises its own alert, so only these are repeated.
+        let failed_before = self.exit_handler.get_failed_entries();
+
         let order_ids = self.state_manager.get_all_order_ids();
         let order_count = order_ids.len();
         info!(
@@ -1260,7 +1299,13 @@ impl EventRouter {
         self.sync_state_from_provider(open_orders, positions);
 
         // Re-broadcast PositionUnprotected — these may have been dropped during the disconnect.
-        let failed_entries = self.exit_handler.get_failed_entries();
+        let mut failed_entries = self.exit_handler.get_failed_entries();
+        failed_entries.retain(|failed| {
+            failed_before.iter().any(|before| {
+                before.primary_order_id == failed.primary_order_id
+                    && before.order_type == failed.order_type
+            })
+        });
         if !failed_entries.is_empty() {
             info!(
                 failed_count = failed_entries.len(),
@@ -1269,11 +1314,11 @@ impl EventRouter {
             );
             self.rebroadcast_unprotected_positions(&failed_entries)
                 .await;
-
-            // Clear failed entries after rebroadcast to prevent unbounded accumulation.
-            let cleared = self.exit_handler.clear_failed_entries();
-            debug!(cleared, "Cleared failed exit entries after rebroadcast");
         }
+
+        // Clear failed entries after rebroadcast to prevent unbounded accumulation.
+        let cleared = self.exit_handler.clear_failed_entries();
+        debug!(cleared, "Cleared failed exit entries after rebroadcast");
 
         // Broadcast Connected AFTER all reconciliation events and successful sync.
         info!(
@@ -1345,19 +1390,12 @@ impl EventRouter {
                 details,
             );
 
-            if self.broadcaster.send(message).is_err() {
+            if !self.send_alert(message).await {
                 error!(
                     order_id = %primary_order_id,
                     symbol = %symbol,
-                    "CRITICAL: PositionUnprotected re-broadcast dropped — no WebSocket receivers connected."
+                    "CRITICAL: PositionUnprotected re-broadcast dropped — it reached no strategy."
                 );
-                self.critical_notifications_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                metrics::counter!(
-                    "gateway_critical_notifications_dropped_total",
-                    "platform" => self.platform.header_value()
-                )
-                .increment(1);
             }
         }
     }
@@ -3266,7 +3304,7 @@ mod tests {
         )];
 
         router
-            .broadcast_unprotected_position_if_needed(&order, &results)
+            .broadcast_unprotected_position_if_needed(&order.id, &order.symbol, &results)
             .await;
 
         let msg = rx.try_recv().expect("Expected a broadcast message");
@@ -3306,7 +3344,7 @@ mod tests {
         }];
 
         router
-            .broadcast_unprotected_position_if_needed(&order, &results)
+            .broadcast_unprotected_position_if_needed(&order.id, &order.symbol, &results)
             .await;
 
         let msg = rx.try_recv().expect("Expected a broadcast message");

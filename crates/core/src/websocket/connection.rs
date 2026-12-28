@@ -134,12 +134,17 @@ impl WsConnectionManager {
     }
 
     /// Broadcast a message to all connected clients
-    pub async fn broadcast(&self, message: WsMessage) {
+    ///
+    /// # Returns
+    ///
+    /// The number of clients the message was queued for
+    pub async fn broadcast(&self, message: WsMessage) -> usize {
         let connections = self.connections.read().await;
-        let count = connections.len();
+        let mut count = connections.len();
 
         for (id, conn) in &*connections {
             if let Err(e) = conn.send(message.clone(), None) {
+                count -= 1;
                 tracing::warn!(
                     connection_id = %id,
                     error = %e,
@@ -154,6 +159,7 @@ impl WsConnectionManager {
             connection_count = count,
             "Broadcast message to all connections"
         );
+        count
     }
 
     /// Send a message to a specific connection, tagged with an optional engine
