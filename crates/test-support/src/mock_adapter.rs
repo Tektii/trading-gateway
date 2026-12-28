@@ -43,6 +43,7 @@ pub struct MockTradingAdapter {
     submit_order_responses: Mutex<VecDeque<GatewayResult<OrderHandle>>>,
     cancelled_orders: Mutex<Vec<String>>,
     cancel_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<CancelOrderResult>>>>,
+    cancel_order_delay: Duration,
     close_position_responses: Mutex<HashMap<String, GatewayResult<OrderHandle>>>,
     modified_orders: Mutex<Vec<(String, ModifyOrderRequest)>>,
     modify_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<ModifyOrderResult>>>>,
@@ -77,6 +78,7 @@ impl MockTradingAdapter {
             submit_order_responses: Mutex::new(VecDeque::new()),
             cancelled_orders: Mutex::new(Vec::new()),
             cancel_order_responses: Mutex::new(HashMap::new()),
+            cancel_order_delay: Duration::ZERO,
             close_position_responses: Mutex::new(HashMap::new()),
             modified_orders: Mutex::new(Vec::new()),
             modify_order_responses: Mutex::new(HashMap::new()),
@@ -231,6 +233,13 @@ impl MockTradingAdapter {
             .entry(order_id.to_string())
             .or_default()
             .push_back(response);
+        self
+    }
+
+    /// Make every `cancel_order()` take this long. The cancel is recorded at the end.
+    #[must_use]
+    pub const fn with_cancel_order_delay(mut self, delay: Duration) -> Self {
+        self.cancel_order_delay = delay;
         self
     }
 
@@ -512,6 +521,9 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn cancel_order(&self, order_id: &str) -> GatewayResult<CancelOrderResult> {
+        if !self.cancel_order_delay.is_zero() {
+            tokio::time::sleep(self.cancel_order_delay).await;
+        }
         self.cancelled_orders
             .lock()
             .expect("lock")

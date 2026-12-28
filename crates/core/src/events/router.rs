@@ -43,7 +43,7 @@ use chrono::Utc;
 use futures_util::stream::StreamExt;
 use std::sync::OnceLock;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tracing::{debug, error, info, warn};
 
 use rust_decimal::Decimal;
@@ -131,6 +131,10 @@ pub struct EventRouter {
     /// Guard to prevent concurrent reconciliation runs.
     reconciling: AtomicBool,
 
+    /// Held while an order's OCO siblings are cancelled, so that a second copy of
+    /// its event is not done with before they are.
+    oco_cancel_lock: AsyncMutex<()>,
+
     /// Trailing stop handler for activating tracking on fills and cancelling on reject/cancel.
     ///
     /// Set once after construction via `set_trailing_stop_handler()`.
@@ -202,6 +206,7 @@ impl EventRouter {
             fills_routed: AtomicU64::new(0),
             critical_notifications_dropped: AtomicU64::new(0),
             reconciling: AtomicBool::new(false),
+            oco_cancel_lock: AsyncMutex::new(()),
             trailing_stop_handler: OnceLock::new(),
         }
     }
@@ -228,6 +233,7 @@ impl EventRouter {
             fills_routed: AtomicU64::new(0),
             critical_notifications_dropped: AtomicU64::new(0),
             reconciling: AtomicBool::new(false),
+            oco_cancel_lock: AsyncMutex::new(()),
             trailing_stop_handler: OnceLock::new(),
         }
     }
@@ -866,6 +872,8 @@ impl EventRouter {
         let Some(group_id) = group_id else {
             return;
         };
+
+        let _cancelling = self.oco_cancel_lock.lock().await;
 
         // Some providers route every order event here twice.
         if !self.state_manager.end_oco_order(&filled_order.id) {

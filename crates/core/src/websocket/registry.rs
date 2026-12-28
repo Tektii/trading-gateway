@@ -586,6 +586,28 @@ impl ProviderRegistry {
         });
     }
 
+    /// Work out what a fill the strategy will not see did to its position.
+    ///
+    /// Other fills go to [`Self::spawn_position_synthesis_task`], which nothing waits for.
+    async fn apply_held_back_fill(
+        event: &WsMessage,
+        platform: TradingPlatform,
+        event_routers: &RwLock<HashMap<TradingPlatform, Arc<EventRouter>>>,
+    ) {
+        let WsMessage::Order {
+            event: OrderEventType::OrderFilled | OrderEventType::OrderPartiallyFilled,
+            order,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let router = event_routers.read().await.get(&platform).cloned();
+        if let Some(router) = router {
+            Self::apply_fill_to_position(&router, order, None).await;
+        }
+    }
+
     /// Work out what a fill did to its position, and pass that on.
     async fn apply_fill_to_position(
         router: &Arc<EventRouter>,
@@ -806,6 +828,25 @@ impl ProviderRegistry {
                                 } else {
                                     subscription_filter.matches(&event, platform)
                                 };
+                                // The strategy will never acknowledge an event it is not
+                                // sent, so the gateway does. The engine moves on at once,
+                                // and its next price could fill an order that should be gone,
+                                // so exits and linked orders are placed or cancelled first.
+                                if !should_broadcast && let Some(id) = engine_event_id {
+                                    debug!(
+                                        platform = %platform,
+                                        event_id = %id,
+                                        "Engine event held back from the strategy"
+                                    );
+                                    Self::apply_held_back_fill(&event, platform, &event_routers)
+                                        .await;
+                                    let bridge = tektii_ack_bridge.read().await.clone();
+                                    if let Some(bridge) = bridge {
+                                        bridge.immediate_ack(vec![id]).await;
+                                    }
+                                    continue;
+                                }
+
                                 let delivered = if should_broadcast {
                                     let strategies = connected_strategies_clone.read().await;
                                     let mut any_delivered = false;
@@ -829,37 +870,31 @@ impl ProviderRegistry {
                                     }
                                     any_delivered
                                 } else {
+                                    // Only events with no engine id get here, so nothing
+                                    // waits for this one to be acknowledged.
                                     debug!(
                                         platform = %platform,
                                         "Event filtered out by subscription"
                                     );
-                                    false
+                                    true
                                 };
 
-                                // The strategy will never acknowledge an event it was
-                                // not sent, so the gateway does, now that the event has
-                                // been routed and any exits it calls for are placed.
-                                //
-                                // Otherwise only mark the engine event sent once it was
-                                // actually handed to at least one strategy connection.
-                                // Only `sent = true` events are releasable by a strategy
-                                // ACK — a strategy cannot legitimately ack an event it
-                                // never received, so a lost delivery stays
-                                // pending-undelivered and the engine's own ACK timeout
-                                // surfaces the loss loudly (one timed-out window; later
-                                // events still release by their own ids).
+                                // Only mark the engine event sent once it was actually
+                                // handed to at least one strategy connection. Only
+                                // `sent = true` events are releasable by a strategy ACK —
+                                // a strategy cannot legitimately ack an event it never
+                                // received, so a lost delivery stays pending-undelivered
+                                // and the engine's own ACK timeout surfaces the loss
+                                // loudly (one timed-out window; later events still release
+                                // by their own ids).
                                 if let Some(id) = engine_event_id {
-                                    if delivered || !should_broadcast {
+                                    if delivered {
                                         let bridge_opt = {
                                             let guard = tektii_ack_bridge.read().await;
                                             guard.clone()
                                         };
                                         if let Some(bridge) = bridge_opt {
-                                            if delivered {
-                                                bridge.mark_sent(vec![id]).await;
-                                            } else {
-                                                bridge.immediate_ack(vec![id]).await;
-                                            }
+                                            bridge.mark_sent(vec![id]).await;
                                         }
                                     } else {
                                         warn!(

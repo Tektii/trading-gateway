@@ -29,7 +29,7 @@ use tektii_gateway_tektii::TektiiWebSocketProvider;
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::websocket::MockWsServer;
-use tektii_protocol::rest::{OrderEventType, OrderStatus};
+use tektii_protocol::rest::{OrderEventType, OrderStatus, Side};
 use tektii_protocol::websocket::{ClientMessage, ServerMessage};
 
 const PLATFORM: TradingPlatform = TradingPlatform::Tektii;
@@ -37,6 +37,10 @@ const SYMBOL: &str = "AAPL";
 const ENTRY: &str = "entry-1";
 const FILL_EVENT: &str = "event-fill";
 const CANDLE_EVENT: &str = "event-candle";
+const CLOSE_EVENT: &str = "event-close";
+const POSITION: &str = "position-1";
+/// How long the engine takes to answer a cancel.
+const CANCEL_TIME: Duration = Duration::from_millis(50);
 const WAIT: Duration = Duration::from_secs(2);
 /// How long a channel must stay silent before nothing more is expected.
 const QUIET: Duration = Duration::from_millis(300);
@@ -49,6 +53,7 @@ struct Backtest {
     from_gateway: mpsc::UnboundedReceiver<String>,
     strategy: mpsc::Receiver<(WsMessage, Option<String>)>,
     adapter: Arc<MockTradingAdapter>,
+    state: Arc<StateManager>,
     registry: ProviderRegistry,
 }
 
@@ -66,8 +71,9 @@ impl Backtest {
         };
         exits.register(ENTRY, &entry).expect("register exits");
 
+        let state = Arc::new(StateManager::new());
         let router = Arc::new(EventRouter::new(
-            Arc::new(StateManager::new()),
+            Arc::clone(&state),
             exits as Arc<dyn ExitHandling>,
             broadcast::channel(64).0,
             PLATFORM,
@@ -94,7 +100,9 @@ impl Backtest {
             ReconnectionConfig::default(),
             Arc::new(CorrelationStore::new()),
         );
-        let adapter = Arc::new(MockTradingAdapter::new(PLATFORM));
+        registry.spawn_position_synthesis_task();
+        let adapter =
+            Arc::new(MockTradingAdapter::new(PLATFORM).with_cancel_order_delay(CANCEL_TIME));
         registry
             .register_event_router(
                 PLATFORM,
@@ -126,6 +134,7 @@ impl Backtest {
             from_gateway,
             strategy,
             adapter,
+            state,
             registry,
         }
     }
@@ -136,13 +145,19 @@ impl Backtest {
     }
 
     fn fill_entry(&self) {
+        self.fill(FILL_EVENT, ENTRY, Side::Buy);
+    }
+
+    fn fill(&self, event_id: &str, order_id: &str, side: Side) {
         let mut order = helpers::make_engine_order();
-        order.id = ENTRY.to_string();
+        order.id = order_id.to_string();
         order.symbol = SYMBOL.to_string();
+        order.side = side;
+        order.position_id = Some(POSITION.to_string());
         order.status = OrderStatus::Filled;
         order.filled_quantity = order.quantity;
         self.emit(&ServerMessage::order(
-            FILL_EVENT,
+            event_id,
             OrderEventType::Filled,
             order,
         ));
@@ -212,6 +227,37 @@ async fn a_candles_only_strategy_gets_its_exits_but_no_order_events() {
     let acked = [event_id.expect("engine event id")];
     backtest.registry.handle_strategy_ack(&acked).await;
     assert_eq!(backtest.next_ack().await, [CANDLE_EVENT]);
+
+    backtest.engine.shutdown().await;
+}
+
+/// The engine's next price could fill an order that should be gone by then.
+#[tokio::test]
+async fn a_linked_order_is_cancelled_before_the_engine_moves_on() {
+    let mut backtest = Backtest::start(&[(SYMBOL, &["candle_1m"])]).await;
+    // What the adapter does when the strategy submits each order.
+    backtest.state.add_to_oco_group("stop", "group-1");
+    backtest.state.add_to_oco_group("target", "group-1");
+
+    backtest.fill(CLOSE_EVENT, "stop", Side::Sell);
+
+    assert_eq!(backtest.next_ack().await, [CLOSE_EVENT]);
+    assert_eq!(backtest.adapter.cancelled_orders(), ["target"]);
+
+    backtest.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_exits_of_a_closed_position_are_cancelled_before_the_engine_moves_on() {
+    let mut backtest = Backtest::start(&[(SYMBOL, &["candle_1m"])]).await;
+    backtest.fill_entry();
+    assert_eq!(backtest.next_ack().await, [FILL_EVENT]);
+
+    backtest.fill(CLOSE_EVENT, "close-1", Side::Sell);
+
+    assert_eq!(backtest.next_ack().await, [CLOSE_EVENT]);
+    let cancelled = backtest.adapter.cancelled_orders();
+    assert_eq!(cancelled.len(), 2, "{cancelled:?}");
 
     backtest.engine.shutdown().await;
 }
