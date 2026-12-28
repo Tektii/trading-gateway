@@ -187,6 +187,23 @@ impl SubscriptionFilter {
         }
     }
 
+    /// Whether the strategy asked for this platform's order events.
+    ///
+    /// One subscription to them, on any instrument, asks for all of them. So does
+    /// having no subscription for the platform at all.
+    #[must_use]
+    pub fn wants_order_events(&self, platform: TradingPlatform) -> bool {
+        let mut subscribed = self
+            .subscriptions
+            .get(&platform)
+            .into_iter()
+            .flat_map(HashMap::values)
+            .chain(self.platform_wildcards.get(&platform))
+            .peekable();
+        subscribed.peek().is_none()
+            || subscribed.any(|events| events.matches_event(EventKind::OrderUpdate))
+    }
+
     #[inline]
     fn matches_candle(
         &self,
@@ -862,6 +879,31 @@ mod tests {
             },
             TradingPlatform::BinanceSpotLive
         ));
+    }
+
+    #[test]
+    fn order_events_are_wanted_unless_the_platform_subscribed_only_to_others() {
+        let wants = |platform, instrument, events| {
+            SubscriptionFilter::new(&[test_subscription(platform, instrument, events)])
+                .wants_order_events(TradingPlatform::Tektii)
+        };
+
+        assert!(wants(TradingPlatform::Tektii, "AAPL", vec!["order_update"]));
+        assert!(wants(TradingPlatform::Tektii, "*", vec!["*"]));
+        assert!(!wants(
+            TradingPlatform::Tektii,
+            "AAPL",
+            vec!["candle_1m", "trade_update"]
+        ));
+        assert!(!wants(TradingPlatform::Tektii, "*", vec!["candle_*"]));
+
+        // Nothing subscribed for this platform, so nothing to hold back by.
+        assert!(wants(
+            TradingPlatform::AlpacaPaper,
+            "AAPL",
+            vec!["candle_1m"]
+        ));
+        assert!(SubscriptionFilter::new(&[]).wants_order_events(TradingPlatform::Tektii));
     }
 
     #[test]

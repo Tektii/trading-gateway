@@ -352,6 +352,11 @@ impl AckBridge for TektiiAckBridge {
     }
 
     async fn immediate_ack(&self, event_ids: Vec<String>) {
+        self.state
+            .write()
+            .await
+            .queue
+            .retain(|event| !event_ids.contains(&event.id));
         for id in event_ids {
             self.immediate_ack(id);
         }
@@ -559,6 +564,21 @@ mod tests {
             vec!["evt-0".to_string(), "evt-1".to_string()]
         );
         assert_eq!(bridge.pending_count().await, 0);
+    }
+
+    /// An event held back from the strategy was registered when it arrived. Left
+    /// in the queue it would stay there for the rest of the run.
+    #[tokio::test]
+    async fn acknowledging_a_held_back_event_stops_tracking_it() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bridge = TektiiAckBridge::new(tx, CancellationToken::new());
+        bridge.register_pending("held-back".to_string()).await;
+        bridge.register_pending("delivered".to_string()).await;
+
+        AckBridge::immediate_ack(&bridge, acked(&["held-back"])).await;
+
+        assert_eq!(rx.recv().await.expect("ACK"), acked(&["held-back"]));
+        assert_eq!(bridge.pending_count().await, 1);
     }
 
     #[tokio::test]

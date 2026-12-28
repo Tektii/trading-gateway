@@ -64,7 +64,8 @@ struct SharedProvider {
     /// Whether the provider already filters events at the source
     /// ([`WebSocketProvider::filters_events_upstream`]). Captured at register
     /// time to avoid re-locking the provider on every event in the broadcast
-    /// loop. When `true`, the registry skips its own subscription filter.
+    /// loop. When `true`, the registry skips its own subscription filter for
+    /// everything but order events.
     filters_events_upstream: bool,
 }
 
@@ -796,9 +797,15 @@ impl ProviderRegistry {
                                 // resolves SUBSCRIPTIONS at startup against its
                                 // instrument catalog) bypass the registry's filter —
                                 // re-filtering with weaker pattern semantics is the
-                                // class of bug this guards against.
-                                let should_broadcast = filters_events_upstream
-                                    || subscription_filter.matches(&event, platform);
+                                // class of bug this guards against. Order events are
+                                // the exception: the gateway needs them to place exits,
+                                // so they may arrive when the strategy asked for none.
+                                let should_broadcast = if filters_events_upstream {
+                                    !matches!(event, WsMessage::Order { .. })
+                                        || subscription_filter.wants_order_events(platform)
+                                } else {
+                                    subscription_filter.matches(&event, platform)
+                                };
                                 let delivered = if should_broadcast {
                                     let strategies = connected_strategies_clone.read().await;
                                     let mut any_delivered = false;
@@ -822,36 +829,37 @@ impl ProviderRegistry {
                                     }
                                     any_delivered
                                 } else {
-                                    // Registry filter declined to broadcast. Treat the
-                                    // event as delivered so the engine cannot deadlock
-                                    // waiting on an event the registry deliberately
-                                    // dropped (deadlock avoidance). Moot for
-                                    // tektii backtest mode (filters upstream); live and
-                                    // other providers rely on this branch.
                                     debug!(
                                         platform = %platform,
                                         "Event filtered out by subscription"
                                     );
-                                    true
+                                    false
                                 };
 
-                                // Only mark the engine event sent once it was actually
-                                // handed to at least one strategy connection (or the
-                                // registry filter declined it). Only `sent = true`
-                                // events are releasable by a strategy ACK — a strategy
-                                // cannot legitimately ack an event it never received,
-                                // so a lost delivery stays pending-undelivered and the
-                                // engine's own ACK timeout surfaces the loss loudly
-                                // (one timed-out window; later events still release by
-                                // their own ids).
+                                // The strategy will never acknowledge an event it was
+                                // not sent, so the gateway does, now that the event has
+                                // been routed and any exits it calls for are placed.
+                                //
+                                // Otherwise only mark the engine event sent once it was
+                                // actually handed to at least one strategy connection.
+                                // Only `sent = true` events are releasable by a strategy
+                                // ACK — a strategy cannot legitimately ack an event it
+                                // never received, so a lost delivery stays
+                                // pending-undelivered and the engine's own ACK timeout
+                                // surfaces the loss loudly (one timed-out window; later
+                                // events still release by their own ids).
                                 if let Some(id) = engine_event_id {
-                                    if delivered {
+                                    if delivered || !should_broadcast {
                                         let bridge_opt = {
                                             let guard = tektii_ack_bridge.read().await;
                                             guard.clone()
                                         };
                                         if let Some(bridge) = bridge_opt {
-                                            bridge.mark_sent(vec![id]).await;
+                                            if delivered {
+                                                bridge.mark_sent(vec![id]).await;
+                                            } else {
+                                                bridge.immediate_ack(vec![id]).await;
+                                            }
                                         }
                                     } else {
                                         warn!(

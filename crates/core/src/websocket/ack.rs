@@ -304,6 +304,6 @@ pub trait AckBridge: Send + Sync {
     /// (phase 2: post `send_to`). Unknown event_ids are silently ignored.
     async fn mark_sent(&self, event_ids: Vec<String>);
 
-    /// Immediately acknowledge events (bypass pending tracking).
+    /// Acknowledge events that no strategy will be sent, registered or not.
     async fn immediate_ack(&self, event_ids: Vec<String>);
 }

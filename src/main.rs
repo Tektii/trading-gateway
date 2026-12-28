@@ -837,7 +837,8 @@ async fn connect_tektii(
     // No SubscriptionFilter is built here: the engine validates `SUBSCRIPTIONS`
     // at startup against its instrument catalog and only emits events for the
     // resolved set. The provider declares `filters_events_upstream() = true`
-    // so the registry rebroadcasts every event the engine sends.
+    // so the registry rebroadcasts every event the engine sends, apart from
+    // order events the strategy did not subscribe to.
     let provider = Box::new(TektiiWebSocketProvider::new(
         ws_url,
         event_router,

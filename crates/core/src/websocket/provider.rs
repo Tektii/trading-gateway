@@ -307,6 +307,10 @@ pub trait WebSocketProvider: Send + Sync {
     /// every event the provider yields — re-filtering at the gateway with
     /// weaker pattern semantics is exactly where silent drops creep in.
     ///
+    /// Order events are the exception. The gateway needs them to place exits, so
+    /// the provider may yield them unasked, and the registry holds them back from
+    /// a strategy that did not subscribe to them.
+    ///
     /// Default `false`: live brokers may push unsolicited events (account
     /// updates, exchange status, etc.); the gateway filter gates which of
     /// those reach strategies. Opt-in unsafe — any new provider that doesn't
