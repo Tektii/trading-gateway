@@ -125,7 +125,7 @@ pub struct EventRouter {
     fills_routed: AtomicU64,
 
     /// Count of critical notifications (e.g., `PositionUnprotected`) that could not
-    /// be delivered because no strategy was connected to receive them.
+    /// be delivered because no strategy was connected, or none had room for them.
     critical_notifications_dropped: AtomicU64,
 
     /// Guard to prevent concurrent reconciliation runs.
@@ -364,7 +364,8 @@ impl EventRouter {
             OrderEventType::OrderFilled | OrderEventType::OrderRejected
         ) && let Some(adapter) = self.adapter.get()
         {
-            self.cancel_oco_siblings(order, adapter.as_ref()).await;
+            self.cancel_oco_siblings(event, order, adapter.as_ref())
+                .await;
         }
 
         // The order may have closed a position that a limit close is waiting on.
@@ -801,7 +802,7 @@ impl EventRouter {
             error!(
                 order_id,
                 symbol,
-                "CRITICAL: PositionUnprotected notification dropped — no WebSocket receivers connected. Strategy may not know position is unprotected."
+                "CRITICAL: PositionUnprotected notification dropped — it reached no strategy. Strategy may not know position is unprotected."
             );
         }
     }
@@ -847,8 +848,14 @@ impl EventRouter {
     /// If two orders fill simultaneously (race condition at the provider), both
     /// fill events arrive and both attempt to cancel the other. The second fill
     /// is detected via `record_oco_fill` and triggers an `OcoDoubleExit` alert
-    /// to connected strategies so they can take corrective action.
-    async fn cancel_oco_siblings(&self, filled_order: &Order, adapter: &dyn TradingAdapter) {
+    /// to connected strategies so they can take corrective action. A rejection
+    /// exits nothing, so it never counts as one of the two fills.
+    async fn cancel_oco_siblings(
+        &self,
+        event: OrderEventType,
+        filled_order: &Order,
+        adapter: &dyn TradingAdapter,
+    ) {
         // Fall back to StateManager lookup — provider WebSocket events may not
         // populate oco_group_id on the order itself.
         let group_id = filled_order
@@ -860,13 +867,20 @@ impl EventRouter {
             return;
         };
 
-        if let Some(previous_fill) = self.state_manager.record_oco_fill(
-            &group_id,
-            &filled_order.id,
-            filled_order.filled_quantity,
-            &filled_order.symbol,
-            filled_order.side,
-        ) {
+        // Some providers route every order event here twice.
+        if !self.state_manager.end_oco_order(&filled_order.id) {
+            return;
+        }
+
+        if event == OrderEventType::OrderFilled
+            && let Some(previous_fill) = self.state_manager.record_oco_fill(
+                &group_id,
+                &filled_order.id,
+                filled_order.filled_quantity,
+                &filled_order.symbol,
+                filled_order.side,
+            )
+        {
             let total_exit_qty = previous_fill.first_filled_qty + filled_order.filled_quantity;
 
             error!(
@@ -979,7 +993,7 @@ impl EventRouter {
             error!(
                 oco_group = %oco_group_id,
                 symbol = %second_fill.symbol,
-                "CRITICAL: OcoDoubleExit notification dropped — no WebSocket receivers connected"
+                "CRITICAL: OcoDoubleExit notification dropped — it reached no strategy"
             );
         }
     }
@@ -1152,6 +1166,9 @@ impl EventRouter {
         // steps below give up when the broker does not answer.
         limit_close::cancel_orphans_in_background(adapter);
 
+        // An exit that fails below raises its own alert, so only these are repeated.
+        let failed_before = self.exit_handler.get_failed_entries();
+
         let order_ids = self.state_manager.get_all_order_ids();
         let order_count = order_ids.len();
         info!(
@@ -1282,7 +1299,13 @@ impl EventRouter {
         self.sync_state_from_provider(open_orders, positions);
 
         // Re-broadcast PositionUnprotected — these may have been dropped during the disconnect.
-        let failed_entries = self.exit_handler.get_failed_entries();
+        let mut failed_entries = self.exit_handler.get_failed_entries();
+        failed_entries.retain(|failed| {
+            failed_before.iter().any(|before| {
+                before.primary_order_id == failed.primary_order_id
+                    && before.order_type == failed.order_type
+            })
+        });
         if !failed_entries.is_empty() {
             info!(
                 failed_count = failed_entries.len(),
@@ -1291,11 +1314,11 @@ impl EventRouter {
             );
             self.rebroadcast_unprotected_positions(&failed_entries)
                 .await;
-
-            // Clear failed entries after rebroadcast to prevent unbounded accumulation.
-            let cleared = self.exit_handler.clear_failed_entries();
-            debug!(cleared, "Cleared failed exit entries after rebroadcast");
         }
+
+        // Clear failed entries after rebroadcast to prevent unbounded accumulation.
+        let cleared = self.exit_handler.clear_failed_entries();
+        debug!(cleared, "Cleared failed exit entries after rebroadcast");
 
         // Broadcast Connected AFTER all reconciliation events and successful sync.
         info!(
@@ -1371,7 +1394,7 @@ impl EventRouter {
                 error!(
                     order_id = %primary_order_id,
                     symbol = %symbol,
-                    "CRITICAL: PositionUnprotected re-broadcast dropped — no WebSocket receivers connected."
+                    "CRITICAL: PositionUnprotected re-broadcast dropped — it reached no strategy."
                 );
             }
         }

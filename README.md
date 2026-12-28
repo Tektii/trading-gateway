@@ -637,7 +637,7 @@ curl http://localhost:8080/metrics
 |--------|------|--------|-------------|
 | `gateway_ws_connections_active` | Gauge | — | Current number of connected strategy clients |
 | `gateway_ws_slow_consumer_disconnects` | Counter | — | Clients disconnected for not consuming messages fast enough |
-| `gateway_critical_notifications_dropped_total` | Counter | `platform` | Critical notifications (e.g. PositionUnprotected) dropped because no clients were connected |
+| `gateway_critical_notifications_dropped_total` | Counter | `platform` | Critical notifications (e.g. PositionUnprotected) that reached no client: none was connected, or its message buffer was full |
 
 ### Broker Connection Metrics
 

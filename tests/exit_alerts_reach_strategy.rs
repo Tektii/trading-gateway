@@ -51,8 +51,15 @@ fn accepted(id: &str) -> GatewayResult<OrderHandle> {
 
 /// A broker that accepts the entry and then fails every attempt to place an exit.
 async fn gateway_failing_exits(error: fn() -> GatewayError) -> TestGateway {
+    gateway_failing_exits_with(error, |adapter| adapter).await
+}
+
+async fn gateway_failing_exits_with(
+    error: fn() -> GatewayError,
+    customise: fn(MockTradingAdapter) -> MockTradingAdapter,
+) -> TestGateway {
     let adapter = (0..20).fold(
-        MockTradingAdapter::new(PLATFORM)
+        customise(MockTradingAdapter::new(PLATFORM))
             .with_bracket_strategy(BracketStrategy::PendingSlTp)
             .with_submit_order_response(accepted(PARENT)),
         |adapter, _| adapter.with_submit_order_response(Err(error())),
@@ -110,7 +117,8 @@ async fn router(gw: &TestGateway) -> Arc<EventRouter> {
 #[derive(Default)]
 struct Received {
     alerts: Vec<(WsErrorCode, serde_json::Value)>,
-    fills: Vec<String>,
+    /// Ids of the orders whose events arrived.
+    orders: Vec<String>,
 }
 
 async fn receive(client: &mut StrategyClient) -> Received {
@@ -122,7 +130,7 @@ async fn receive(client: &mut StrategyClient) -> Received {
             WsMessage::Error { code, details, .. } => received
                 .alerts
                 .push((code, details.expect("alert carries details"))),
-            WsMessage::Order { order, .. } => received.fills.push(order.id),
+            WsMessage::Order { order, .. } => received.orders.push(order.id),
             other => panic!("unexpected message {other:?}"),
         }
     }
@@ -139,7 +147,7 @@ async fn failed_exit_alerts_the_strategy_once_and_repeats_after_a_broker_reconne
         inject_fill(&gw, filled(PARENT));
 
         let received = receive(&mut client).await;
-        assert_eq!(received.fills, [PARENT]);
+        assert_eq!(received.orders, [PARENT]);
         assert_eq!(received.alerts.len(), 1, "{:?}", received.alerts);
         let (code, details) = &received.alerts[0];
         assert_eq!(*code, WsErrorCode::PositionUnprotected);
@@ -150,7 +158,7 @@ async fn failed_exit_alerts_the_strategy_once_and_repeats_after_a_broker_reconne
         router.reconcile_after_reconnect().await;
 
         let repeated = receive(&mut client).await;
-        assert!(repeated.fills.is_empty());
+        assert!(repeated.orders.is_empty());
         assert_eq!(repeated.alerts.len(), 1, "{:?}", repeated.alerts);
         let (code, details) = &repeated.alerts[0];
         assert_eq!(*code, WsErrorCode::PositionUnprotected);
@@ -169,13 +177,13 @@ async fn failed_exit_on_the_submit_path_alerts_the_strategy_once() {
     let mut client = StrategyClient::connect(&gw).await;
     inject_fill(&gw, filled(PARENT));
     let early = receive(&mut client).await;
-    assert_eq!(early.fills, [PARENT]);
+    assert_eq!(early.orders, [PARENT]);
     assert!(early.alerts.is_empty(), "{:?}", early.alerts);
 
     submit_entry_with_exits(&gw).await;
 
     let received = receive(&mut client).await;
-    assert!(received.fills.is_empty());
+    assert!(received.orders.is_empty());
     assert_eq!(received.alerts.len(), 1, "{:?}", received.alerts);
     let (code, details) = &received.alerts[0];
     assert_eq!(*code, WsErrorCode::PositionUnprotected);
@@ -201,7 +209,7 @@ async fn oco_double_exit_alerts_the_strategy_once() {
     }
 
     let received = receive(&mut client).await;
-    assert_eq!(received.fills, ["stop", "target"]);
+    assert_eq!(received.orders, ["stop", "target"]);
     assert_eq!(received.alerts.len(), 1, "{:?}", received.alerts);
     let (code, details) = &received.alerts[0];
     assert_eq!(*code, WsErrorCode::OcoDoubleExit);
@@ -220,4 +228,73 @@ async fn alert_with_no_strategy_connected_counts_as_dropped() {
         .await;
 
     assert_eq!(router.critical_notifications_dropped(), 1);
+}
+
+/// A rejected leg exited nothing, so only one leg closed the position. The other
+/// leg is still cancelled when the rejection comes first.
+#[tokio::test]
+async fn rejected_oco_leg_is_not_a_double_exit() {
+    for rejected_first in [false, true] {
+        let adapter = Arc::new(MockTradingAdapter::new(PLATFORM));
+        let gw = spawn_test_gateway_with_exit_management(Arc::clone(&adapter)).await;
+        let mut client = StrategyClient::connect(&gw).await;
+        let router = router(&gw).await;
+        router.state_manager().add_to_oco_group("stop", "group-1");
+        router.state_manager().add_to_oco_group("target", "group-1");
+
+        let fill = WsMessage::Order {
+            event: OrderEventType::OrderFilled,
+            order: filled("stop"),
+            parent_order_id: None,
+            timestamp: Utc::now(),
+        };
+        let rejection = WsMessage::Order {
+            event: OrderEventType::OrderRejected,
+            order: Order {
+                status: OrderStatus::Rejected,
+                filled_quantity: dec!(0),
+                ..filled("target")
+            },
+            parent_order_id: None,
+            timestamp: Utc::now(),
+        };
+        let (events, first, second) = if rejected_first {
+            ([rejection, fill], "target", "stop")
+        } else {
+            ([fill, rejection], "stop", "target")
+        };
+        for event in events {
+            gw.inject_event(event);
+        }
+
+        let received = receive(&mut client).await;
+        assert_eq!(received.orders, [first, second]);
+        assert!(received.alerts.is_empty(), "{:?}", received.alerts);
+        assert_eq!(adapter.cancelled_orders(), [second]);
+    }
+}
+
+/// The reconnect repeats earlier alerts, not one it has just raised itself.
+#[tokio::test]
+async fn exit_refused_while_reconciling_alerts_the_strategy_once() {
+    let gw =
+        gateway_failing_exits_with(refused, |adapter| adapter.with_order(filled(PARENT))).await;
+    let mut client = StrategyClient::connect(&gw).await;
+    submit_entry_with_exits(&gw).await;
+    let router = router(&gw).await;
+    router.state_manager().upsert_order(&Order {
+        status: OrderStatus::Open,
+        filled_quantity: dec!(0),
+        remaining_quantity: dec!(1),
+        ..filled(PARENT)
+    });
+
+    router.reconcile_after_reconnect().await;
+
+    let received = receive(&mut client).await;
+    assert_eq!(received.alerts.len(), 1, "{:?}", received.alerts);
+    let (code, details) = &received.alerts[0];
+    assert_eq!(*code, WsErrorCode::PositionUnprotected);
+    assert_eq!(details["order_id"], PARENT);
+    assert_eq!(details["failed_exits"].as_array().map(Vec::len), Some(2));
 }

@@ -31,7 +31,7 @@
 //! ```
 
 use crate::models::{Order, OrderStatus, Position, PositionSide, Side};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use rust_decimal::Decimal;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -86,6 +86,8 @@ pub struct StateManager {
     oco_groups: DashMap<String, HashSet<String>>,
     /// Tracks first exit fill per OCO group for double-exit detection.
     oco_fills: DashMap<String, OcoFillRecord>,
+    /// Orders of an OCO group that filled or were rejected.
+    ended_oco_orders: DashSet<String>,
     /// How much of each order's filled total is already counted into a position.
     counted_fills: DashMap<String, Decimal>,
     /// Ended orders still in `counted_fills`, oldest first.
@@ -105,6 +107,7 @@ impl StateManager {
             position_by_symbol: DashMap::new(),
             oco_groups: DashMap::new(),
             oco_fills: DashMap::new(),
+            ended_oco_orders: DashSet::new(),
             counted_fills: DashMap::new(),
             ended_orders: Mutex::new(VecDeque::new()),
             filled_positions: DashMap::new(),
@@ -123,6 +126,7 @@ impl StateManager {
         self.position_by_symbol.clear();
         self.oco_groups.clear();
         self.oco_fills.clear();
+        self.ended_oco_orders.clear();
         self.filled_positions.clear();
 
         for order in orders {
@@ -403,7 +407,7 @@ impl StateManager {
 
     /// Get all sibling order IDs in an OCO group, excluding a specific order.
     ///
-    /// Returns the IDs of all other orders in the same OCO group.
+    /// Returns the IDs of all other orders in the same OCO group that have not ended.
     /// Used when an order fills to find siblings that need cancellation.
     #[must_use]
     pub fn get_oco_siblings(&self, group_id: &str, exclude_order_id: &str) -> Vec<String> {
@@ -412,7 +416,7 @@ impl StateManager {
             .map(|orders| {
                 orders
                     .iter()
-                    .filter(|id| *id != exclude_order_id)
+                    .filter(|id| *id != exclude_order_id && !self.ended_oco_orders.contains(*id))
                     .cloned()
                     .collect()
             })
@@ -440,6 +444,13 @@ impl StateManager {
         self.orders
             .get(order_id)
             .is_some_and(|r| r.oco_group_id.is_some())
+    }
+
+    /// Note that an order of an OCO group filled or was rejected.
+    ///
+    /// Returns `false` if that was already known: the same event can arrive twice.
+    pub fn end_oco_order(&self, order_id: &str) -> bool {
+        self.ended_oco_orders.insert(order_id.to_string())
     }
 
     /// Record an OCO fill for double-exit detection.
