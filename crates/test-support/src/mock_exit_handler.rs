@@ -104,6 +104,7 @@ impl ExitHandling for MockExitHandler {
     async fn cancel_for_position_close(
         &self,
         _symbol: &str,
+        _position_id: Option<&str>,
         _adapter: &dyn TradingAdapter,
     ) -> Vec<String> {
         vec![]

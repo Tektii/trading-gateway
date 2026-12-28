@@ -33,7 +33,12 @@
 use crate::models::{Order, OrderStatus, Position, PositionSide, Side};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Mutex, PoisonError};
+
+/// How many ended orders keep their counted fill, so that a repeated fill event is
+/// not counted again. More than the fills that can wait to be counted.
+const ENDED_ORDERS_KEPT: usize = 1024;
 
 /// Minimal order data for internal cache operations (exit tracking, OCO grouping).
 #[derive(Debug, Clone)]
@@ -65,6 +70,13 @@ pub struct OcoFillRecord {
     pub side: Side,
 }
 
+/// A position as its fills add up.
+struct FilledPosition {
+    symbol: String,
+    /// Negative when short.
+    size: Decimal,
+}
+
 /// Cache for Exit Handler and adapter operations. Provider is always source of truth.
 pub struct StateManager {
     orders: DashMap<String, CachedOrder>,
@@ -74,6 +86,14 @@ pub struct StateManager {
     oco_groups: DashMap<String, HashSet<String>>,
     /// Tracks first exit fill per OCO group for double-exit detection.
     oco_fills: DashMap<String, OcoFillRecord>,
+    /// How much of each order's filled total is already counted into a position.
+    counted_fills: DashMap<String, Decimal>,
+    /// Ended orders still in `counted_fills`, oldest first.
+    ended_orders: Mutex<VecDeque<String>>,
+    /// Open positions by id, as their fills add up. Kept apart from `positions`,
+    /// where the provider's own report may already include a fill that is still to
+    /// be counted.
+    filled_positions: DashMap<String, FilledPosition>,
 }
 
 impl StateManager {
@@ -85,6 +105,9 @@ impl StateManager {
             position_by_symbol: DashMap::new(),
             oco_groups: DashMap::new(),
             oco_fills: DashMap::new(),
+            counted_fills: DashMap::new(),
+            ended_orders: Mutex::new(VecDeque::new()),
+            filled_positions: DashMap::new(),
         }
     }
 
@@ -100,12 +123,97 @@ impl StateManager {
         self.position_by_symbol.clear();
         self.oco_groups.clear();
         self.oco_fills.clear();
+        self.filled_positions.clear();
 
         for order in orders {
             self.upsert_order(&order);
+            // The provider's positions already include these fills.
+            self.counted_fills.insert(order.id, order.filled_quantity);
         }
         for position in positions {
             self.upsert_position(&position);
+            let size = match position.side {
+                PositionSide::Long => position.quantity,
+                PositionSide::Short => -position.quantity,
+            };
+            let symbol = position.symbol;
+            self.filled_positions
+                .insert(position.id, FilledPosition { symbol, size });
+        }
+    }
+
+    /// Count an order's fill, returning the part not counted before.
+    ///
+    /// Providers report the order's running filled total, not the size of each fill.
+    pub fn count_fill(&self, order: &Order) -> Decimal {
+        let mut counted = self.counted_fills.entry(order.id.clone()).or_default();
+        let new = (order.filled_quantity - *counted).max(Decimal::ZERO);
+        *counted += new;
+        new
+    }
+
+    /// The id of the position a fill changed, for a fill that names none.
+    ///
+    /// That is the only position tracked for the symbol or, of several, the only one
+    /// on the side the fill closes. `None` when more than one fits: a wrong guess
+    /// would cancel exits that are still needed.
+    #[must_use]
+    pub fn position_of_unnamed_fill(&self, order: &Order) -> Option<String> {
+        let tracked: Vec<(String, Decimal)> = self
+            .filled_positions
+            .iter()
+            .filter(|position| position.symbol == order.symbol)
+            .map(|position| (position.key().clone(), position.size))
+            .collect();
+        match tracked.as_slice() {
+            [] => Some(format!("{}_position", order.symbol)),
+            [(id, _)] => Some(id.clone()),
+            _ => {
+                let mut closable = tracked
+                    .into_iter()
+                    .filter(|(_, size)| size.is_sign_negative() == (order.side == Side::Buy));
+                let (id, _) = closable.next()?;
+                closable.next().is_none().then_some(id)
+            }
+        }
+    }
+
+    /// Add a signed fill to a position, returning its signed size before and after.
+    pub fn add_to_filled_position(
+        &self,
+        position_id: &str,
+        symbol: &str,
+        change: Decimal,
+    ) -> (Decimal, Decimal) {
+        let before = self
+            .filled_positions
+            .get(position_id)
+            .map_or(Decimal::ZERO, |position| position.size);
+        let after = before + change;
+        if after.is_zero() {
+            self.filled_positions.remove(position_id);
+        } else {
+            let position = FilledPosition {
+                symbol: symbol.to_string(),
+                size: after,
+            };
+            self.filled_positions
+                .insert(position_id.to_string(), position);
+        }
+        (before, after)
+    }
+
+    /// Forget an ended order's counted fill once enough others have ended after it.
+    fn retire_counted_fill(&self, order_id: &str) {
+        let mut ended = self
+            .ended_orders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ended.push_back(order_id.to_string());
+        if ended.len() > ENDED_ORDERS_KEPT
+            && let Some(oldest) = ended.pop_front()
+        {
+            self.counted_fills.remove(&oldest);
         }
     }
 
@@ -173,6 +281,8 @@ impl StateManager {
     /// Remove order (cancelled, filled, expired).
     #[must_use]
     pub fn remove_order(&self, order_id: &str) -> bool {
+        self.retire_counted_fill(order_id);
+
         if let Some((_, order)) = self.orders.remove(order_id) {
             if let Some(ref group_id) = order.oco_group_id
                 && let Some(mut orders) = self.oco_groups.get_mut(group_id)
@@ -541,6 +651,42 @@ mod tests {
                 .map(|e| e.value().clone()),
             Some("pos-2".to_string())
         );
+    }
+
+    #[test]
+    fn test_sync_from_provider_counts_fills_its_positions_include() {
+        let state = StateManager::new();
+        let mut order = create_test_order("order-1", "AAPL", Side::Buy, dec!(3));
+        order.filled_quantity = dec!(1);
+        assert_eq!(state.count_fill(&order), dec!(1));
+
+        // One more filled while disconnected, and is part of the synced position.
+        order.filled_quantity = dec!(2);
+        let position = create_test_position("pos-1", "AAPL", PositionSide::Short, dec!(2));
+        state.sync_from_provider(vec![order.clone()], vec![position]);
+
+        order.filled_quantity = dec!(3);
+        assert_eq!(state.count_fill(&order), dec!(1));
+        assert_eq!(
+            state.add_to_filled_position("pos-1", "AAPL", dec!(1)),
+            (dec!(-2), dec!(-1))
+        );
+    }
+
+    #[test]
+    fn test_counted_fill_outlives_its_order_for_a_while() {
+        let state = StateManager::new();
+        let mut order = create_test_order("order-1", "AAPL", Side::Buy, dec!(1));
+        order.filled_quantity = dec!(1);
+        let _ = state.remove_order("order-1");
+        assert_eq!(state.count_fill(&order), dec!(1));
+        assert_eq!(state.count_fill(&order), dec!(0));
+
+        for i in 0..ENDED_ORDERS_KEPT {
+            let _ = state.remove_order(&format!("later-{i}"));
+        }
+
+        assert!(state.counted_fills.is_empty());
     }
 
     #[test]

@@ -314,6 +314,10 @@ impl ProviderCapabilities for MockTradingAdapter {
         self.bracket_strategy
     }
 
+    fn fills_name_positions(&self) -> bool {
+        self.platform == TradingPlatform::Tektii
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             supported_asset_classes: vec![],

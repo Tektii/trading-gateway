@@ -534,6 +534,9 @@ impl ExitHandler {
         };
 
         self.update_last_attempted_fill_qty(placeholder_id, &filled_qty);
+        // Before anything can defer the placement: the leg protects this position
+        // either way.
+        self.record_position_id(placeholder_id, position_id);
 
         let qty_to_place = match self.calculate_exit_quantity(
             placeholder_id,
@@ -555,8 +558,6 @@ impl ExitHandler {
                 "Circuit breaker open".to_string(),
             );
         }
-
-        self.record_position_id(placeholder_id, position_id);
 
         let order_request = Self::build_exit_order_request(
             &entry,

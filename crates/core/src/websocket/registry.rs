@@ -33,7 +33,7 @@ use crate::subscription::filter::SubscriptionFilter;
 use crate::websocket::ack::AckBridge;
 use crate::websocket::connection::WsConnectionManager;
 use crate::websocket::error::WebSocketError;
-use crate::websocket::messages::{InternalTradingEvent, OrderEventType, WsMessage};
+use crate::websocket::messages::{InternalTradingEvent, OrderContext, OrderEventType, WsMessage};
 use crate::websocket::provider::{EventStream, ProviderEvent, WebSocketProvider};
 use crate::websocket::reconnection::ReconnectionHandler;
 use crate::websocket::staleness::StalenessTracker;
@@ -558,27 +558,12 @@ impl ProviderRegistry {
                                     continue;
                                 };
 
-                                let position_qty = internal_event.context
-                                    .as_ref()
-                                    .and_then(|ctx| ctx.position_qty)
-                                    .unwrap_or_else(|| {
-                                        let last_fill_qty = internal_event.context
-                                            .as_ref()
-                                            .and_then(|ctx| ctx.last_fill_qty);
-                                        Self::calculate_position_qty_from_fill(&router, &order, last_fill_qty)
-                                    });
-
-                                debug!(
-                                    symbol = %order.symbol,
-                                    position_qty = %position_qty,
-                                    platform = ?internal_event.platform,
-                                    has_provider_qty = internal_event.context.as_ref().and_then(|c| c.position_qty).is_some(),
-                                    "Synthesizing position from fill"
-                                );
-
-                                router
-                                    .synthesize_position_from_fill(&order, position_qty)
-                                    .await;
+                                Self::apply_fill_to_position(
+                                    &router,
+                                    &order,
+                                    internal_event.context.as_ref(),
+                                )
+                                .await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                                 warn!(
@@ -597,6 +582,42 @@ impl ProviderRegistry {
         });
     }
 
+    /// Work out what a fill did to its position, and pass that on.
+    async fn apply_fill_to_position(
+        router: &Arc<EventRouter>,
+        order: &Order,
+        context: Option<&OrderContext>,
+    ) {
+        let new_fill = router.state_manager().count_fill(order);
+
+        if router.fills_name_positions() {
+            router
+                .synthesize_named_position_from_fill(order, new_fill)
+                .await;
+            return;
+        }
+
+        let provider_qty = context.and_then(|ctx| ctx.position_qty);
+        let position_qty = provider_qty.unwrap_or_else(|| {
+            let fill_delta = context
+                .and_then(|ctx| ctx.last_fill_qty)
+                .unwrap_or(new_fill);
+            Self::calculate_position_qty_from_fill(router, order, fill_delta)
+        });
+
+        debug!(
+            symbol = %order.symbol,
+            position_qty = %position_qty,
+            platform = ?router.platform(),
+            has_provider_qty = provider_qty.is_some(),
+            "Synthesizing position from fill"
+        );
+
+        router
+            .synthesize_position_from_fill(order, position_qty)
+            .await;
+    }
+
     /// Calculate `position_qty` from `StateManager` and fill delta when provider
     /// doesn't supply it (e.g., Binance execution reports).
     ///
@@ -606,7 +627,7 @@ impl ProviderRegistry {
     fn calculate_position_qty_from_fill(
         router: &Arc<EventRouter>,
         order: &Order,
-        last_fill_qty: Option<Decimal>,
+        fill_delta: Decimal,
     ) -> Decimal {
         let previous_qty = router
             .state_manager()
@@ -618,8 +639,6 @@ impl ProviderRegistry {
                     p.quantity
                 }
             });
-
-        let fill_delta = last_fill_qty.unwrap_or(order.filled_quantity);
 
         match order.side {
             Side::Buy => previous_qty + fill_delta,

@@ -47,6 +47,17 @@ pub trait ProviderCapabilities: Send + Sync {
     /// Determine bracket strategy for an order.
     fn bracket_strategy(&self, order: &OrderRequest) -> BracketStrategy;
 
+    /// Whether fills name the position they changed, by the id that position is
+    /// reported under.
+    ///
+    /// The gateway then tracks each position on its own, so closing one leaves the
+    /// exits of another in the same symbol alone. A fill may still arrive without a
+    /// position id, and is matched to the position tracked for its symbol. Otherwise
+    /// the gateway tracks one net position per symbol.
+    fn fills_name_positions(&self) -> bool {
+        false
+    }
+
     /// Get full capabilities object.
     fn capabilities(&self) -> Capabilities;
 }
