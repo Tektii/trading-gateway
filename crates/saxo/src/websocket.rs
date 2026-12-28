@@ -15,7 +15,7 @@ use reqwest::header::AUTHORIZATION;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
@@ -27,11 +27,14 @@ use super::http::SaxoHttpClient;
 use super::instruments::SaxoInstrumentMap;
 use super::streaming::parse_frame;
 use super::types::{
+    SaxoClientResponse, SaxoNetPositionSubscriptionArguments, SaxoNetPositionSubscriptionRequest,
     SaxoOrder, SaxoPortfolioSubscriptionArguments, SaxoPortfolioSubscriptionRequest,
     SaxoSubscriptionArguments, SaxoSubscriptionRequest, SaxoSubscriptionResponse,
 };
 use crate::adapter::SaxoAdapter;
 use crate::credentials::SaxoCredentials;
+use tektii_gateway_core::adapter::TradingAdapter;
+use tektii_gateway_core::limit_close;
 use tektii_gateway_core::models::{Account, Order, Quote, TradingPlatform};
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{
@@ -54,6 +57,12 @@ const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 1200;
 
 const BALANCE_REFERENCE_ID: &str = "balance_account";
 const ORDER_REFERENCE_ID: &str = "orders_account";
+const NET_POSITION_REFERENCE_ID: &str = "net_positions";
+
+/// Pause between two checks of the limit closes. A check takes up to 5 seconds
+/// and 9 requests with one limit close waiting, 3 more for each other one, and
+/// Saxo allows 120 requests a minute.
+const LIMIT_CLOSE_CHECK_PAUSE: Duration = Duration::from_secs(5);
 
 /// Margin utilisation threshold for warning (80%).
 const MARGIN_WARNING_THRESHOLD: f64 = 80.0;
@@ -156,6 +165,8 @@ pub struct SaxoWebSocketProvider {
     ws_url: String,
     account_key: String,
     stored_config: Arc<RwLock<Option<ProviderConfig>>>,
+    /// Set to have limit closes checked whenever a position changes.
+    adapter: Option<Arc<dyn TradingAdapter>>,
 }
 
 impl SaxoWebSocketProvider {
@@ -186,7 +197,15 @@ impl SaxoWebSocketProvider {
             ws_url,
             account_key: credentials.account_key.clone(),
             stored_config: Arc::new(RwLock::new(None)),
+            adapter: None,
         })
+    }
+
+    /// Cancel limit closes through `adapter` once their position has gone.
+    #[must_use]
+    pub fn with_adapter(mut self, adapter: Arc<dyn TradingAdapter>) -> Self {
+        self.adapter = Some(adapter);
+        self
     }
 
     async fn create_price_subscription(
@@ -356,6 +375,54 @@ impl SaxoWebSocketProvider {
         Ok(())
     }
 
+    /// Subscribe to net positions, without their prices: an update then means
+    /// that a position changed, whatever changed it.
+    async fn subscribe_net_positions(&self, context_id: &str) -> Result<(), SaxoError> {
+        // Unlike the other subscriptions, Saxo requires the client key here.
+        let client: SaxoClientResponse = self.http_client.get("/port/v1/clients/me").await?;
+        let request = SaxoNetPositionSubscriptionRequest {
+            arguments: SaxoNetPositionSubscriptionArguments {
+                client_key: client.client_key,
+                field_groups: vec!["NetPositionBase".to_string()],
+            },
+            context_id: context_id.to_string(),
+            reference_id: NET_POSITION_REFERENCE_ID.to_string(),
+            refresh_rate: 1000,
+        };
+
+        let _: serde_json::Value = self
+            .http_client
+            .post("/port/v1/netpositions/subscriptions", &request)
+            .await
+            .map_err(|e| SaxoError::SubscriptionFailed {
+                reference_id: NET_POSITION_REFERENCE_ID.to_string(),
+                message: e.to_string(),
+            })?;
+
+        debug!("Saxo net position subscription created");
+        Ok(())
+    }
+
+    /// Check the limit closes now, and again whenever `positions_changed`.
+    async fn watch_limit_closes(&self, context_id: &str, positions_changed: Arc<Notify>) {
+        let Some(adapter) = self.adapter.clone() else {
+            return;
+        };
+        if let Err(e) = self.subscribe_net_positions(context_id).await {
+            error!(
+                error = %e,
+                "Failed to create Saxo net position subscription — a limit close may stay live after its position closed"
+            );
+        }
+        // A position may have closed before the subscription began.
+        positions_changed.notify_one();
+        tokio::spawn(run_limit_close_checks(
+            adapter,
+            positions_changed,
+            self.cancel_token.clone(),
+        ));
+    }
+
     async fn create_initial_subscriptions(&self, symbols: &[String], context_id: &str) {
         for symbol in symbols {
             if let Err(e) = self.subscribe_symbol(symbol, context_id).await {
@@ -467,6 +534,10 @@ impl WebSocketProvider for SaxoWebSocketProvider {
         self.create_initial_subscriptions(&config.symbols, &context_id)
             .await;
 
+        let positions_changed = Arc::new(Notify::new());
+        self.watch_limit_closes(&context_id, Arc::clone(&positions_changed))
+            .await;
+
         let (ws_write, ws_read) = ws_stream.split();
 
         let reader_cancel = self.cancel_token.clone();
@@ -487,6 +558,7 @@ impl WebSocketProvider for SaxoWebSocketProvider {
                     cancel_token: reader_cancel,
                     heartbeat_timeout: HEARTBEAT_TIMEOUT,
                     instrument_map: reader_instrument_map,
+                    positions_changed,
                 },
             )
             .await;
@@ -593,6 +665,26 @@ impl WebSocketProvider for SaxoWebSocketProvider {
     }
 }
 
+/// Look for limit closes that outlived their position each time one changes.
+///
+/// One check at a time, with a pause between: changes meanwhile lead to one more
+/// after it, so that an order filling in many parts does not use up Saxo's
+/// request limit.
+async fn run_limit_close_checks(
+    adapter: Arc<dyn TradingAdapter>,
+    positions_changed: Arc<Notify>,
+    cancel_token: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            () = cancel_token.cancelled() => return,
+            () = positions_changed.notified() => {}
+        }
+        limit_close::cancel_orphans(adapter.as_ref()).await;
+        tokio::time::sleep(LIMIT_CLOSE_CHECK_PAUSE).await;
+    }
+}
+
 struct FrameReaderContext {
     snapshot_store: Arc<SnapshotStore>,
     subscriptions: Arc<Mutex<HashMap<String, SubscriptionEntry>>>,
@@ -601,6 +693,7 @@ struct FrameReaderContext {
     cancel_token: CancellationToken,
     heartbeat_timeout: Duration,
     instrument_map: Arc<RwLock<Option<SaxoInstrumentMap>>>,
+    positions_changed: Arc<Notify>,
 }
 
 async fn run_frame_reader(
@@ -630,6 +723,10 @@ async fn run_frame_reader(
                         match parse_frame(&data) {
                             Ok(messages) => {
                                 for message in messages {
+                                    if message.reference_id == NET_POSITION_REFERENCE_ID {
+                                        ctx.positions_changed.notify_one();
+                                        continue;
+                                    }
                                     process_message(
                                         &message,
                                         &ctx.snapshot_store,
@@ -1266,6 +1363,9 @@ fn snapshot_to_quote(snapshot: &serde_json::Value, symbol: &str) -> Option<Quote
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tektii_gateway_core::models::{OrderStatus, Position, Side};
+    use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
+    use tektii_gateway_test_support::models::{test_order, test_position};
 
     #[test]
     fn reference_id_generation() {
@@ -1455,5 +1555,49 @@ mod tests {
             "Status": "Working"
         });
         assert!(translate_order_from_snapshot(&snapshot, &map).is_none());
+    }
+
+    /// Saxo allows 120 requests a minute, which the strategy needs a share of.
+    #[tokio::test(start_paused = true)]
+    async fn limit_close_checks_leave_room_when_positions_keep_changing() {
+        let waiting = Order {
+            client_order_id: Some(limit_close::new_client_order_id()),
+            symbol: "EURUSD".to_string(),
+            side: Side::Sell,
+            status: OrderStatus::Open,
+            ..test_order()
+        };
+        let held = Position {
+            symbol: "EURUSD".to_string(),
+            quantity: waiting.remaining_quantity,
+            ..test_position()
+        };
+        let adapter = Arc::new(
+            MockTradingAdapter::new(TradingPlatform::SaxoSim)
+                .with_limit_close()
+                .with_order(waiting)
+                .with_position(held),
+        );
+        let positions_changed = Arc::new(Notify::new());
+        let cancel_token = CancellationToken::new();
+        tokio::spawn(run_limit_close_checks(
+            Arc::clone(&adapter) as Arc<dyn TradingAdapter>,
+            Arc::clone(&positions_changed),
+            cancel_token.clone(),
+        ));
+
+        for _ in 0..60 {
+            positions_changed.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        cancel_token.cancel();
+
+        assert!(adapter.cancelled_orders().is_empty());
+        // Each look lists the orders, the positions, and reads the one order.
+        let requests = adapter.order_listings() * 3;
+        assert!(
+            (1..90).contains(&requests),
+            "{requests} requests in a minute"
+        );
     }
 }

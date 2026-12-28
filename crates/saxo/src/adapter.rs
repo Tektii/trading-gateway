@@ -16,7 +16,7 @@ use super::types::{
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, instrument, warn};
@@ -27,6 +27,7 @@ use tektii_gateway_core::circuit_breaker::{
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{ExitHandler, ExitHandlerConfig};
+use tektii_gateway_core::limit_close;
 use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::websocket::messages::WsMessage;
 
@@ -37,8 +38,8 @@ use tektii_gateway_core::adapter::{BracketLinks, ProviderCapabilities, TradingAd
 use tektii_gateway_core::models::{
     Account, Bar, BarParams, CancelOrderResult, Capabilities, ClosePositionRequest,
     ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order, OrderHandle, OrderQueryParams,
-    OrderStatus, Position, PositionSide, Quote, Side, Timeframe, Trade, TradeQueryParams,
-    TradingPlatform,
+    OrderRequest, OrderStatus, Position, PositionSide, Quote, Side, Timeframe, Trade,
+    TradeQueryParams, TradingPlatform,
 };
 
 /// Maximum length for Saxo `ExternalReference` field.
@@ -73,6 +74,9 @@ pub struct SaxoAdapter {
     precheck_enabled: bool,
     /// Entry↔leg links read off Saxo's `RelatedOpenOrders`.
     bracket_links: BracketLinks,
+    /// Limit closes whose submit failed without Saxo saying whether it placed
+    /// them. Repeating the same close looks for the earlier order first.
+    unresolved_limit_closes: Mutex<Vec<OrderRequest>>,
 }
 
 impl SaxoAdapter {
@@ -148,6 +152,7 @@ impl SaxoAdapter {
             circuit_breaker,
             precheck_enabled,
             bracket_links: BracketLinks::new(),
+            unresolved_limit_closes: Mutex::new(Vec::new()),
         })
     }
 
@@ -290,14 +295,21 @@ impl SaxoAdapter {
         status: &str,
     ) -> GatewayResult<tektii_gateway_core::models::OrderStatus> {
         match status {
-            "Working" => Ok(tektii_gateway_core::models::OrderStatus::Open),
+            "Working" | "WorkingLockedChangePending" | "WorkingLockedCancelPending" => {
+                Ok(tektii_gateway_core::models::OrderStatus::Open)
+            }
             "Filled" | "FinalFill" => Ok(tektii_gateway_core::models::OrderStatus::Filled),
             "Cancelled" | "Canceled" => Ok(tektii_gateway_core::models::OrderStatus::Cancelled),
             "Rejected" => Ok(tektii_gateway_core::models::OrderStatus::Rejected),
             "Expired" => Ok(tektii_gateway_core::models::OrderStatus::Expired),
-            "LockedPlacementPending" | "Placed" | "NotWorking" => {
-                Ok(tektii_gateway_core::models::OrderStatus::Pending)
-            }
+            // `Unknown` is a status Saxo documents, for an order it still lists.
+            "LockedPlacementPending"
+            | "Placed"
+            | "NotWorking"
+            | "NotWorkingLockedChangePending"
+            | "NotWorkingLockedCancelPending"
+            | "Parked"
+            | "Unknown" => Ok(tektii_gateway_core::models::OrderStatus::Pending),
             "PartiallyFilled" => Ok(tektii_gateway_core::models::OrderStatus::PartiallyFilled),
             other => Err(GatewayError::InvalidValue {
                 field: "status".to_string(),
@@ -367,6 +379,11 @@ impl SaxoAdapter {
             .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
 
         let now = chrono::Utc::now();
+        let created_at = saxo_order
+            .order_time
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map_or(now, |t| t.with_timezone(&chrono::Utc));
 
         Ok(Order {
             id: saxo_order.order_id.clone(),
@@ -397,7 +414,7 @@ impl SaxoAdapter {
             display_quantity: None,
             oco_group_id: None,
             correlation_id: None,
-            created_at: now,
+            created_at,
             updated_at: now,
         })
     }
@@ -422,10 +439,7 @@ impl SaxoAdapter {
     }
 
     fn record_bracket_legs(&self, order: &SaxoOrder) {
-        let Some(related_open) = order.related_open_orders.as_ref() else {
-            return;
-        };
-        for rel in related_open {
+        for rel in order.open_legs() {
             self.bracket_links
                 .record(rel.order_id.clone(), &order.order_id);
         }
@@ -453,21 +467,19 @@ impl SaxoAdapter {
             }
         }
 
-        if let Some(ref related_open) = order.related_open_orders {
-            for rel in related_open {
-                match rel.order_type.as_str() {
-                    "StopIfTraded" | "Stop" => {
-                        stop_loss = rel
-                            .price
-                            .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
-                    }
-                    "Limit" => {
-                        take_profit = rel
-                            .price
-                            .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
-                    }
-                    _ => {}
+        for rel in order.open_legs() {
+            match rel.order_type.as_str() {
+                "StopIfTraded" | "Stop" => {
+                    stop_loss = rel
+                        .price
+                        .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
                 }
+                "Limit" => {
+                    take_profit = rel
+                        .price
+                        .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
+                }
+                _ => {}
             }
         }
 
@@ -644,6 +656,89 @@ impl SaxoAdapter {
         })
     }
 
+    /// Close a position, or part of it, with a limit order that waits at Saxo.
+    async fn close_at_limit(
+        &self,
+        position_id: &str,
+        quantity: Option<Decimal>,
+        limit_price: Decimal,
+    ) -> GatewayResult<OrderHandle> {
+        let mut order = limit_close::order_for(self, position_id, quantity, limit_price).await?;
+        if let Some(earlier) = self.unresolved_try_of(&order) {
+            let same_order = OrderQueryParams {
+                client_order_id: earlier.client_order_id.clone(),
+                ..OrderQueryParams::default()
+            };
+            if let Some(placed) = self.get_orders(&same_order).await?.pop() {
+                self.forget_unresolved(&earlier);
+                return Ok(OrderHandle {
+                    id: placed.id,
+                    client_order_id: placed.client_order_id,
+                    correlation_id: None,
+                    status: placed.status,
+                });
+            }
+            // It may still be on its way. Saxo refuses an identical order for 15
+            // seconds, so send that one and not the same close under a new id.
+            order = earlier;
+        }
+
+        let result = self.submit_order(&order).await;
+        match result {
+            Ok(handle) => {
+                self.forget_unresolved(&order);
+                Ok(handle)
+            }
+            Err(
+                mut error @ (GatewayError::ProviderError { .. }
+                | GatewayError::ProviderUnavailable { .. }),
+            ) => {
+                self.forget_unresolved(&order);
+                Self::name_order(&mut error, &order);
+                self.unresolved_limit_closes().push(order);
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn unresolved_limit_closes(&self) -> MutexGuard<'_, Vec<OrderRequest>> {
+        self.unresolved_limit_closes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget_unresolved(&self, order: &OrderRequest) {
+        self.unresolved_limit_closes()
+            .retain(|kept| kept.client_order_id != order.client_order_id);
+    }
+
+    /// The unresolved limit close that `order` repeats, if there is one.
+    ///
+    /// The caller of a limit close cannot name its client order id, so a retry
+    /// arrives under a new one and has to be matched on everything else.
+    fn unresolved_try_of(&self, order: &OrderRequest) -> Option<OrderRequest> {
+        let repeats = |earlier: &&OrderRequest| {
+            let same_id = OrderRequest {
+                client_order_id: earlier.client_order_id.clone(),
+                ..order.clone()
+            };
+            same_id == **earlier
+        };
+        self.unresolved_limit_closes().iter().find(repeats).cloned()
+    }
+
+    /// Add the client order id, which the caller has never seen, to an error
+    /// that leaves the order's outcome unknown.
+    fn name_order(error: &mut GatewayError, order: &OrderRequest) {
+        if let GatewayError::ProviderError { message, .. }
+        | GatewayError::ProviderUnavailable { message } = error
+            && let Some(id) = &order.client_order_id
+        {
+            message.push_str(&format!(" (client_order_id {id})"));
+        }
+    }
+
     fn build_order_request(
         &self,
         request: &tektii_gateway_core::models::OrderRequest,
@@ -790,6 +885,14 @@ impl TradingAdapter for SaxoAdapter {
 
     fn provider_name(&self) -> &'static str {
         "saxo"
+    }
+
+    fn supports_limit_close(&self) -> bool {
+        true
+    }
+
+    fn position_settle_delay(&self) -> Duration {
+        Duration::from_secs(1)
     }
 
     fn parent_order_id_for(&self, order_id: &str, status: OrderStatus) -> Option<String> {
@@ -1122,7 +1225,11 @@ impl TradingAdapter for SaxoAdapter {
         position_id: &str,
         request: &ClosePositionRequest,
     ) -> GatewayResult<OrderHandle> {
-        request.require_market_close("saxo")?;
+        if let Some(limit_price) = request.close_limit_price("saxo")? {
+            return self
+                .close_at_limit(position_id, request.quantity, limit_price)
+                .await;
+        }
         self.check_circuit_breaker().await?;
 
         let position = self.get_position(position_id).await?;

@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -51,6 +52,8 @@ pub struct MockTradingAdapter {
     limit_close: bool,
     market_waits: bool,
     first_order_listing_empty: Mutex<bool>,
+    /// How many times orders were listed.
+    order_listings: AtomicUsize,
 }
 
 impl MockTradingAdapter {
@@ -82,6 +85,7 @@ impl MockTradingAdapter {
             limit_close: false,
             market_waits: false,
             first_order_listing_empty: Mutex::new(false),
+            order_listings: AtomicUsize::new(0),
         }
     }
 
@@ -281,6 +285,12 @@ impl MockTradingAdapter {
         self
     }
 
+    /// How many times orders were listed.
+    #[must_use]
+    pub fn order_listings(&self) -> usize {
+        self.order_listings.load(Ordering::Relaxed)
+    }
+
     /// Get all order requests that were passed to `submit_order()`.
     pub fn submitted_orders(&self) -> Vec<OrderRequest> {
         self.submitted_orders.lock().expect("lock").clone()
@@ -406,6 +416,7 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
+        self.order_listings.fetch_add(1, Ordering::Relaxed);
         if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
             return Err(err);
         }

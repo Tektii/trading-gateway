@@ -139,11 +139,18 @@ pub fn cancel_orphans_after_placing(adapter: &Arc<dyn TradingAdapter>) {
 fn spawn_cancel_orphans(adapter: &Arc<dyn TradingAdapter>, just_placed: bool) {
     if adapter.supports_limit_close() {
         let adapter = Arc::clone(adapter);
-        tokio::spawn(async move { cancel_orphans(adapter.as_ref(), just_placed).await });
+        tokio::spawn(async move { look_for_orphans(adapter.as_ref(), just_placed).await });
     }
 }
 
-async fn cancel_orphans(adapter: &dyn TradingAdapter, just_placed: bool) {
+/// As [`cancel_orphans_in_background`], but returns once every look is done, for
+/// a provider that must not start another meanwhile.
+pub async fn cancel_orphans(adapter: &dyn TradingAdapter) {
+    look_for_orphans(adapter, false).await;
+}
+
+async fn look_for_orphans(adapter: &dyn TradingAdapter, just_placed: bool) {
+    tokio::time::sleep(adapter.position_settle_delay()).await;
     let mut last_error = None;
     for delay in LOOK_DELAYS {
         tokio::time::sleep(delay).await;
@@ -202,10 +209,12 @@ async fn cancel_if_orphaned(
 ) -> GatewayResult<()> {
     // Read after the positions: a fill of this order in between would otherwise
     // make it look too large for what is left.
-    let order = adapter.get_order(order_id).await?;
-    if order.status.is_terminal() {
-        return Ok(());
-    }
+    let order = match adapter.get_order(order_id).await {
+        Ok(order) if !order.status.is_terminal() => order,
+        // Saxo no longer lists an order once it has ended.
+        Ok(_) | Err(GatewayError::OrderNotFound { .. }) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     // A listed position that the order names is the only one it can close.
     let named = order
         .position_id
@@ -227,6 +236,7 @@ async fn cancel_if_orphaned(
         // Refused because it filled, or another look cancelled it, is not a failure.
         return match adapter.get_order(order_id).await {
             Ok(order) if order.status.is_terminal() => Ok(()),
+            Err(GatewayError::OrderNotFound { .. }) => Ok(()),
             _ => Err(e),
         };
     }

@@ -127,6 +127,24 @@ pub struct SaxoOrder {
     /// Average fill price.
     #[serde(default)]
     pub average_fill_price: Option<f64>,
+    /// When the order was placed (UTC, RFC 3339).
+    #[serde(default)]
+    pub order_time: Option<String>,
+    /// How the order relates to those in `related_open_orders`.
+    #[serde(default)]
+    pub order_relation: Option<String>,
+}
+
+impl SaxoOrder {
+    /// The working exits of this order, if it is an entry.
+    ///
+    /// An exit has related orders too: the other exit, which it cancels.
+    pub fn open_legs(&self) -> &[SaxoRelatedOpenOrder] {
+        match self.order_relation.as_deref() {
+            Some("Oco" | "IfDoneSlave" | "IfDoneSlaveOco") => &[],
+            _ => self.related_open_orders.as_deref().unwrap_or_default(),
+        }
+    }
 }
 
 /// Duration (time-in-force) on a Saxo order.
@@ -157,13 +175,12 @@ pub struct SaxoRelatedOrder {
 pub struct SaxoRelatedOpenOrder {
     /// Order ID of the related open order.
     pub order_id: String,
-    /// Order type.
+    /// Order type. Saxo documents this as `OpenOrderType`.
+    #[serde(alias = "OpenOrderType")]
     pub order_type: String,
-    /// Trigger price.
-    #[serde(default)]
+    /// Trigger price. Saxo documents this as `OrderPrice`.
+    #[serde(default, alias = "OrderPrice")]
     pub price: Option<f64>,
-    /// Current status.
-    pub status: String,
 }
 
 /// Request body for `POST /trade/v2/orders`.
@@ -519,6 +536,30 @@ pub struct SaxoPortfolioSubscriptionRequest {
 pub struct SaxoPortfolioSubscriptionArguments {
     /// Saxo account key to subscribe to.
     pub account_key: String,
+}
+
+/// Request body for `POST /port/v1/netpositions/subscriptions`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoNetPositionSubscriptionRequest {
+    /// Client-scoped arguments.
+    pub arguments: SaxoNetPositionSubscriptionArguments,
+    /// Context ID linking this subscription to a WebSocket connection.
+    pub context_id: String,
+    /// Unique reference ID for this subscription.
+    pub reference_id: String,
+    /// Minimum milliseconds between updates.
+    pub refresh_rate: u32,
+}
+
+/// Arguments for a net position subscription.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoNetPositionSubscriptionArguments {
+    /// Saxo client key to subscribe to.
+    pub client_key: String,
+    /// Which parts of each net position to send.
+    pub field_groups: Vec<String>,
 }
 
 /// Request body for creating a price subscription via

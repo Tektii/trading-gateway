@@ -93,21 +93,6 @@ impl ClosePositionRequest {
             )),
         }
     }
-
-    /// Refuse anything but a market close, for a provider with no limit close.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::close_limit_price`], and refuses `LIMIT` as unsupported.
-    pub fn require_market_close(&self, provider: &str) -> Result<(), GatewayError> {
-        match self.close_limit_price(provider)? {
-            None => Ok(()),
-            Some(_) => Err(GatewayError::unsupported(
-                "close_position at a limit price",
-                provider,
-            )),
-        }
-    }
 }
 
 /// Request to move a position's resting stop-loss or take-profit.

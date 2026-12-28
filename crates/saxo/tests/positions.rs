@@ -5,7 +5,7 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
-use tektii_gateway_core::models::{ClosePositionRequest, OrderStatus, OrderType, PositionSide};
+use tektii_gateway_core::models::{OrderStatus, PositionSide};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 
 #[tokio::test]
@@ -184,29 +184,4 @@ async fn close_position_success() {
         .unwrap();
     assert_eq!(handle.id, "CLOSE-1");
     assert_eq!(handle.status, OrderStatus::Filled);
-}
-
-/// Until this provider can rest a limit close, asking for one is an error. It
-/// must not fall through to a market close.
-#[tokio::test]
-async fn closing_at_a_limit_is_refused_and_sends_nothing() {
-    let (server, base_url) = start_mock_server().await;
-    let adapter = test_adapter(&server, &base_url).await;
-
-    let request = ClosePositionRequest {
-        order_type: Some(OrderType::Limit),
-        limit_price: Some(dec!(1.2)),
-        quantity: None,
-    };
-    let err = adapter.close_position("POS-1", &request).await.unwrap_err();
-
-    assert!(
-        matches!(err, GatewayError::UnsupportedOperation { .. }),
-        "got: {err:?}"
-    );
-    let requests = server.received_requests().await.unwrap();
-    assert!(
-        requests.iter().all(|r| r.method.as_str() != "POST"),
-        "an order was sent"
-    );
 }

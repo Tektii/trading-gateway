@@ -44,12 +44,21 @@ impl MockWsServer {
         mpsc::UnboundedSender<String>,
         mpsc::UnboundedReceiver<String>,
     ) {
+        Self::start_sending().await
+    }
+
+    /// As [`Self::start`], pushing any kind of message: `Vec<u8>` for binary.
+    pub async fn start_sending<M: Into<Message> + Send + 'static>() -> (
+        Self,
+        mpsc::UnboundedSender<M>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind mock WS server");
         let addr = listener.local_addr().expect("failed to get local addr");
 
-        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<String>();
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<M>();
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<String>();
 
         let task = tokio::spawn(async move {
@@ -66,7 +75,7 @@ impl MockWsServer {
 
             let write_task = tokio::spawn(async move {
                 while let Some(msg) = outgoing_rx.recv().await {
-                    if sink.send(Message::Text(msg.into())).await.is_err() {
+                    if sink.send(msg.into()).await.is_err() {
                         break;
                     }
                 }

@@ -186,6 +186,16 @@ impl From<SaxoError> for GatewayError {
 /// Helper to create a `GatewayError` from a `SaxoError` reference for circuit breaker recording.
 impl SaxoError {
     pub(crate) fn to_gateway_error_ref(err: &Self) -> GatewayError {
+        // Saxo answered: a refusal is not an outage.
+        if matches!(
+            err,
+            Self::RateLimited { .. } | Self::ApiError { status: ..500, .. }
+        ) {
+            return GatewayError::InvalidRequest {
+                message: err.to_string(),
+                field: None,
+            };
+        }
         GatewayError::ProviderError {
             message: err.to_string(),
             provider: Some("saxo".to_string()),
