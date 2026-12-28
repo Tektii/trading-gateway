@@ -219,7 +219,7 @@ async fn slow_strategy_is_closed_with_1013_and_no_gap() {
     use tektii_gateway_core::websocket::messages::WsMessage;
     use tokio_tungstenite::tungstenite::Message;
 
-    // The recorder is process-global: this is the only test in the file to install it.
+    // The recorder is process-global; nextest gives each test its own process.
     let metrics = MetricsHandle::try_init().expect("metrics recorder already installed");
     let (state, addr, _server) = spawn_gateway().await;
     let manager = state.ws_connection_manager();
@@ -258,6 +258,55 @@ async fn slow_strategy_is_closed_with_1013_and_no_gap() {
         }
     };
     assert_eq!(u16::from(close.code), 1013);
+}
+
+/// An alert was reported as delivered once it was queued. If the queue is then
+/// discarded, the operator must still learn that no strategy received it.
+#[tokio::test]
+async fn alert_in_a_discarded_queue_counts_as_dropped() {
+    use futures_util::StreamExt;
+    use tektii_gateway_core::metrics::MetricsHandle;
+    use tektii_gateway_core::websocket::messages::{WsErrorCode, WsMessage};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let metrics = MetricsHandle::try_init().expect("metrics recorder already installed");
+    let (state, addr, _server) = spawn_gateway().await;
+    let manager = state.ws_connection_manager();
+
+    let mut client = ws_connect(addr).await;
+    wait_for_connection_count(manager, 1, TIMEOUT).await;
+
+    // Unconstrained, so the writer cannot run and send the alert before the queue is full.
+    tokio::task::unconstrained(async {
+        let alert = WsMessage::error(WsErrorCode::PositionUnprotected, "exit failed");
+        assert_eq!(manager.broadcast(alert).await, 1);
+        // An ordinary error in the same queue is not a critical alert.
+        let ordinary = WsMessage::error(WsErrorCode::InternalError, "ordinary");
+        assert_eq!(manager.broadcast(ordinary).await, 1);
+        overflow_queue(manager).await;
+    })
+    .await;
+
+    let first = tokio::time::timeout(TIMEOUT, client.next())
+        .await
+        .expect("connection left open");
+    assert!(
+        matches!(first, Some(Ok(Message::Close(Some(_))))),
+        "the alert was not discarded: {first:?}"
+    );
+
+    let output = metrics.render();
+    let dropped: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("gateway_critical_notifications_dropped_total"))
+        .collect();
+    assert_eq!(
+        dropped,
+        [format!(
+            "gateway_critical_notifications_dropped_total{{platform=\"{}\"}} 1",
+            state.platform().header_value()
+        )]
+    );
 }
 
 /// A client that never reads again leaves the writer stuck on a full socket, so

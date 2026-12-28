@@ -24,8 +24,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::api::state::GatewayState;
+use crate::models::TradingPlatform;
 use crate::websocket::connection::{WsConnection, WsConnectionManager};
-use crate::websocket::messages::{DataStalenessEventType, WsMessage};
+use crate::websocket::messages::{DataStalenessEventType, WsErrorCode, WsMessage};
 use crate::websocket::registry::ProviderRegistry;
 
 /// Per-client outbound message buffer capacity.
@@ -35,7 +36,9 @@ use crate::websocket::registry::ProviderRegistry;
 const WS_CLIENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// How long a slow consumer gets to read up to its close frame and answer it.
-/// A strategy that has stopped reading never does, so the socket is dropped then.
+/// The frame waits behind everything already in the socket's buffers, so a
+/// strategy that has stopped reading, or is still too slow to get through them
+/// in time, has its socket dropped without seeing the frame.
 const SLOW_CONSUMER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// WebSocket upgrade handler.
@@ -51,8 +54,17 @@ pub fn ws_handler(
 
     let connection_manager = state.ws_connection_manager().clone();
     let provider_registry = state.provider_registry().clone();
+    let platform = state.platform();
 
-    ws.on_upgrade(move |socket| handle_socket(socket, connection_manager, provider_registry, addr))
+    ws.on_upgrade(move |socket| {
+        handle_socket(
+            socket,
+            connection_manager,
+            provider_registry,
+            platform,
+            addr,
+        )
+    })
 }
 
 /// Handle individual WebSocket connection.
@@ -64,6 +76,7 @@ async fn handle_socket(
     socket: WebSocket,
     connection_manager: Arc<WsConnectionManager>,
     provider_registry: Arc<ProviderRegistry>,
+    platform: TradingPlatform,
     addr: SocketAddr,
 ) {
     let conn_id = Uuid::new_v4();
@@ -125,6 +138,7 @@ async fn handle_socket(
         slow_consumer,
         connection_manager,
         provider_registry,
+        platform,
         addr,
     )
     .await;
@@ -186,6 +200,42 @@ async fn write_messages(
     }
 }
 
+/// Discard what is queued for a slow consumer, reporting each critical alert in it.
+///
+/// Queueing an alert counted as delivering it, so nothing else reports the loss.
+async fn discard_queue(
+    conn_id: Uuid,
+    rx: &mut mpsc::Receiver<(WsMessage, Option<String>)>,
+    platform: TradingPlatform,
+) {
+    rx.close();
+    while let Some((msg, _)) = rx.recv().await {
+        if let WsMessage::Error {
+            code:
+                code @ (WsErrorCode::PositionUnprotected
+                | WsErrorCode::Liquidation
+                | WsErrorCode::OcoDoubleExit),
+            message,
+            details,
+            ..
+        } = msg
+        {
+            metrics::counter!(
+                "gateway_critical_notifications_dropped_total",
+                "platform" => platform.header_value()
+            )
+            .increment(1);
+            error!(
+                connection_id = %conn_id,
+                ?code,
+                message,
+                ?details,
+                "CRITICAL: notification dropped — it was still queued when its slow strategy was disconnected"
+            );
+        }
+    }
+}
+
 /// Handle an established WebSocket connection.
 ///
 /// Manages bidirectional message flow between the strategy and providers.
@@ -198,6 +248,7 @@ async fn handle_connection(
     slow_consumer: CancellationToken,
     connection_manager: Arc<WsConnectionManager>,
     provider_registry: Arc<ProviderRegistry>,
+    platform: TradingPlatform,
     addr: SocketAddr,
 ) {
     debug!(
@@ -213,6 +264,7 @@ async fn handle_connection(
             // What is still queued is discarded: the strategy has a gap either way,
             // and the close frame is what tells it so.
             () = writer_slow_consumer.cancelled() => {
+                discard_queue(conn_id, &mut rx, platform).await;
                 let close_frame = CloseFrame {
                     code: close_code::AGAIN,
                     reason: "Slow consumer".into(),

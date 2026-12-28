@@ -549,7 +549,9 @@ Account event types: `BALANCE_UPDATED`, `MARGIN_WARNING`, `MARGIN_CALL`.
 
 Connection event types: `CONNECTED`, `DISCONNECTING`, `RECONNECTING`, `BROKER_DISCONNECTED`, `BROKER_RECONNECTED`, `BROKER_CONNECTION_FAILED`. May include `broker`, `error`, and `gap_duration_ms` fields.
 
-If a strategy reads too slowly and 1024 messages queue up for it, the gateway drops what is queued and closes the connection with code `1013`. Reconnect, then read orders and positions over REST: events sent in between are not replayed.
+If a strategy reads too slowly and 1024 messages queue up for it, the gateway drops what is queued and closes the connection with code `1013`. A strategy that is still behind 5 seconds later is cut off without a close frame, so treat any unexpected close the same way. Reconnect, then read orders and positions over REST: events sent in between are not replayed.
+
+What is dropped can include an alert such as `POSITION_UNPROTECTED`, and reconnecting does not send it again. The gateway logs an ERROR for each alert it drops from the queue and counts it in `gateway_critical_notifications_dropped_total`.
 
 **Rate limiting:**
 
@@ -639,7 +641,7 @@ curl http://localhost:8080/metrics
 |--------|------|--------|-------------|
 | `gateway_ws_connections_active` | Gauge | — | Current number of connected strategy clients |
 | `gateway_ws_slow_consumer_disconnects` | Counter | — | Clients disconnected for not consuming messages fast enough |
-| `gateway_critical_notifications_dropped_total` | Counter | `platform` | Critical notifications (e.g. PositionUnprotected) that reached no client: none was connected, or its message buffer was full |
+| `gateway_critical_notifications_dropped_total` | Counter | `platform` | Critical notifications (e.g. PositionUnprotected) that reached no client: none was connected, its message buffer was full, or it was disconnected for reading too slowly with the notification still queued |
 
 ### Broker Connection Metrics
 
