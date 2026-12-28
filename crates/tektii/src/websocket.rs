@@ -6,12 +6,15 @@
 //! pending and waits for strategy ACK (engine paces simulation on every emitted
 //! event). Engine messages that don't produce a downstream broadcast (`Error`,
 //! `Pong`) are immediately ACK'd to the engine — registering them would block
-//! simulation time on an event the strategy will never see.
+//! simulation time on an event the strategy will never see. An order event held
+//! back from the strategy is ACK'd by the registry once it has been routed.
 //!
-//! Filtering is upstream-only: the engine validates `SUBSCRIPTIONS` at startup
+//! Filtering is upstream: the engine validates `SUBSCRIPTIONS` at startup
 //! against its instrument catalog and only emits events for the resolved set, so
 //! the gateway forwards every event it receives. `filters_events_upstream()`
-//! returns `true` to tell the `ProviderRegistry` to skip its own filter.
+//! returns `true` to tell the `ProviderRegistry` to skip its own filter. Order
+//! events are the exception: the engine may send them for the gateway to place
+//! exits with, so the registry forwards them only to a strategy that subscribed.
 //!
 //! This provider implements the [`WebSocketProvider`] trait, allowing it to be used
 //! through the same `connect_from_config()` path as live providers (Alpaca, Binance).
@@ -318,6 +321,7 @@ impl WebSocketProvider for TektiiWebSocketProvider {
         // Engine validates `SUBSCRIPTIONS` at startup and only emits events for
         // the resolved instrument/timeframe set; the gateway must forward every
         // event without re-applying its own (weaker-pattern-semantics) filter.
+        // The registry still holds back order events nobody subscribed to.
         true
     }
 }
