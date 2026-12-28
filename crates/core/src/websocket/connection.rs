@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::messages::WsMessage;
@@ -36,6 +37,11 @@ pub struct WsConnection {
 
     /// Monotonic timestamp of when the connection was established
     pub connected_at: Instant,
+
+    /// Cancelled when the outbound queue is full. The socket loop then closes
+    /// the connection. A `WsMessage::Close` could not ask for that, because
+    /// there is no room to queue it.
+    pub slow_consumer: CancellationToken,
 }
 
 impl WsConnection {
@@ -47,6 +53,7 @@ impl WsConnection {
             addr,
             last_activity: Arc::new(RwLock::new(Instant::now())),
             connected_at: Instant::now(),
+            slow_consumer: CancellationToken::new(),
         }
     }
 
@@ -66,19 +73,21 @@ impl WsConnection {
     /// `event_id` (`None` for live providers and gateway-local events).
     ///
     /// Uses `try_send` on the bounded channel. If the channel is full, the
-    /// strategy is too slow to keep up and will be disconnected — returning
-    /// `Err` signals the caller to clean up this connection. This is the
+    /// strategy is too slow to keep up: this cancels `slow_consumer`, which
+    /// disconnects it, and every later send is refused. This is the
     /// industry-standard approach for trading feeds (silent message drops
     /// would leave the strategy trading on a stale world model).
     pub fn send(&self, message: WsMessage, event_id: Option<String>) -> Result<(), String> {
+        if self.slow_consumer.is_cancelled() {
+            return Err(format!(
+                "Connection {} is being disconnected — slow consumer",
+                self.id
+            ));
+        }
         match self.sender.try_send((message, event_id)) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                metrics::counter!("gateway_ws_slow_consumer_disconnects").increment(1);
-                tracing::warn!(
-                    connection_id = %self.id,
-                    "Client channel full — disconnecting slow consumer"
-                );
+                self.slow_consumer.cancel();
                 Err(format!(
                     "Connection {} channel full — slow consumer",
                     self.id
@@ -281,13 +290,7 @@ mod tests {
     /// Create a connection and return its receiver for inspecting sent messages.
     fn test_connection(addr: &str) -> (WsConnection, mpsc::Receiver<(WsMessage, Option<String>)>) {
         let (tx, rx) = mpsc::channel(1024);
-        let conn = WsConnection {
-            id: Uuid::new_v4(),
-            sender: tx,
-            addr: addr.parse().unwrap(),
-            last_activity: Arc::new(tokio::sync::RwLock::new(std::time::Instant::now())),
-            connected_at: Instant::now(),
-        };
+        let conn = WsConnection::new(tx, addr.parse().unwrap());
         (conn, rx)
     }
 
@@ -410,14 +413,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_returns_error_when_channel_full() {
-        let (tx, _rx) = mpsc::channel(2);
-        let conn = WsConnection {
-            id: Uuid::new_v4(),
-            sender: tx,
-            addr: "127.0.0.1:9999".parse().unwrap(),
-            last_activity: Arc::new(RwLock::new(Instant::now())),
-            connected_at: Instant::now(),
-        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let conn = WsConnection::new(tx, "127.0.0.1:9999".parse().unwrap());
 
         assert!(conn.send(WsMessage::ping(), None).is_ok());
         assert!(conn.send(WsMessage::ping(), None).is_ok());
@@ -429,19 +426,17 @@ mod tests {
             result.unwrap_err().contains("slow consumer"),
             "error should indicate slow consumer"
         );
+
+        // Room in the queue again must not let a message in after the gap.
+        rx.recv().await.unwrap();
+        assert!(conn.send(WsMessage::ping(), None).is_err());
     }
 
     #[tokio::test]
     async fn send_returns_error_when_channel_closed() {
         let (tx, rx) = mpsc::channel(2);
         drop(rx);
-        let conn = WsConnection {
-            id: Uuid::new_v4(),
-            sender: tx,
-            addr: "127.0.0.1:9999".parse().unwrap(),
-            last_activity: Arc::new(RwLock::new(Instant::now())),
-            connected_at: Instant::now(),
-        };
+        let conn = WsConnection::new(tx, "127.0.0.1:9999".parse().unwrap());
 
         let result = conn.send(WsMessage::ping(), None);
         assert!(result.is_err());

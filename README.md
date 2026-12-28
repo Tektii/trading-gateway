@@ -549,6 +549,8 @@ Account event types: `BALANCE_UPDATED`, `MARGIN_WARNING`, `MARGIN_CALL`.
 
 Connection event types: `CONNECTED`, `DISCONNECTING`, `RECONNECTING`, `BROKER_DISCONNECTED`, `BROKER_RECONNECTED`, `BROKER_CONNECTION_FAILED`. May include `broker`, `error`, and `gap_duration_ms` fields.
 
+If a strategy reads too slowly and 1024 messages queue up for it, the gateway drops what is queued and closes the connection with code `1013`. Reconnect, then read orders and positions over REST: events sent in between are not replayed.
+
 **Rate limiting:**
 
 ```json
