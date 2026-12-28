@@ -563,7 +563,7 @@ Rate limit event types: `RATE_LIMIT_WARNING`, `RATE_LIMIT_HIT`.
 {"type": "error", "code": "INTERNAL_ERROR", "message": "...", "details": null, "timestamp": "..."}
 ```
 
-Error codes: `INVALID_MESSAGE`, `INTERNAL_ERROR`, `POSITION_UNPROTECTED`, `LIQUIDATION`.
+Error codes: `INVALID_MESSAGE`, `INTERNAL_ERROR`, `POSITION_UNPROTECTED`, `LIQUIDATION`, `OCO_DOUBLE_EXIT`.
 
 ### Client → Server Messages
 

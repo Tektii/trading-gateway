@@ -284,7 +284,8 @@ impl ProviderRegistry {
     ///
     /// When events arrive from this platform, they will be routed through the
     /// `EventRouter` before broadcasting to strategies. The `EventRouter` updates
-    /// `StateManager` and routes fills to `ExitHandler`.
+    /// `StateManager` and routes fills to `ExitHandler`. The router sends its alerts
+    /// to the strategies connected here.
     ///
     /// # Arguments
     ///
@@ -306,6 +307,8 @@ impl ProviderRegistry {
                 "EventRouter adapter already set for platform {platform} — double registration is a bug",
             )));
         }
+
+        router.set_strategy_connections(Arc::clone(&self.connection_manager));
 
         // A position may have closed while the gateway was down.
         limit_close::cancel_orphans_in_background(&adapter);
