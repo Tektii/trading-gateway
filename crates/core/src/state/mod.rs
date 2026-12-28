@@ -70,6 +70,13 @@ pub struct OcoFillRecord {
     pub side: Side,
 }
 
+/// A position as its fills add up.
+struct FilledPosition {
+    symbol: String,
+    /// Negative when short.
+    size: Decimal,
+}
+
 /// Cache for Exit Handler and adapter operations. Provider is always source of truth.
 pub struct StateManager {
     orders: DashMap<String, CachedOrder>,
@@ -83,10 +90,10 @@ pub struct StateManager {
     counted_fills: DashMap<String, Decimal>,
     /// Ended orders still in `counted_fills`, oldest first.
     ended_orders: Mutex<VecDeque<String>>,
-    /// Signed size of each position by its id, as its fills add up. Kept apart from
-    /// `positions`, where the provider's own report may already include a fill that
-    /// is still to be counted.
-    filled_positions: DashMap<String, Decimal>,
+    /// Open positions by id, as their fills add up. Kept apart from `positions`,
+    /// where the provider's own report may already include a fill that is still to
+    /// be counted.
+    filled_positions: DashMap<String, FilledPosition>,
 }
 
 impl StateManager {
@@ -129,7 +136,9 @@ impl StateManager {
                 PositionSide::Long => position.quantity,
                 PositionSide::Short => -position.quantity,
             };
-            self.filled_positions.insert(position.id, size);
+            let symbol = position.symbol;
+            self.filled_positions
+                .insert(position.id, FilledPosition { symbol, size });
         }
     }
 
@@ -143,17 +152,53 @@ impl StateManager {
         new
     }
 
+    /// The id of the position a fill changed, for a fill that names none.
+    ///
+    /// That is the only position tracked for the symbol or, of several, the only one
+    /// on the side the fill closes. `None` when more than one fits: a wrong guess
+    /// would cancel exits that are still needed.
+    #[must_use]
+    pub fn position_of_unnamed_fill(&self, order: &Order) -> Option<String> {
+        let tracked: Vec<(String, Decimal)> = self
+            .filled_positions
+            .iter()
+            .filter(|position| position.symbol == order.symbol)
+            .map(|position| (position.key().clone(), position.size))
+            .collect();
+        match tracked.as_slice() {
+            [] => Some(format!("{}_position", order.symbol)),
+            [(id, _)] => Some(id.clone()),
+            _ => {
+                let mut closable = tracked
+                    .into_iter()
+                    .filter(|(_, size)| size.is_sign_negative() == (order.side == Side::Buy));
+                let (id, _) = closable.next()?;
+                closable.next().is_none().then_some(id)
+            }
+        }
+    }
+
     /// Add a signed fill to a position, returning its signed size before and after.
-    pub fn add_to_filled_position(&self, position_id: &str, change: Decimal) -> (Decimal, Decimal) {
+    pub fn add_to_filled_position(
+        &self,
+        position_id: &str,
+        symbol: &str,
+        change: Decimal,
+    ) -> (Decimal, Decimal) {
         let before = self
             .filled_positions
             .get(position_id)
-            .map_or(Decimal::ZERO, |size| *size);
+            .map_or(Decimal::ZERO, |position| position.size);
         let after = before + change;
         if after.is_zero() {
             self.filled_positions.remove(position_id);
         } else {
-            self.filled_positions.insert(position_id.to_string(), after);
+            let position = FilledPosition {
+                symbol: symbol.to_string(),
+                size: after,
+            };
+            self.filled_positions
+                .insert(position_id.to_string(), position);
         }
         (before, after)
     }
@@ -623,7 +668,7 @@ mod tests {
         order.filled_quantity = dec!(3);
         assert_eq!(state.count_fill(&order), dec!(1));
         assert_eq!(
-            state.add_to_filled_position("pos-1", dec!(1)),
+            state.add_to_filled_position("pos-1", "AAPL", dec!(1)),
             (dec!(-2), dec!(-1))
         );
     }

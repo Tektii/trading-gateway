@@ -277,6 +277,45 @@ async fn a_position_reported_before_its_fill_is_counted_once() {
     assert_eq!(f.adapter.cancelled_orders(), ["stop-1"]);
 }
 
+/// A fill may arrive without a position id. It then belongs to the position tracked
+/// for the symbol, whose size must be right for the next entry too.
+#[tokio::test]
+async fn a_close_that_names_no_position_cancels_the_stop() {
+    let f = Fixture::new(HEDGING, &["entry-1", "stop-1", "entry-2", "stop-2"]).await;
+    for n in ["1", "2"] {
+        f.submit("BUY").await;
+        let entry = filled(&format!("entry-{n}"), Side::Buy, dec!(1), dec!(1));
+        f.fill(on_position("pos", entry)).await;
+        f.report_position("pos", PositionSide::Long, dec!(1)).await;
+
+        let close = filled(&format!("close-{n}"), Side::Sell, dec!(1), dec!(1));
+        f.fill(close).await;
+        f.report_position("pos", PositionSide::Long, dec!(0)).await;
+    }
+
+    assert_eq!(f.adapter.cancelled_orders(), ["stop-1", "stop-2"]);
+}
+
+/// With several positions in the symbol, only an opposite one can be what it closed.
+#[tokio::test]
+async fn an_unnamed_close_never_guesses_between_positions() {
+    let f = Fixture::new(HEDGING, &["entry-1", "stop-1", "entry-2", "stop-2"]).await;
+    for (n, side) in [("1", Side::Buy), ("2", Side::Sell)] {
+        f.submit(if side == Side::Buy { "BUY" } else { "SELL" })
+            .await;
+        let entry = filled(&format!("entry-{n}"), side, dec!(1), dec!(1));
+        f.fill(on_position(&format!("pos-{n}"), entry)).await;
+    }
+    let second_long = filled("entry-3", Side::Buy, dec!(1), dec!(1));
+    f.fill(on_position("pos-3", second_long)).await;
+
+    f.fill(filled("sell", Side::Sell, dec!(1), dec!(1))).await;
+    assert!(f.adapter.cancelled_orders().is_empty(), "two longs");
+
+    f.fill(filled("buy", Side::Buy, dec!(1), dec!(1))).await;
+    assert_eq!(f.adapter.cancelled_orders(), ["stop-2"], "one short");
+}
+
 /// An exit whose order is not placed yet belongs to its entry's position too.
 #[tokio::test]
 async fn closing_one_position_keeps_an_exit_not_yet_placed_for_another() {

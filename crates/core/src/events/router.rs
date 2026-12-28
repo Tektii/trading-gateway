@@ -433,7 +433,8 @@ impl EventRouter {
             .await;
     }
 
-    /// Whether this provider's fills name the position they changed.
+    /// Whether this provider's fills name the position they changed. See
+    /// [`ProviderCapabilities::fills_name_positions`](crate::adapter::ProviderCapabilities::fills_name_positions).
     #[must_use]
     pub fn fills_name_positions(&self) -> bool {
         self.adapter
@@ -441,22 +442,29 @@ impl EventRouter {
             .is_some_and(|adapter| adapter.capabilities().fills_name_positions())
     }
 
-    /// Synthesize and broadcast a position event from a fill of `quantity` that names
-    /// its position. Other positions in the symbol are not affected.
-    pub async fn synthesize_named_position_from_fill(
-        &self,
-        order: &Order,
-        position_id: &str,
-        quantity: Decimal,
-    ) {
+    /// Synthesize and broadcast a position event from a fill of `quantity`, for a
+    /// provider whose fills name positions. Others in the symbol are not affected.
+    pub async fn synthesize_named_position_from_fill(&self, order: &Order, quantity: Decimal) {
+        let Some(position_id) = order
+            .position_id
+            .clone()
+            .or_else(|| self.state_manager.position_of_unnamed_fill(order))
+        else {
+            warn!(
+                order_id = %order.id,
+                symbol = %order.symbol,
+                "Fill names no position and several could match — not counted, exits left live"
+            );
+            return;
+        };
         let change = match order.side {
             Side::Buy => quantity,
             Side::Sell => -quantity,
         };
-        let (previous, current) = self
-            .state_manager
-            .add_to_filled_position(position_id, change);
-        self.synthesize_position(order, position_id.to_string(), previous, current)
+        let (previous, current) =
+            self.state_manager
+                .add_to_filled_position(&position_id, &order.symbol, change);
+        self.synthesize_position(order, position_id, previous, current)
             .await;
     }
 

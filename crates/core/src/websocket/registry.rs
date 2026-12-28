@@ -590,11 +590,9 @@ impl ProviderRegistry {
     ) {
         let new_fill = router.state_manager().count_fill(order);
 
-        if router.fills_name_positions()
-            && let Some(position_id) = order.position_id.as_deref()
-        {
+        if router.fills_name_positions() {
             router
-                .synthesize_named_position_from_fill(order, position_id, new_fill)
+                .synthesize_named_position_from_fill(order, new_fill)
                 .await;
             return;
         }
