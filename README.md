@@ -64,6 +64,7 @@ Explore the interactive API docs at [localhost:8080/swagger-ui](http://localhost
   - [API Documentation](#api-documentation)
   - [REST API Reference](#rest-api-reference)
   - [Exit Management — Stop-Loss, Take-Profit, Trailing Stops](#exit-management--stop-loss-take-profit-trailing-stops)
+    - [After a Restart](#after-a-restart)
   - [WebSocket API — Real-Time Market Data and Order Events](#websocket-api--real-time-market-data-and-order-events)
     - [Connection](#connection)
     - [Subscriptions](#subscriptions-1)
@@ -90,7 +91,7 @@ Every broker speaks a different language. Different REST endpoints, different We
 Trading Gateway sits between your strategy and the broker. You code against one REST + WebSocket protocol. The gateway handles the rest.
 
 - **One protocol, any broker** — A single set of REST endpoints and WebSocket events for all supported brokers and exchanges. Language-agnostic: anything that speaks HTTP and WebSocket can connect — Python, Rust, JavaScript, or curl.
-- **Broker-agnostic exit management** — Stop-loss, take-profit, and trailing stops that work identically on every broker, whether or not the broker natively supports them. State persists across restarts. Automatic reconnection with exponential backoff. Your strategy places the order and moves on.
+- **Broker-agnostic exit management** — Stop-loss, take-profit, and trailing stops that work identically on every broker, whether or not the broker natively supports them. Automatic reconnection with exponential backoff. Your strategy places the order and moves on.
 - **Backtest-to-live with zero code changes** — The [Tektii](https://tektii.com) backtesting engine implements the same protocol. Write your strategy once, backtest it against the engine, then point it at the gateway for live or paper trading. No adapter code, no if-else branches.
 
 ### How Trading Gateway Compares
@@ -107,7 +108,7 @@ Trading Gateway sits between your strategy and the broker. You code against one 
 **This is for you if:**
 - You run algo trading strategies in any language and want a single multi-broker API
 - You want bracket orders and exit management without broker-specific code
-- You need reliable reconnection and state persistence for unattended trading
+- You need automatic reconnection when the broker's stream drops
 
 **This is probably not for you if:**
 - You only trade on one broker and are happy with their native API
@@ -389,7 +390,7 @@ Supported event patterns: `quote`, `trade`, `candle_1m`, `candle_5m`, `candle_1h
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SL_TP_TTL_HOURS` | `24` | How long (hours) the gateway remembers a stop-loss/take-profit exit that is finished: cancelled, or failed with no order live at the broker. Exits waiting for their entry order to fill, or live at the broker, never expire. Checked hourly |
-| `EXIT_STATE_FILE` | `./gateway-exit-state.json` | Path for exit state snapshot (persists across restarts) |
+| `EXIT_STATE_FILE` | `./gateway-exit-state.json` | Where a clean shutdown writes the list of exits the gateway was managing. It is a record for you: the gateway does not restore exits from it — see [After a Restart](#after-a-restart) |
 
 ### Provider Selection
 
@@ -432,7 +433,8 @@ The gateway provides broker-agnostic exit management — stop-loss, take-profit,
 
 1. Place an order with `stop_loss` and/or `take_profit` fields — the gateway registers these as pending exit orders.
 2. When the parent order fills, the gateway detects the fill and places the exit orders with the broker.
-3. If the gateway restarts, exit state is restored from the snapshot file (`EXIT_STATE_FILE`) — no orders are lost.
+
+Exits the gateway manages itself do not survive a restart — see [After a Restart](#after-a-restart).
 
 **Bracket orders:**
 
@@ -455,6 +457,24 @@ The gateway selects the best bracket strategy for each broker (native OCO where 
 **Trailing stops** are also supported — see `trailing_distance` and `trailing_type` in the order request fields.
 
 Configuration: `SL_TP_TTL_HOURS` and `EXIT_STATE_FILE` — see [Configuration](#configuration-environment-variables).
+
+### After a Restart
+
+**The gateway does not restore the exits it was managing.** Exits the broker manages natively are not affected. For the rest, after a restart:
+
+- An entry order that was waiting to fill gets no stop-loss or take-profit when it fills.
+- An exit order already live at the broker stays live, but the gateway no longer cancels it when the position closes or the other exit fills. Left alone, it can fill later and open a position you did not want.
+
+A clean shutdown writes these exits to `EXIT_STATE_FILE`, and the next start logs each one as a warning. A crash or a forced kill writes nothing. Nor does the supplied container with the default path, which is not writable there: set `EXIT_STATE_FILE` to a path on a mounted volume that the container's user can write to.
+
+Before you let a strategy trade again, check your open orders and positions at the broker. The file is a guide, not proof: it has one entry for each stop-loss or take-profit, and an empty `actual_order_ids` means only that the gateway recorded no order for that one. For each entry order (`primary_order_id`):
+
+1. **Not filled** — cancel it and submit it again with its `stop_loss` and `take_profit`.
+2. **Partly filled** — cancel the rest, then treat the filled part as below.
+3. **Filled, position open** — place only the exits that are missing or too small, or close the position. Cancel leftover exits yourself once the position closes or one of them fills.
+4. **Position already closed** — cancel any of its exits still open.
+
+Then delete the file. The gateway never deletes it, so an old one can be reported again on a later start.
 
 ## WebSocket API — Real-Time Market Data and Order Events
 

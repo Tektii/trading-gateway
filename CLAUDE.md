@@ -50,7 +50,7 @@ Rust workspace monorepo. Root binary (`src/main.rs`) wires everything together. 
 - **`ProviderCapabilities` trait** — synchronous queries about what a provider supports (bracket orders, OCO, OTO). Drives `BracketStrategy` selection.
 - **`WebSocketProvider` trait** — broker real-time stream with connect, reconnect with backoff, normalised `WsMessage` events.
 - **`EventRouter`** — per-adapter event routing: normalises broker events, feeds exit management, broadcasts to strategy clients.
-- **`ExitHandlerRegistry`** — SL/TP lifecycle: pending entries, fill detection, TTL cleanup, circuit breakers, state persistence across restarts.
+- **`ExitHandlerRegistry`** — SL/TP lifecycle: pending entries, fill detection, TTL cleanup, circuit breakers. State is in memory only: shutdown writes a snapshot for the operator, and nothing restores it.
 
 ### Port
 
