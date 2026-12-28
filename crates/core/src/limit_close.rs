@@ -150,6 +150,7 @@ pub async fn cancel_orphans(adapter: &dyn TradingAdapter) {
 }
 
 async fn look_for_orphans(adapter: &dyn TradingAdapter, just_placed: bool) {
+    tokio::time::sleep(adapter.position_settle_delay()).await;
     let mut last_error = None;
     for delay in LOOK_DELAYS {
         tokio::time::sleep(delay).await;

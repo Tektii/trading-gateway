@@ -9,6 +9,7 @@ pub use capabilities::{BracketStrategy, ProviderCapabilities};
 pub use registry::AdapterRegistry;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::{RwLock, mpsc};
@@ -96,6 +97,15 @@ pub trait TradingAdapter: Send + Sync {
     /// `false` until it has placed one, and so save those requests.
     fn supports_limit_close(&self) -> bool {
         false
+    }
+
+    /// How long the broker may take to agree with itself after a fill.
+    ///
+    /// A limit close that fills in part shrinks its position too. Where the
+    /// position can show that before the order does, the order would look too
+    /// large for what is left, so the gateway waits this long before it looks.
+    fn position_settle_delay(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// Whether the market stands still until the strategy acknowledges an event.

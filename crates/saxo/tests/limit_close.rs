@@ -14,10 +14,12 @@ use serde_json::{Value, json};
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
 use tektii_gateway_core::limit_close::{
-    cancel_orphans_in_background, is_marker, new_client_order_id,
+    cancel_orphans_after_placing, cancel_orphans_in_background, is_marker, new_client_order_id,
 };
 use tektii_gateway_core::models::TradingPlatform;
-use tektii_gateway_core::models::{ClosePositionRequest, OrderHandle, OrderStatus, OrderType};
+use tektii_gateway_core::models::{
+    ClosePositionRequest, OrderHandle, OrderQueryParams, OrderStatus, OrderType,
+};
 use tektii_gateway_core::websocket::provider::{ProviderConfig, WebSocketProvider};
 use tektii_gateway_saxo::{SaxoAdapter, SaxoCredentials, SaxoWebSocketProvider};
 use tektii_gateway_test_support::websocket::MockWsServer;
@@ -182,6 +184,7 @@ fn exit(id: &str, order_type: &str, other: &str, other_type: &str) -> Value {
         "OrderId": id,
         "OrderType": order_type,
         "BuySell": "Sell",
+        "OrderRelation": "Oco",
         "RelatedOpenOrders": [
             {"OrderId": other, "OpenOrderType": other_type, "OrderPrice": 1.3, "Amount": 100_000.0}
         ],
@@ -198,9 +201,9 @@ async fn broker_now_has(server: &MockServer, positions: Value, orders: Value) {
     }
 }
 
-/// The first order cancelled.
+/// The first order cancelled. Allows for the pause between two checks.
 async fn first_cancelled(server: &MockServer) -> String {
-    for _ in 0..200 {
+    for _ in 0..500 {
         let requests = server.received_requests().await.unwrap();
         if let Some(cancel) = requests.iter().find(|r| r.method.as_str() == "DELETE") {
             return cancel.url.path().rsplit('/').next().unwrap().to_string();
@@ -225,6 +228,76 @@ async fn a_limit_close_whose_position_is_gone_is_cancelled_and_exits_are_not() {
     cancel_orphans_in_background(&adapter);
 
     assert_eq!(first_cancelled(&server).await, "CLOSE-1");
+}
+
+/// Each exit names the other because one cancels the other. Neither is the entry.
+#[tokio::test]
+async fn exits_that_name_each_other_are_not_each_others_entry() {
+    let (server, adapter) = broker_holding(100_000.0).await;
+    let orders = json!([
+        exit("SL-1", "StopIfTraded", "TP-1", "Limit"),
+        exit("TP-1", "Limit", "SL-1", "StopIfTraded"),
+    ]);
+    broker_now_has(&server, holding(100_000.0), orders).await;
+
+    let all = OrderQueryParams::default();
+    for order in adapter.get_orders(&all).await.unwrap() {
+        assert_eq!(order.parent_order_id, None, "{}", order.id);
+        assert_eq!(order.stop_loss, None, "{}", order.id);
+        assert_eq!(order.take_profit, None, "{}", order.id);
+    }
+}
+
+/// Every order Saxo lists is still open. One left out for its status could not
+/// be found again, and so would never be cancelled.
+#[tokio::test]
+async fn a_leftover_limit_close_is_cancelled_whatever_state_saxo_lists_it_in() {
+    for status in [
+        "NotWorking",
+        "WorkingLockedChangePending",
+        "WorkingLockedCancelPending",
+        "NotWorkingLockedChangePending",
+        "NotWorkingLockedCancelPending",
+        "Parked",
+        "Unknown",
+    ] {
+        let (server, adapter) = broker_holding(100_000.0).await;
+        let mut waiting = waiting_close("CLOSE-1", 100_000.0, "2026-12-28T09:00:00Z");
+        waiting["Status"] = json!(status);
+        broker_now_has(&server, json!({"Data": []}), json!([waiting])).await;
+
+        let adapter: Arc<dyn TradingAdapter> = Arc::new(adapter);
+        cancel_orphans_in_background(&adapter);
+
+        assert_eq!(first_cancelled(&server).await, "CLOSE-1", "{status}");
+    }
+}
+
+/// A limit close that fills in part at once shrinks the position too. Saxo may
+/// report that on the position a moment before it does on the order.
+#[tokio::test]
+async fn a_limit_close_that_fills_in_part_at_once_is_not_taken_for_a_leftover() {
+    let (server, adapter) = broker_holding(100_000.0).await;
+    let mut order = waiting_close("CLOSE-1", 100_000.0, "2026-12-28T09:00:00Z");
+    broker_now_has(&server, holding(60_000.0), json!([order])).await;
+
+    let adapter: Arc<dyn TradingAdapter> = Arc::new(adapter);
+    cancel_orphans_after_placing(&adapter);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let requests = server.received_requests().await.unwrap();
+    order["FilledAmount"] = json!(40_000.0);
+    broker_now_has(&server, holding(60_000.0), json!([order])).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    let later = server.received_requests().await.unwrap();
+    assert!(!later.is_empty(), "nothing was checked");
+    assert!(
+        requests
+            .iter()
+            .chain(&later)
+            .all(|r| r.method.as_str() != "DELETE"),
+        "a valid limit close was cancelled"
+    );
 }
 
 /// The oldest has first call on the position, whatever order Saxo lists them in.
@@ -356,4 +429,22 @@ async fn a_retry_whose_earlier_try_is_not_listed_sends_an_identical_order() {
     let sent = orders_sent(&server).await;
     assert_eq!(sent.len(), 3);
     assert!(sent.iter().all(|order| *order == sent[0]), "sent: {sent:?}");
+}
+
+/// Saxo refuses the identical order while it still remembers the first. That is
+/// an answer, not an outage, and must not stop all other trading.
+#[tokio::test]
+async fn a_refused_retry_does_not_open_the_circuit_breaker() {
+    let (server, adapter, _) = close_with_unknown_outcome().await;
+    server.reset().await;
+    mount_json(&server, "GET", POSITIONS, 200, holding(100_000.0)).await;
+    mount_json(&server, "GET", OPEN_ORDERS, 200, json!({"Data": []})).await;
+    let duplicate = json!({"Message": "Duplicate request"});
+    mount_json(&server, "POST", PLACE, 409, duplicate).await;
+
+    for _ in 0..3 {
+        close_40000(&adapter).await.unwrap_err();
+    }
+
+    adapter.get_positions(None).await.unwrap();
 }

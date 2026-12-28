@@ -59,10 +59,10 @@ const BALANCE_REFERENCE_ID: &str = "balance_account";
 const ORDER_REFERENCE_ID: &str = "orders_account";
 const NET_POSITION_REFERENCE_ID: &str = "net_positions";
 
-/// How long to wait after a position changed before comparing it with the limit
-/// closes. A partial fill of a limit close shrinks the position too: read before
-/// Saxo has updated the order, it would look too large for what is left.
-const POSITION_SETTLE_DELAY: Duration = Duration::from_secs(1);
+/// Pause between two checks of the limit closes. A check takes up to 5 seconds
+/// and 9 requests with one limit close waiting, 3 more for each other one, and
+/// Saxo allows 120 requests a minute.
+const LIMIT_CLOSE_CHECK_PAUSE: Duration = Duration::from_secs(5);
 
 /// Margin utilisation threshold for warning (80%).
 const MARGIN_WARNING_THRESHOLD: f64 = 80.0;
@@ -667,8 +667,9 @@ impl WebSocketProvider for SaxoWebSocketProvider {
 
 /// Look for limit closes that outlived their position each time one changes.
 ///
-/// One look at a time: changes during a look lead to one more after it, so that
-/// an order filling in many parts does not use up Saxo's request limit.
+/// One check at a time, with a pause between: changes meanwhile lead to one more
+/// after it, so that an order filling in many parts does not use up Saxo's
+/// request limit.
 async fn run_limit_close_checks(
     adapter: Arc<dyn TradingAdapter>,
     positions_changed: Arc<Notify>,
@@ -679,8 +680,8 @@ async fn run_limit_close_checks(
             () = cancel_token.cancelled() => return,
             () = positions_changed.notified() => {}
         }
-        tokio::time::sleep(POSITION_SETTLE_DELAY).await;
         limit_close::cancel_orphans(adapter.as_ref()).await;
+        tokio::time::sleep(LIMIT_CLOSE_CHECK_PAUSE).await;
     }
 }
 
@@ -1362,6 +1363,9 @@ fn snapshot_to_quote(snapshot: &serde_json::Value, symbol: &str) -> Option<Quote
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tektii_gateway_core::models::{OrderStatus, Position, Side};
+    use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
+    use tektii_gateway_test_support::models::{test_order, test_position};
 
     #[test]
     fn reference_id_generation() {
@@ -1551,5 +1555,49 @@ mod tests {
             "Status": "Working"
         });
         assert!(translate_order_from_snapshot(&snapshot, &map).is_none());
+    }
+
+    /// Saxo allows 120 requests a minute, which the strategy needs a share of.
+    #[tokio::test(start_paused = true)]
+    async fn limit_close_checks_leave_room_when_positions_keep_changing() {
+        let waiting = Order {
+            client_order_id: Some(limit_close::new_client_order_id()),
+            symbol: "EURUSD".to_string(),
+            side: Side::Sell,
+            status: OrderStatus::Open,
+            ..test_order()
+        };
+        let held = Position {
+            symbol: "EURUSD".to_string(),
+            quantity: waiting.remaining_quantity,
+            ..test_position()
+        };
+        let adapter = Arc::new(
+            MockTradingAdapter::new(TradingPlatform::SaxoSim)
+                .with_limit_close()
+                .with_order(waiting)
+                .with_position(held),
+        );
+        let positions_changed = Arc::new(Notify::new());
+        let cancel_token = CancellationToken::new();
+        tokio::spawn(run_limit_close_checks(
+            Arc::clone(&adapter) as Arc<dyn TradingAdapter>,
+            Arc::clone(&positions_changed),
+            cancel_token.clone(),
+        ));
+
+        for _ in 0..60 {
+            positions_changed.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        cancel_token.cancel();
+
+        assert!(adapter.cancelled_orders().is_empty());
+        // Each look lists the orders, the positions, and reads the one order.
+        let requests = adapter.order_listings() * 3;
+        assert!(
+            (1..90).contains(&requests),
+            "{requests} requests in a minute"
+        );
     }
 }

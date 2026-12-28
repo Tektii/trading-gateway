@@ -295,14 +295,21 @@ impl SaxoAdapter {
         status: &str,
     ) -> GatewayResult<tektii_gateway_core::models::OrderStatus> {
         match status {
-            "Working" => Ok(tektii_gateway_core::models::OrderStatus::Open),
+            "Working" | "WorkingLockedChangePending" | "WorkingLockedCancelPending" => {
+                Ok(tektii_gateway_core::models::OrderStatus::Open)
+            }
             "Filled" | "FinalFill" => Ok(tektii_gateway_core::models::OrderStatus::Filled),
             "Cancelled" | "Canceled" => Ok(tektii_gateway_core::models::OrderStatus::Cancelled),
             "Rejected" => Ok(tektii_gateway_core::models::OrderStatus::Rejected),
             "Expired" => Ok(tektii_gateway_core::models::OrderStatus::Expired),
-            "LockedPlacementPending" | "Placed" | "NotWorking" => {
-                Ok(tektii_gateway_core::models::OrderStatus::Pending)
-            }
+            // `Unknown` is a status Saxo documents, for an order it still lists.
+            "LockedPlacementPending"
+            | "Placed"
+            | "NotWorking"
+            | "NotWorkingLockedChangePending"
+            | "NotWorkingLockedCancelPending"
+            | "Parked"
+            | "Unknown" => Ok(tektii_gateway_core::models::OrderStatus::Pending),
             "PartiallyFilled" => Ok(tektii_gateway_core::models::OrderStatus::PartiallyFilled),
             other => Err(GatewayError::InvalidValue {
                 field: "status".to_string(),
@@ -432,10 +439,7 @@ impl SaxoAdapter {
     }
 
     fn record_bracket_legs(&self, order: &SaxoOrder) {
-        let Some(related_open) = order.related_open_orders.as_ref() else {
-            return;
-        };
-        for rel in related_open {
+        for rel in order.open_legs() {
             self.bracket_links
                 .record(rel.order_id.clone(), &order.order_id);
         }
@@ -463,21 +467,19 @@ impl SaxoAdapter {
             }
         }
 
-        if let Some(ref related_open) = order.related_open_orders {
-            for rel in related_open {
-                match rel.order_type.as_str() {
-                    "StopIfTraded" | "Stop" => {
-                        stop_loss = rel
-                            .price
-                            .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
-                    }
-                    "Limit" => {
-                        take_profit = rel
-                            .price
-                            .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
-                    }
-                    _ => {}
+        for rel in order.open_legs() {
+            match rel.order_type.as_str() {
+                "StopIfTraded" | "Stop" => {
+                    stop_loss = rel
+                        .price
+                        .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
                 }
+                "Limit" => {
+                    take_profit = rel
+                        .price
+                        .and_then(rust_decimal::prelude::FromPrimitive::from_f64);
+                }
+                _ => {}
             }
         }
 
@@ -887,6 +889,10 @@ impl TradingAdapter for SaxoAdapter {
 
     fn supports_limit_close(&self) -> bool {
         true
+    }
+
+    fn position_settle_delay(&self) -> Duration {
+        Duration::from_secs(1)
     }
 
     fn parent_order_id_for(&self, order_id: &str, status: OrderStatus) -> Option<String> {

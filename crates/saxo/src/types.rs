@@ -130,6 +130,21 @@ pub struct SaxoOrder {
     /// When the order was placed (UTC, RFC 3339).
     #[serde(default)]
     pub order_time: Option<String>,
+    /// How the order relates to those in `related_open_orders`.
+    #[serde(default)]
+    pub order_relation: Option<String>,
+}
+
+impl SaxoOrder {
+    /// The working exits of this order, if it is an entry.
+    ///
+    /// An exit has related orders too: the other exit, which it cancels.
+    pub fn open_legs(&self) -> &[SaxoRelatedOpenOrder] {
+        match self.order_relation.as_deref() {
+            Some("Oco" | "IfDoneSlave" | "IfDoneSlaveOco") => &[],
+            _ => self.related_open_orders.as_deref().unwrap_or_default(),
+        }
+    }
 }
 
 /// Duration (time-in-force) on a Saxo order.
