@@ -210,6 +210,9 @@ async fn cancel_if_orphaned(
     // Read after the positions: a fill of this order in between would otherwise
     // make it look too large for what is left.
     let order = match adapter.get_order(order_id).await {
+        // A broker can refuse a second cancel. If the first comes to nothing, a
+        // later look finds the order live again.
+        Ok(order) if order.status == OrderStatus::PendingCancel => return Ok(()),
         Ok(order) if !order.status.is_terminal() => order,
         // Saxo no longer lists an order once it has ended.
         Ok(_) | Err(GatewayError::OrderNotFound { .. }) => return Ok(()),
@@ -236,6 +239,7 @@ async fn cancel_if_orphaned(
         // Refused because it filled, or another look cancelled it, is not a failure.
         return match adapter.get_order(order_id).await {
             Ok(order) if order.status.is_terminal() => Ok(()),
+            Ok(order) if order.status == OrderStatus::PendingCancel => Ok(()),
             Err(GatewayError::OrderNotFound { .. }) => Ok(()),
             _ => Err(e),
         };

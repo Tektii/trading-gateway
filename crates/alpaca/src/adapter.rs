@@ -357,25 +357,30 @@ impl AlpacaAdapter {
         }
     }
 
-    fn translate_order_status(
-        status: &str,
-    ) -> Result<tektii_gateway_core::models::OrderStatus, GatewayError> {
+    /// Translate an order status, reading any that Alpaca has not said is final as
+    /// live.
+    ///
+    /// An order taken for ended loses the exits waiting on it, so a later fill
+    /// would leave its position unprotected.
+    fn translate_order_status(status: &str) -> OrderStatus {
         match status.to_lowercase().as_str() {
-            "new" | "accepted" | "pending_new" => {
-                Ok(tektii_gateway_core::models::OrderStatus::Open)
+            "new" | "accepted" | "pending_new" => OrderStatus::Open,
+            "partially_filled" => OrderStatus::PartiallyFilled,
+            "filled" => OrderStatus::Filled,
+            // A replaced order never fills again: its replacement has its own id.
+            "canceled" | "cancelled" | "replaced" => OrderStatus::Cancelled,
+            "expired" => OrderStatus::Expired,
+            "rejected" => OrderStatus::Rejected,
+            "pending_cancel" => OrderStatus::PendingCancel,
+            // Known, so not worth the warning below: a bracket leg can rest as `held`.
+            "pending_replace" | "held" => OrderStatus::Pending,
+            other => {
+                warn!(
+                    status = other,
+                    "Unknown order status from Alpaca, treating the order as live"
+                );
+                OrderStatus::Pending
             }
-            "partially_filled" => Ok(tektii_gateway_core::models::OrderStatus::PartiallyFilled),
-            "filled" => Ok(tektii_gateway_core::models::OrderStatus::Filled),
-            "canceled" | "cancelled" => Ok(tektii_gateway_core::models::OrderStatus::Cancelled),
-            "expired" => Ok(tektii_gateway_core::models::OrderStatus::Expired),
-            "rejected" | "pending_cancel" | "pending_replace" => {
-                Ok(tektii_gateway_core::models::OrderStatus::Rejected)
-            }
-            other => Err(GatewayError::InvalidValue {
-                field: "status".to_string(),
-                provided: Some(other.to_string()),
-                message: format!("Unknown order status from Alpaca: {other}"),
-            }),
         }
     }
 
@@ -516,7 +521,7 @@ impl AlpacaAdapter {
             .as_ref()
             .and_then(|s| Decimal::from_str(s).ok());
 
-        let status = Self::translate_order_status(&alpaca_order.status)?;
+        let status = Self::translate_order_status(&alpaca_order.status);
 
         // Resolved above, released here: this response still reports the link,
         // and a resolved leg cannot acquire a new one.
@@ -546,7 +551,7 @@ impl AlpacaAdapter {
             average_fill_price: alpaca_order
                 .filled_avg_price
                 .and_then(|s| Decimal::from_str(&s).ok()),
-            status: Self::translate_order_status(&alpaca_order.status)?,
+            status,
             stop_loss: None,
             take_profit: None,
             trailing_distance: None,
@@ -1164,7 +1169,7 @@ impl TradingAdapter for AlpacaAdapter {
             id: alpaca_order.id,
             client_order_id: None,
             correlation_id: None,
-            status: Self::translate_order_status(&alpaca_order.status)?,
+            status: Self::translate_order_status(&alpaca_order.status),
         })
     }
 
@@ -1224,15 +1229,13 @@ impl TradingAdapter for AlpacaAdapter {
 
         let orders: Vec<OrderHandle> = alpaca_orders
             .into_iter()
-            .map(|order| {
-                Ok(OrderHandle {
-                    id: order.id,
-                    client_order_id: None,
-                    correlation_id: None,
-                    status: Self::translate_order_status(&order.status)?,
-                })
+            .map(|order| OrderHandle {
+                id: order.id,
+                client_order_id: None,
+                correlation_id: None,
+                status: Self::translate_order_status(&order.status),
             })
-            .collect::<GatewayResult<Vec<_>>>()?;
+            .collect();
 
         info!(closed_count = orders.len(), "Closed all positions");
 
@@ -1642,6 +1645,7 @@ impl AlpacaAdapter {
                 matches!(
                     s,
                     tektii_gateway_core::models::OrderStatus::Pending
+                        | tektii_gateway_core::models::OrderStatus::PendingCancel
                         | tektii_gateway_core::models::OrderStatus::Open
                         | tektii_gateway_core::models::OrderStatus::PartiallyFilled
                 )
