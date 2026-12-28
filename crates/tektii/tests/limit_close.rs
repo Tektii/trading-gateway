@@ -3,6 +3,7 @@
 mod helpers;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use helpers::{engine_order_handle_json, engine_order_json, engine_position_json, test_adapter};
 use rust_decimal::Decimal;
@@ -10,7 +11,9 @@ use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
-use tektii_gateway_core::limit_close::{is_marker, new_client_order_id};
+use tektii_gateway_core::limit_close::{
+    cancel_orphans_of_ended_order, is_marker, new_client_order_id,
+};
 use tektii_gateway_core::models::{
     ClosePositionRequest, ModifyOrderRequest, Order, OrderQueryParams, OrderStatus, OrderType, Side,
 };
@@ -18,7 +21,8 @@ use tektii_gateway_core::websocket::messages::OrderEventType;
 use tektii_gateway_tektii::TektiiAdapter;
 use tektii_gateway_test_support::models::test_order;
 use tektii_gateway_test_support::wiremock_helpers::{mount_empty, mount_json, start_mock_server};
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ORDERS: &str = "/api/v1/orders";
 
@@ -235,6 +239,53 @@ async fn a_waiting_limit_close_is_cancelled_when_a_stop_closes_the_position() {
         .await;
 
     assert_eq!(sent(&server, "DELETE").await.len(), 1);
+}
+
+/// Two looks can find the same orphan. The one whose cancel comes second is
+/// refused, which is not a failure: the order is gone.
+#[tokio::test]
+async fn a_cancel_refused_because_the_order_already_ended_is_not_tried_again() {
+    let (server, adapter) = engine_holding("long").await;
+    adapter
+        .close_position("pos-001", &at_limit(dec!(160), None))
+        .await
+        .unwrap();
+    let marker = sent(&server, "POST").await[0]["client_order_id"].clone();
+
+    server.reset().await;
+    let order = |status: &str| {
+        engine_order_json(&json!({
+            "client_order_id": marker,
+            "side": "sell",
+            "order_type": "limit",
+            "price": "160",
+            "status": status,
+        }))
+    };
+    let url = format!("{ORDERS}/order-abc-123");
+    let listed = json!({"orders": [order("open")]});
+    mount_json(&server, "GET", ORDERS, 200, listed).await;
+    let none = json!({"positions": []});
+    mount_json(&server, "GET", "/api/v1/positions", 200, none).await;
+    // Open when the look and the cancel read it, and ended by the time of the DELETE.
+    Mock::given(method("GET"))
+        .and(path(url.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(order("open")))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_json(&server, "GET", &url, 200, order("cancelled")).await;
+    let refusal = json!({"error": {"code": "bad_request", "message": "already cancelled"}});
+    mount_json(&server, "DELETE", &url, 400, refusal).await;
+
+    let adapter: Arc<dyn TradingAdapter> = Arc::new(adapter);
+    cancel_orphans_of_ended_order(&adapter).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let requests = server.received_requests().await.unwrap();
+    let looks = requests.iter().filter(|r| r.url.path() == ORDERS).count();
+    assert_eq!(looks, 1, "a retry was started");
 }
 
 /// The engine lists 100 orders unless told otherwise, in no set order, so a

@@ -223,7 +223,13 @@ async fn cancel_if_orphaned(
         return Ok(());
     }
 
-    adapter.cancel_order(order_id).await?;
+    if let Err(e) = adapter.cancel_order(order_id).await {
+        // Refused because it filled, or another look cancelled it, is not a failure.
+        return match adapter.get_order(order_id).await {
+            Ok(order) if order.status.is_terminal() => Ok(()),
+            _ => Err(e),
+        };
+    }
     info!(
         order_id,
         symbol = %order.symbol,
