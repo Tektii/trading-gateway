@@ -53,8 +53,9 @@ async fn mount_startup_mocks(server: &MockServer) {
         .await;
 }
 
-async fn build_adapter(base_url: &str, precheck: bool) -> SaxoAdapter {
-    let credentials = SaxoCredentials {
+/// Credentials pointed at a wiremock server.
+pub fn test_credentials(base_url: &str, precheck: bool) -> SaxoCredentials {
+    SaxoCredentials {
         client_id: "test-client-id".to_string(),
         client_secret: SecretBox::new(Box::new("test-secret".to_string())),
         account_key: "test-account-key".to_string(),
@@ -64,7 +65,11 @@ async fn build_adapter(base_url: &str, precheck: bool) -> SaxoAdapter {
         auth_url: Some(base_url.to_string()),
         ws_url: None,
         precheck_orders: Some(precheck),
-    };
+    }
+}
+
+async fn build_adapter(base_url: &str, precheck: bool) -> SaxoAdapter {
+    let credentials = test_credentials(base_url, precheck);
     let (broadcaster, _rx) = broadcast::channel::<WsMessage>(16);
     SaxoAdapter::new(&credentials, broadcaster, TradingPlatform::SaxoSim)
         .await

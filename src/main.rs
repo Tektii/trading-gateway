@@ -778,7 +778,17 @@ async fn connect_saxo(
     };
 
     match SaxoWebSocketProvider::new(&creds, platform) {
-        Ok(provider) => {
+        Ok(mut provider) => {
+            // Lets the provider cancel a limit close once its position has gone.
+            if let Some(adapter) = provider_registry.get_trading_adapter(platform).await {
+                provider = provider.with_adapter(adapter);
+            } else {
+                warn!(
+                    ?platform,
+                    "No Saxo adapter registered; a limit close may stay live after its \
+                     position closed"
+                );
+            }
             let provider = Box::new(provider);
             let provider_config = ProviderConfig {
                 platform,
