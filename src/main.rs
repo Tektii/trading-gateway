@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     let provider = read_provider()?;
     let mode = read_mode()?;
     let platform = provider.to_platform(mode);
-    check_feature_enabled(provider)?;
+    check_provider_available(provider)?;
     let credentials = load_required_env_vars(provider)?;
 
     info!(
@@ -382,14 +382,26 @@ fn read_mode() -> anyhow::Result<GatewayMode> {
     }
 }
 
-/// Verify the selected provider's cargo feature is enabled in this build.
-fn check_feature_enabled(provider: TradingPlatformKind) -> anyhow::Result<()> {
+/// Verify the selected provider is not switched off and its cargo feature is
+/// enabled in this build.
+fn check_provider_available(provider: TradingPlatformKind) -> anyhow::Result<()> {
     let (enabled, feature) = match provider {
         TradingPlatformKind::Alpaca => (cfg!(feature = "alpaca"), "alpaca"),
-        TradingPlatformKind::BinanceSpot
-        | TradingPlatformKind::BinanceFutures
+        // Binance retired the endpoint the adapter gets order events from
+        // (`POST /api/v3/userDataStream`), so fills and exits would be missed.
+        TradingPlatformKind::BinanceSpot => anyhow::bail!(
+            "GATEWAY_PROVIDER='{provider}' is disabled — the gateway receives no order fills \
+             from Binance Spot, so it would never place a stop-loss or take-profit. \
+             Available providers: {VALID_PROVIDERS}"
+        ),
+        // UK-restricted: Binance derivatives/margin unavailable to UK retail (FCA)
+        TradingPlatformKind::BinanceFutures
         | TradingPlatformKind::BinanceMargin
-        | TradingPlatformKind::BinanceCoinFutures => (cfg!(feature = "binance"), "binance"),
+        | TradingPlatformKind::BinanceCoinFutures => anyhow::bail!(
+            "GATEWAY_PROVIDER='{provider}' is disabled — Binance derivatives and margin \
+             trading are restricted for UK retail customers by the FCA. \
+             Available providers: {VALID_PROVIDERS}"
+        ),
         TradingPlatformKind::Oanda => (cfg!(feature = "oanda"), "oanda"),
         TradingPlatformKind::Saxo => (cfg!(feature = "saxo"), "saxo"),
         TradingPlatformKind::Tektii => (cfg!(feature = "tektii"), "tektii"),
@@ -444,43 +456,6 @@ async fn register_adapter(
             };
             info!(?platform, "Alpaca adapter registered");
             Ok((adapter, vec![info]))
-        }
-
-        #[cfg(feature = "binance")]
-        TradingPlatformKind::BinanceSpot => {
-            use tektii_gateway_binance::{BinanceCredentials, BinanceSpotAdapter};
-
-            let mut creds = BinanceCredentials::new(&credentials[0], &credentials[1]);
-            if let Ok(url) = env::var("BINANCE_BASE_URL") {
-                creds = creds.with_base_url(url);
-            }
-            if let Ok(ws_url) = env::var("BINANCE_STREAM_URL") {
-                creds = creds.with_ws_base_url(ws_url);
-            }
-
-            let (tx, _) = broadcast::channel::<WsMessage>(256);
-            let adapter = Arc::new(BinanceSpotAdapter::new(&creds, tx, platform)?);
-            exit_handler_registry.register(platform, adapter.exit_handler());
-            let info = AdapterInfo {
-                platform,
-                router: adapter.event_router(),
-                adapter: adapter.clone(),
-            };
-
-            info!(?platform, "Binance Spot adapter registered");
-            Ok((adapter, vec![info]))
-        }
-
-        // UK-restricted: Binance derivatives/margin unavailable to UK retail (FCA)
-        #[cfg(feature = "binance")]
-        TradingPlatformKind::BinanceFutures
-        | TradingPlatformKind::BinanceMargin
-        | TradingPlatformKind::BinanceCoinFutures => {
-            anyhow::bail!(
-                "GATEWAY_PROVIDER='{provider}' is disabled — Binance derivatives and margin \
-                 trading are restricted for UK retail customers by the FCA. \
-                 Only binance_spot is available."
-            );
         }
 
         #[cfg(feature = "oanda")]
@@ -586,7 +561,7 @@ async fn register_adapter(
             Ok((adapter, vec![info]))
         }
 
-        // Feature not enabled — unreachable after check_feature_enabled
+        // Feature not enabled — unreachable after check_provider_available
         #[allow(unreachable_patterns)]
         _ => anyhow::bail!("Provider '{provider}' is not available in this build"),
     }

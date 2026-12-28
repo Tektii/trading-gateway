@@ -131,9 +131,9 @@ Trading Gateway sits between your strategy and the broker. You code against one 
                    | - Exit Mgmt  |
                    +--------------+
                           |
-           +---------+---------+---------+
-           |         |         |         |
-        Alpaca   Binance    Oanda     Saxo
+                +---------+---------+
+                |         |         |
+             Alpaca     Oanda     Saxo
 ```
 
 Each gateway instance connects to a single broker, selected at startup via `GATEWAY_PROVIDER`. Your strategy talks to the gateway — never directly to the broker.
@@ -143,7 +143,6 @@ Each gateway instance connects to a single broker, selected at startup via `GATE
 | `GATEWAY_PROVIDER` | Feature Flag | Required Credentials |
 |---------------------|-------------|----------------------|
 | `alpaca` | `alpaca` (default) | `ALPACA_API_KEY`, `ALPACA_API_SECRET` |
-| `binance_spot` | `binance` (default) | `BINANCE_API_KEY`, `BINANCE_API_SECRET` |
 | `oanda` | `oanda` (default) | `OANDA_API_KEY`, `OANDA_ACCOUNT_ID` |
 | `saxo` | `saxo` (default) | `SAXO_APP_KEY`, `SAXO_APP_SECRET`, `SAXO_ACCOUNT_KEY` |
 | `tektii` | `tektii` (opt-in) | `TEKTII_ENGINE_URL`, `TEKTII_ENGINE_WS_URL` |

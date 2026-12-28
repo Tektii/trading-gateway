@@ -71,10 +71,6 @@ The gateway requires `GATEWAY_PROVIDER` plus provider-specific credentials. `GAT
 | `GATEWAY_PROVIDER` | Required credentials |
 |---------------------|----------------------|
 | `alpaca` | `ALPACA_API_KEY`, `ALPACA_API_SECRET` |
-| `binance_spot` | `BINANCE_API_KEY`, `BINANCE_API_SECRET` |
-| `binance_futures` | `BINANCE_API_KEY`, `BINANCE_API_SECRET` |
-| `binance_margin` | `BINANCE_API_KEY`, `BINANCE_API_SECRET` |
-| `binance_coin_futures` | `BINANCE_API_KEY`, `BINANCE_API_SECRET` |
 | `oanda` | `OANDA_API_KEY`, `OANDA_ACCOUNT_ID` |
 | `saxo` | `SAXO_APP_KEY`, `SAXO_APP_SECRET`, `SAXO_ACCOUNT_KEY` |
 
@@ -93,7 +89,6 @@ The gateway requires `GATEWAY_PROVIDER` plus provider-specific credentials. `GAT
 | `GATEWAY_PROVIDER` | Symbol | Order price |
 |---------------------|--------|-------------|
 | `alpaca` | `AAPL` | `1.00` |
-| `binance_spot` | `BTCUSDT` | `1000.00` |
 | `oanda` | `EUR_USD` | `0.50000` |
 | `saxo` | `EURUSD:FXSPOT` | `0.50000` |
 

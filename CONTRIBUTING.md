@@ -61,7 +61,7 @@ The gateway uses Cargo feature flags for broker adapters:
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `alpaca` | Yes | Alpaca adapter |
-| `binance` | Yes | Binance adapter |
+| `binance` | Yes | Binance adapter (switched off: the gateway refuses to start with it) |
 | `oanda` | Yes | Oanda adapter |
 | `saxo` | Yes | Saxo adapter |
 | `tektii` | No | Tektii backtesting adapter |

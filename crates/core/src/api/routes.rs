@@ -571,9 +571,9 @@ pub async fn get_position(
 /// because one of them is live, that refusal is returned.
 ///
 /// The gateway cancels the waiting order if the position closes some other way
-/// first, or if less is left of it than the order would close. Binance gets no
-/// such cancel. Saxo refuses `LIMIT` as unsupported, and so does Oanda for one
-/// of several trades on the same side.
+/// first, or if less is left of it than the order would close. Saxo refuses
+/// `LIMIT` as unsupported, and so does Oanda for one of several trades on the
+/// same side.
 #[utoipa::path(
     delete,
     path = "/positions/{position_id}",
