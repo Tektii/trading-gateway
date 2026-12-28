@@ -61,13 +61,7 @@ fn setup() -> (
 fn test_connection(port: u16) -> (WsConnection, mpsc::Receiver<(WsMessage, Option<String>)>) {
     let (tx, rx) = mpsc::channel(1024);
     let addr = format!("127.0.0.1:{port}").parse().unwrap();
-    let conn = WsConnection {
-        id: uuid::Uuid::new_v4(),
-        sender: tx,
-        addr,
-        last_activity: Arc::new(tokio::sync::RwLock::new(std::time::Instant::now())),
-        connected_at: std::time::Instant::now(),
-    };
+    let conn = WsConnection::new(tx, addr);
     (conn, rx)
 }
 
