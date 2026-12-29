@@ -12,7 +12,8 @@ use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::models::{OrderRequest, Side};
 use tektii_gateway_test_support::harness::{TestGateway, spawn_test_gateway_with_adapter};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
-use wiremock::MockServer;
+use wiremock::matchers::{path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn ids(gateway: &TestGateway, path: &str) -> Vec<String> {
     let url = format!("{}{path}", gateway.base_url());
@@ -68,24 +69,53 @@ async fn orders_are_filtered_by_oco_group() {
 }
 
 /// A retrying strategy looks up its order by its own ID, and must not conclude
-/// from a fill that the order was never placed.
+/// from a fill that the order was never placed. Open orders are asked for on their
+/// own, or enough newer ones that ended would push an open one off the page.
 #[tokio::test]
 async fn alpaca_is_asked_for_every_state_the_filters_can_match() {
     let (server, base_url) = start_mock_server().await;
-    mount_json(&server, "GET", "/v2/orders", 200, json!([])).await;
+    for (status, id) in [("open", "resting"), ("closed", "ended")] {
+        let state = if status == "open" { "new" } else { "filled" };
+        let order = json!({"id": id, "client_order_id": "mine", "status": state});
+        Mock::given(path("/v2/orders"))
+            .and(query_param("status", status))
+            .respond_with(ResponseTemplate::new(200).set_body_json([alpaca_order_json(&order)]))
+            .mount(&server)
+            .await;
+    }
     let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
 
-    for (query, state) in [
-        ("side=BUY", "open"),
-        ("status=OPEN", "open"),
-        ("status=FILLED,CANCELLED", "closed"),
-        ("status=OPEN,FILLED", "all"),
-        ("client_order_id=mine", "all"),
-        ("client_order_id=mine&status=OPEN", "open"),
+    for (query, expected) in [
+        ("side=BUY", &["resting"][..]),
+        ("status=OPEN", &["resting"]),
+        ("status=FILLED,CANCELLED", &["ended"]),
+        ("status=OPEN,FILLED", &["resting", "ended"]),
+        ("client_order_id=mine", &["resting", "ended"]),
+        ("client_order_id=mine&status=OPEN", &["resting"]),
     ] {
-        ids(&gateway, &format!("/orders?{query}")).await;
-        assert_eq!(last_query(&server).await["status"], state, "{query}");
+        let path = format!("/orders?{query}");
+        assert_eq!(ids(&gateway, &path).await, expected, "{query}");
     }
+}
+
+/// The two lists are read one after the other, so an order can be on both.
+#[tokio::test]
+async fn an_order_that_ends_between_the_two_lists_is_returned_once() {
+    let (server, base_url) = start_mock_server().await;
+    for (status, state) in [("open", "new"), ("closed", "filled")] {
+        let order = json!({"client_order_id": "mine", "status": state});
+        Mock::given(path("/v2/orders"))
+            .and(query_param("status", status))
+            .respond_with(ResponseTemplate::new(200).set_body_json([alpaca_order_json(&order)]))
+            .mount(&server)
+            .await;
+    }
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    let url = format!("{}/orders?client_order_id=mine", gateway.base_url());
+    let listed: Vec<Value> = reqwest::get(url).await.unwrap().json().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["status"], "FILLED");
 }
 
 /// An unescaped `+00:00` reaches Alpaca as a space, which is not a time.

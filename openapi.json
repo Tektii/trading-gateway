@@ -422,7 +422,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Maximum number of orders to return, newest first",
+            "description": "Maximum number of orders to return, open orders first and then newest first",
             "required": false,
             "schema": {
               "type": [
@@ -699,7 +699,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Maximum number of orders to return, newest first",
+            "description": "Maximum number of orders to return, open orders first and then newest first",
             "required": false,
             "schema": {
               "type": [
@@ -2365,7 +2365,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Maximum number of orders to return, newest first",
+            "description": "Maximum number of orders to return, open orders first and then newest first",
             "minimum": 0
           },
           "oco_group_id": {

@@ -5,11 +5,12 @@ mod helpers;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use helpers::{oanda_order_json, oanda_trade_json, test_adapter};
+use helpers::{oanda_order_json, oanda_trade_json, oanda_trade_json_with_id, test_adapter};
 use serde_json::{Value, json};
 use tektii_gateway_test_support::harness::{TestGateway, spawn_test_gateway_with_adapter};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
-use wiremock::MockServer;
+use wiremock::matchers::{path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ORDERS: &str = "/v3/accounts/test-account-123/orders";
 const TRADES: &str = "/v3/accounts/test-account-123/trades";
@@ -65,37 +66,103 @@ async fn orders_are_filtered_after_asking_for_the_largest_page() {
 }
 
 /// A retrying strategy looks up its order by its own ID, and must not conclude
-/// from a fill that the order was never placed.
+/// from a fill that the order was never placed. Open orders are asked for on their
+/// own, or enough newer ones that ended would push an open one off the page.
 #[tokio::test]
-async fn ended_orders_are_asked_for_when_the_filters_can_match_one() {
+async fn oanda_is_asked_for_every_state_the_filters_can_match() {
     let (server, base_url) = start_mock_server().await;
-    mount_json(&server, "GET", ORDERS, 200, json!({"orders": []})).await;
+    for (state, order) in [
+        (
+            "PENDING",
+            json!({"id": "1", "clientExtensions": {"id": "mine"}}),
+        ),
+        (
+            "ALL",
+            json!({"id": "2", "clientExtensions": {"id": "mine"}, "state": "FILLED"}),
+        ),
+    ] {
+        let orders = json!({"orders": [oanda_order_json(&order)]});
+        Mock::given(path(ORDERS))
+            .and(query_param("state", state))
+            .respond_with(ResponseTemplate::new(200).set_body_json(orders))
+            .mount(&server)
+            .await;
+    }
     let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
 
-    for (query, state) in [
-        ("side=BUY", None),
-        ("status=OPEN", None),
-        ("status=OPEN,FILLED", Some("ALL")),
-        ("client_order_id=mine", Some("ALL")),
+    for (query, expected) in [
+        ("side=BUY", &["1"][..]),
+        ("status=OPEN", &["1"]),
+        ("status=FILLED", &["2"]),
+        ("status=OPEN,FILLED", &["1", "2"]),
+        ("client_order_id=mine", &["1", "2"]),
     ] {
-        ids(&gateway, &format!("/orders?{query}")).await;
-        let sent = last_query(&server).await;
-        assert_eq!(sent.get("state").map(String::as_str), state, "{query}");
+        let path = format!("/orders?{query}");
+        assert_eq!(ids(&gateway, &path).await, expected, "{query}");
     }
 }
 
-/// The listing can hold types the gateway does not know.
+/// The page asked for is larger than the caller's limit, so it can hold orders of
+/// a type the gateway does not know that the caller never asked about.
 #[tokio::test]
-async fn an_unknown_order_does_not_hide_the_one_looked_up() {
+async fn an_order_of_an_unknown_type_does_not_fail_the_list() {
     let (server, base_url) = start_mock_server().await;
     let orders = json!({"orders": [
-        oanda_order_json(&json!({"id": "2", "type": "FIXED_PRICE"})),
         oanda_order_json(&json!({"id": "1", "clientExtensions": {"id": "mine"}})),
+        oanda_order_json(&json!({"id": "2", "type": "FIXED_PRICE"})),
     ]});
     mount_json(&server, "GET", ORDERS, 200, orders).await;
     let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
 
-    assert_eq!(ids(&gateway, "/orders?client_order_id=mine").await, ["1"]);
+    for query in ["/orders?client_order_id=mine", "/orders/history?limit=1"] {
+        assert_eq!(ids(&gateway, query).await, ["1"], "{query}");
+    }
+}
+
+/// An exit attached to a trade names the trade and not its own side.
+#[tokio::test]
+async fn attached_exits_are_filtered_by_the_side_that_closes_their_trade() {
+    let (server, base_url) = start_mock_server().await;
+    let exit = |id: &str, trade: &str| {
+        let mut exit = oanda_order_json(&json!({"id": id, "type": "STOP_LOSS", "tradeID": trade}));
+        let fields = exit.as_object_mut().unwrap();
+        fields.remove("instrument");
+        fields.remove("units");
+        exit
+    };
+    let orders = json!({"orders": [exit("9", "7"), exit("8", "6")]});
+    mount_json(&server, "GET", ORDERS, 200, orders).await;
+    // A closed trade has no units left, only those it began with.
+    let mut long = oanda_trade_json_with_id("7", "EUR_USD", "0");
+    long["initialUnits"] = json!("100");
+    let short = oanda_trade_json_with_id("6", "EUR_USD", "-100");
+    Mock::given(path(TRADES))
+        .and(query_param("ids", "7,6"))
+        .and(query_param("state", "ALL"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"trades": [long, short]})))
+        .mount(&server)
+        .await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    for route in ["/orders", "/orders/history"] {
+        for (side, expected) in [("SELL", "9"), ("BUY", "8")] {
+            let path = format!("{route}?side={side}");
+            assert_eq!(ids(&gateway, &path).await, [expected], "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_side_filter_fails_when_the_side_of_an_exit_cannot_be_known() {
+    let (server, base_url) = start_mock_server().await;
+    let mut exit = oanda_order_json(&json!({"type": "STOP_LOSS", "tradeID": "7"}));
+    exit.as_object_mut().unwrap().remove("units");
+    mount_json(&server, "GET", ORDERS, 200, json!({"orders": [exit]})).await;
+    mount_json(&server, "GET", TRADES, 200, json!({"trades": []})).await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    let (status, body) = get(&gateway, "/orders?side=BUY").await;
+    assert_eq!(status, 502, "{body}");
 }
 
 /// Oanda filters by instrument itself, and names none on a trade's own exits.

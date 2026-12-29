@@ -57,7 +57,7 @@ async fn every_order_filter_works_on_both_order_routes() {
 
     for route in ["/orders", "/orders/history"] {
         for (query, expected) in [
-            ("", &["new", "wanted", "old"][..]),
+            ("", &["new", "old", "wanted"][..]),
             ("symbol=ETHUSD", &["wanted"]),
             ("status=FILLED", &["wanted"]),
             ("side=SELL", &["wanted"]),
@@ -68,7 +68,7 @@ async fn every_order_filter_works_on_both_order_routes() {
             ("oco_group_id=pair", &["wanted"]),
             ("since=2024-01-02T00:00:00Z", &["new", "wanted"]),
             ("until=2024-01-02T00:00:00Z", &["old"]),
-            ("limit=2", &["new", "wanted"]),
+            ("limit=2", &["new", "old"]),
         ] {
             let path = format!("{route}?{query}");
             assert_eq!(ids(&gateway, &path).await, expected, "{path}");

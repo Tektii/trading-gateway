@@ -49,7 +49,7 @@ use tektii_gateway_core::models::{
     Account, Bar, BarParams, CancelAllResult, CancelOrderResult, Capabilities,
     ClosePositionRequest, ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order,
     OrderHandle, OrderQueryParams, OrderStatus, Position, Quote, Trade, TradeQueryParams,
-    TradingPlatform, same_symbol,
+    TradingPlatform, join_order_lists, same_symbol,
 };
 
 /// The most orders Alpaca lists in one response.
@@ -1698,6 +1698,22 @@ impl AlpacaAdapter {
     }
 
     async fn get_orders_internal(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
+        let mut orders = if params.can_match_open() {
+            self.list_orders(params, "open").await?
+        } else {
+            Vec::new()
+        };
+        if params.can_match_ended() {
+            orders = join_order_lists(orders, self.list_orders(params, "closed").await?);
+        }
+        Ok(orders)
+    }
+
+    async fn list_orders(
+        &self,
+        params: &OrderQueryParams,
+        status: &str,
+    ) -> GatewayResult<Vec<Order>> {
         let (api_key, api_secret) = self.credentials();
 
         let translation_start = Instant::now();
@@ -1709,14 +1725,8 @@ impl AlpacaAdapter {
         // apart from now carrying `parent_order_id`.
         url.push_str("/v2/orders?nested=true");
 
-        let statuses = params.status.as_deref().unwrap_or_default();
-        url.push_str(if !params.can_match_ended() {
-            "&status=open"
-        } else if statuses.is_empty() || statuses.iter().any(|status| !status.is_terminal()) {
-            "&status=all"
-        } else {
-            "&status=closed"
-        });
+        url.push_str("&status=");
+        url.push_str(status);
         url.push_str(&Self::list_query(params));
 
         let translation_time = translation_start.elapsed();

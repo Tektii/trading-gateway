@@ -15,7 +15,7 @@ pub use bar::{Bar, BarParams, Timeframe};
 pub use bracket::{PlaceOcoOrderRequest, PlaceOcoOrderResponse};
 pub use order::{
     CancelAllResult, CancelOrderResult, ModifyOrderRequest, ModifyOrderResult, Order, OrderHandle,
-    OrderQueryParams, OrderRequest,
+    OrderQueryParams, OrderRequest, join_order_lists,
 };
 pub use platform::{
     GatewayMode, TradingPlatform, TradingPlatformKind, TradingPlatformParseError, VALID_PROVIDERS,

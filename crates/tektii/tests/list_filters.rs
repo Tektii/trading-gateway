@@ -101,3 +101,29 @@ async fn an_ended_order_is_still_found_by_its_oco_group() {
         assert_eq!(order_ids(&gateway, &path).await, ["order-1"], "{path}");
     }
 }
+
+/// The engine lists open orders first, and orders of one moment newest first by a
+/// sequence it does not report. Neither may be lost, or a limit would drop a live stop.
+#[tokio::test]
+async fn the_engines_own_order_is_kept() {
+    let (server, base_url) = start_mock_server().await;
+    let listed = [
+        ("old-stop", "open", 0),
+        ("z", "filled", 60_000),
+        ("a", "filled", 60_000),
+        ("m", "filled", 60_000),
+    ];
+    let orders = listed.map(|(id, status, after)| {
+        engine_order_json(&json!({"id": id, "status": status, "created_at": STARTED_AT + after}))
+    });
+    let orders = json!({ "orders": orders });
+    mount_json(&server, "GET", "/api/v1/orders", 200, orders).await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    for route in ["/orders", "/orders/history"] {
+        let all = order_ids(&gateway, route).await;
+        assert_eq!(all, ["old-stop", "z", "a", "m"], "{route}");
+        let first = order_ids(&gateway, &format!("{route}?limit=2")).await;
+        assert_eq!(first, ["old-stop", "z"], "{route}");
+    }
+}
