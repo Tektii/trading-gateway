@@ -4,9 +4,10 @@
 //! providing unified access to stock and cryptocurrency markets.
 
 use super::types::{
-    AlpacaAccount, AlpacaActivity, AlpacaBar, AlpacaBarsResponse, AlpacaCryptoBarsResponse,
-    AlpacaCryptoQuotesResponse, AlpacaModifyOrderRequest, AlpacaOrder, AlpacaOrderRequest,
-    AlpacaPosition, AlpacaQuoteResponse, AlpacaStopLoss, AlpacaTakeProfit,
+    AlpacaAccount, AlpacaActivity, AlpacaBar, AlpacaBarsResponse, AlpacaCloseOrder,
+    AlpacaCloseResult, AlpacaCryptoBarsResponse, AlpacaCryptoQuotesResponse,
+    AlpacaModifyOrderRequest, AlpacaOrder, AlpacaOrderRequest, AlpacaPosition, AlpacaQuoteResponse,
+    AlpacaStopLoss, AlpacaTakeProfit,
 };
 
 use async_trait::async_trait;
@@ -1222,20 +1223,56 @@ impl TradingAdapter for AlpacaAdapter {
             });
         }
 
-        let alpaca_orders: Vec<AlpacaOrder> = response
+        let results: Vec<AlpacaCloseResult> = response
             .json()
             .await
-            .map_err(|e| GatewayError::internal(format!("Failed to parse orders: {e}")))?;
+            .map_err(|e| GatewayError::internal(format!("Failed to parse close results: {e}")))?;
 
-        let orders: Vec<OrderHandle> = alpaca_orders
-            .into_iter()
-            .map(|order| OrderHandle {
-                id: order.id,
-                client_order_id: None,
-                correlation_id: None,
-                status: Self::translate_order_status(&order.status),
-            })
-            .collect();
+        let mut orders = Vec::with_capacity(results.len());
+        let mut accepted = Vec::new();
+        let mut unconfirmed = Vec::new();
+        for AlpacaCloseResult {
+            symbol,
+            status,
+            body,
+        } in results
+        {
+            if status == 200
+                && let Ok(order) = AlpacaCloseOrder::deserialize(&body)
+            {
+                accepted.push(format!("{symbol} {}", order.id));
+                orders.push(OrderHandle {
+                    id: order.id,
+                    client_order_id: None,
+                    correlation_id: None,
+                    status: Self::translate_order_status(&order.status),
+                });
+            } else {
+                let reason = body["message"]
+                    .as_str()
+                    .map_or_else(|| body.to_string(), ToString::to_string);
+                unconfirmed.push(format!("{symbol} ({status}: {reason})"));
+            }
+        }
+
+        if !unconfirmed.is_empty() {
+            let accepted = if accepted.is_empty() {
+                "none".to_string()
+            } else {
+                accepted.join(", ")
+            };
+            // Not a `ProviderError`: clients retry a 502, and a retry would send
+            // the accepted closes again.
+            return Err(GatewayError::OrderRejected {
+                reason: format!(
+                    "Alpaca did not confirm every close. Accepted orders: {accepted}. \
+                     Not confirmed: {}",
+                    unconfirmed.join(", ")
+                ),
+                reject_code: None,
+                details: None,
+            });
+        }
 
         info!(closed_count = orders.len(), "Closed all positions");
 

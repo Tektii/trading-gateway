@@ -202,24 +202,59 @@ async fn close_position_not_found() {
     );
 }
 
+/// Alpaca's result for one position of a close-all, when it took the order.
+fn close_accepted(symbol: &str, order_id: &str) -> Value {
+    let order = alpaca_order_json(&json!({"id": order_id, "symbol": symbol, "side": "sell"}));
+    json!({"symbol": symbol, "status": 200, "body": order})
+}
+
 #[tokio::test]
 async fn close_all_positions() {
     let (server, base_url) = start_mock_server().await;
     let adapter = test_adapter(&base_url);
 
-    Mock::given(method("DELETE"))
-        .and(path("/v2/positions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            alpaca_order_json(&json!({"id": "close-1", "side": "sell"})),
-            alpaca_order_json(&json!({"id": "close-2", "side": "sell"})),
-        ])))
-        .mount(&server)
-        .await;
+    let results = json!([
+        close_accepted("AAPL", "close-1"),
+        close_accepted("MSFT", "close-2"),
+    ]);
+    mount_json(&server, "DELETE", "/v2/positions", 207, results).await;
 
     let handles = adapter.close_all_positions(None).await.unwrap();
     assert_eq!(handles.len(), 2);
     assert_eq!(handles[0].id, "close-1");
     assert_eq!(handles[1].id, "close-2");
+}
+
+/// The caller must learn which closes are under way, and must not be told to
+/// retry: a client that resends the request would send those closes again.
+#[tokio::test]
+async fn close_all_positions_names_what_was_accepted_and_what_was_refused() {
+    let (server, base_url) = start_mock_server().await;
+    let results = json!([
+        close_accepted("AAPL", "close-1"),
+        {"symbol": "NVDA", "status": 403, "body": {
+            "code": 40_310_000,
+            "message": "insufficient qty available for order (requested: 10, available: 2)",
+        }},
+        {"symbol": "TSLA", "status": 500},
+        close_accepted("MSFT", "close-2"),
+        {"symbol": "AMZN", "status": 200, "body": {"note": "no order"}},
+    ]);
+    mount_json(&server, "DELETE", "/v2/positions", 207, results).await;
+
+    let adapter = test_adapter(&base_url);
+    let err = adapter.close_all_positions(None).await.unwrap_err();
+
+    assert!(!err.is_retryable(), "got: {err:?}");
+    let GatewayError::OrderRejected { reason, .. } = err else {
+        panic!("Expected OrderRejected, got: {err:?}");
+    };
+    assert_eq!(
+        reason,
+        "Alpaca did not confirm every close. Accepted orders: AAPL close-1, MSFT close-2. \
+         Not confirmed: NVDA (403: insufficient qty available for order (requested: 10, \
+         available: 2)), TSLA (500: null), AMZN (200: {\"note\":\"no order\"})"
+    );
 }
 
 // ---------------------------------------------------------------------------

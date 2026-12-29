@@ -53,6 +53,24 @@ pub struct AlpacaOrder {
     pub legs: Option<Vec<AlpacaOrder>>,
 }
 
+/// What Alpaca did with one position when asked to close them all
+#[derive(Debug, Deserialize)]
+pub struct AlpacaCloseResult {
+    pub symbol: String,
+    /// HTTP status of this position's close
+    pub status: u16,
+    /// The close order when `status` is 200, otherwise an error with a `message`
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+/// The parts of a close order needed to follow it
+#[derive(Debug, Deserialize)]
+pub struct AlpacaCloseOrder {
+    pub id: String,
+    pub status: String,
+}
+
 /// Alpaca position structure
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]

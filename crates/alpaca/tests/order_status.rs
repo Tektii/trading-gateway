@@ -37,14 +37,15 @@ async fn an_order_reads_as_ended_only_when_alpaca_says_it_has() {
         let adapter = test_adapter(&base_url);
         let order = alpaca_order_json(&json!({"id": ORDER_ID, "status": alpaca_status}));
         let by_id = format!("/v2/orders/{ORDER_ID}");
-        for (verb, path, body) in [
-            ("GET", by_id.as_str(), order.clone()),
-            ("GET", "/v2/orders", json!([order])),
-            ("POST", "/v2/orders", order.clone()),
-            ("DELETE", "/v2/positions/AAPL", order.clone()),
-            ("DELETE", "/v2/positions", json!([order])),
+        let closed = json!([{"symbol": "AAPL", "status": 200, "body": order}]);
+        for (verb, path, status, body) in [
+            ("GET", by_id.as_str(), 200, order.clone()),
+            ("GET", "/v2/orders", 200, json!([order])),
+            ("POST", "/v2/orders", 200, order.clone()),
+            ("DELETE", "/v2/positions/AAPL", 200, order.clone()),
+            ("DELETE", "/v2/positions", 207, closed),
         ] {
-            mount_json(&server, verb, path, 200, body).await;
+            mount_json(&server, verb, path, status, body).await;
         }
 
         let fetched = adapter.get_order(ORDER_ID).await.unwrap();
