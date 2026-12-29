@@ -17,9 +17,11 @@ use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{
     ExitEntry, ExitEntryStatus, ExitHandler, ExitHandling, ExitLegType,
 };
-use tektii_gateway_core::models::{OrderStatus, PositionSide, Side, TradingPlatform};
+use tektii_gateway_core::models::{Order, OrderStatus, PositionSide, Side, TradingPlatform};
 use tektii_gateway_core::state::StateManager;
-use tektii_gateway_core::websocket::messages::{ConnectionEventType, OrderEventType, WsMessage};
+use tektii_gateway_core::websocket::messages::{
+    ConnectionEventType, OrderEventType, WsErrorCode, WsMessage,
+};
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::mock_exit_handler::MockExitHandler;
 use tektii_gateway_test_support::models::{test_order, test_position};
@@ -643,4 +645,175 @@ async fn sync_failure_prevents_connected_broadcast() {
         !saw_connected,
         "Connected event should NOT be broadcast when sync fails"
     );
+}
+
+/// An order of the OCO pair, as a broker reports it: without the group.
+fn pair_order(id: &str, status: OrderStatus) -> Order {
+    let filled = if status == OrderStatus::Filled {
+        dec!(1)
+    } else {
+        dec!(0)
+    };
+    Order {
+        id: id.into(),
+        status,
+        quantity: dec!(1),
+        filled_quantity: filled,
+        remaining_quantity: dec!(1) - filled,
+        ..test_order()
+    }
+}
+
+/// A router tracking the open pair `stop` and `target`, and a broker that answers with
+/// what `at_broker` holds.
+async fn setup_pair(
+    at_broker: MockTradingAdapter,
+) -> (
+    Arc<EventRouter>,
+    broadcast::Receiver<WsMessage>,
+    Arc<MockTradingAdapter>,
+) {
+    let (router, rx, state) = setup();
+    let adapter = Arc::new(at_broker);
+    assert!(
+        router
+            .set_adapter(Arc::clone(&adapter) as Arc<dyn TradingAdapter>)
+            .is_ok()
+    );
+    for id in ["stop", "target"] {
+        state.add_to_oco_group(id, "pair");
+        let open = pair_order(id, OrderStatus::Open);
+        router
+            .handle_order_event(OrderEventType::OrderCreated, &open, None)
+            .await;
+    }
+    (router, rx, adapter)
+}
+
+/// The two fills each double-exit alert names, sorted.
+fn double_exits(rx: &mut broadcast::Receiver<WsMessage>) -> Vec<[String; 2]> {
+    let mut alerts = Vec::new();
+    while let Ok(message) = rx.try_recv() {
+        if let WsMessage::Error {
+            code: WsErrorCode::OcoDoubleExit,
+            details: Some(details),
+            ..
+        } = message
+        {
+            let mut fills = ["first_fill", "second_fill"]
+                .map(|fill| details[fill]["order_id"].as_str().unwrap().to_string());
+            fills.sort();
+            alerts.push(fills);
+        }
+    }
+    alerts
+}
+
+#[tokio::test]
+async fn an_oco_order_that_ended_in_the_gap_cancels_the_other() {
+    for (status, event) in [
+        (OrderStatus::Filled, OrderEventType::OrderFilled),
+        (OrderStatus::Rejected, OrderEventType::OrderRejected),
+    ] {
+        let ended = pair_order("stop", status);
+        let (router, mut rx, adapter) = setup_pair(
+            MockTradingAdapter::new(PLATFORM)
+                .with_order(ended.clone())
+                .with_order(pair_order("target", OrderStatus::Open)),
+        )
+        .await;
+
+        router.reconcile_after_reconnect().await;
+        assert_eq!(adapter.cancelled_orders(), ["target"], "{status:?}");
+
+        // The new stream was open before the lookup, so it can bring the same event.
+        router.handle_order_event(event, &ended, None).await;
+        assert_eq!(adapter.cancelled_orders(), ["target"], "{status:?}");
+        assert!(double_exits(&mut rx).is_empty(), "{status:?}");
+    }
+}
+
+/// The broker may leave out how much was filled. The other order is still too many.
+#[tokio::test]
+async fn an_oco_fill_of_unknown_size_in_the_gap_cancels_the_other() {
+    let filled = Order {
+        filled_quantity: dec!(0),
+        ..pair_order("stop", OrderStatus::Filled)
+    };
+    let (router, _rx, adapter) = setup_pair(
+        MockTradingAdapter::new(PLATFORM)
+            .with_order(filled)
+            .with_order(pair_order("target", OrderStatus::Open)),
+    )
+    .await;
+
+    router.reconcile_after_reconnect().await;
+
+    assert_eq!(adapter.cancelled_orders(), ["target"]);
+}
+
+#[tokio::test]
+async fn an_oco_pair_still_open_after_a_reconnect_stays_a_pair() {
+    // Some adapters add the group to the orders they list, others do not.
+    for listed_group in [None, Some("pair".to_string())] {
+        let listed = |id| Order {
+            oco_group_id: listed_group.clone(),
+            ..pair_order(id, OrderStatus::Open)
+        };
+        let (router, _rx, adapter) = setup_pair(
+            MockTradingAdapter::new(PLATFORM)
+                .with_order(listed("stop"))
+                .with_order(listed("target")),
+        )
+        .await;
+
+        router.reconcile_after_reconnect().await;
+        assert!(adapter.cancelled_orders().is_empty(), "{listed_group:?}");
+
+        for (event, id, status) in [
+            (OrderEventType::OrderModified, "target", OrderStatus::Open),
+            (OrderEventType::OrderFilled, "stop", OrderStatus::Filled),
+        ] {
+            let order = pair_order(id, status);
+            router.handle_order_event(event, &order, None).await;
+        }
+        assert_eq!(adapter.cancelled_orders(), ["target"], "{listed_group:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_oco_pair_that_both_filled_in_the_gap_is_a_double_exit() {
+    let (router, mut rx, adapter) = setup_pair(
+        MockTradingAdapter::new(PLATFORM)
+            .with_order(pair_order("stop", OrderStatus::Filled))
+            .with_order(pair_order("target", OrderStatus::Filled)),
+    )
+    .await;
+
+    router.reconcile_after_reconnect().await;
+
+    assert_eq!(double_exits(&mut rx), [["stop", "target"]]);
+    assert!(adapter.cancelled_orders().is_empty());
+}
+
+/// The cancel can come too late, or fail. The fill from the gap must then still count.
+#[tokio::test]
+async fn an_oco_order_that_fills_after_the_other_filled_in_the_gap_is_a_double_exit() {
+    let (router, mut rx, adapter) = setup_pair(
+        MockTradingAdapter::new(PLATFORM)
+            .with_order(pair_order("stop", OrderStatus::Filled))
+            .with_order(pair_order("target", OrderStatus::Open))
+            .with_cancel_order_response("target", Err(GatewayError::internal("no answer"))),
+    )
+    .await;
+
+    router.reconcile_after_reconnect().await;
+    assert_eq!(adapter.cancelled_orders(), ["target"]);
+    assert!(double_exits(&mut rx).is_empty());
+
+    let filled = pair_order("target", OrderStatus::Filled);
+    router
+        .handle_order_event(OrderEventType::OrderFilled, &filled, None)
+        .await;
+    assert_eq!(double_exits(&mut rx), [["stop", "target"]]);
 }
