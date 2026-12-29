@@ -38,12 +38,13 @@ pub struct OandaAccount {
 /// Response from `GET /v3/accounts/{id}/orders`.
 #[derive(Debug, Deserialize)]
 pub struct OandaOrdersResponse {
-    /// List of orders.
-    pub orders: Vec<OandaOrder>,
+    /// List of orders, each parsed on its own so that one the gateway cannot
+    /// read does not fail the rest.
+    pub orders: Vec<serde_json::Value>,
 }
 
 /// An Oanda order.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OandaOrder {
     /// Order ID.
@@ -382,8 +383,9 @@ pub struct OandaOrderRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OandaStopLossOnFill {
-    /// Stop loss price.
-    pub price: String,
+    /// Stop loss price. An order placed elsewhere can have a `distance` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
     /// Time in force for the stop loss order (default GTC).
     #[serde(default = "default_gtc")]
     pub time_in_force: String,
@@ -831,7 +833,7 @@ mod tests {
                 position_fill: None,
                 price: None,
                 stop_loss_on_fill: Some(OandaStopLossOnFill {
-                    price: "1.08000".to_string(),
+                    price: Some("1.08000".to_string()),
                     time_in_force: "GTC".to_string(),
                     client_extensions: None,
                 }),
