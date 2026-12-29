@@ -241,3 +241,15 @@ pub fn close_request() -> ClosePositionRequest {
         quantity: None,
     }
 }
+
+/// A streaming message for one subscription, in Saxo's binary envelope.
+pub fn frame(reference_id: &str, payload: &Value) -> Vec<u8> {
+    let payload = payload.to_string();
+    let mut frame = vec![0; 10]; // message id, reserved
+    frame.push(u8::try_from(reference_id.len()).unwrap());
+    frame.extend(reference_id.bytes());
+    frame.push(0); // JSON
+    frame.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
+    frame.extend(payload.bytes());
+    frame
+}

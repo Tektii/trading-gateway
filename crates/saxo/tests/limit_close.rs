@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use helpers::{
-    saxo_order_json, saxo_order_response_json, saxo_position_json, test_adapter, test_credentials,
+    frame, saxo_order_json, saxo_order_response_json, saxo_position_json, test_adapter,
+    test_credentials,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -314,18 +315,6 @@ async fn of_two_limit_closes_for_too_much_the_newer_is_cancelled() {
     cancel_orphans_in_background(&adapter);
 
     assert_eq!(first_cancelled(&server).await, "CLOSE-2");
-}
-
-/// A streaming message for one subscription, in Saxo's binary envelope.
-fn frame(reference_id: &str, payload: &Value) -> Vec<u8> {
-    let payload = payload.to_string();
-    let mut frame = vec![0; 10]; // message id, reserved
-    frame.push(u8::try_from(reference_id.len()).unwrap());
-    frame.extend(reference_id.bytes());
-    frame.push(0); // JSON
-    frame.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
-    frame.extend(payload.bytes());
-    frame
 }
 
 /// Nothing else tells the gateway of a position closed at market, or in Saxo's
