@@ -147,7 +147,8 @@ pub fn saxo_position_json(overrides: &Value) -> Value {
             "AverageOpenPrice": 1.1,
             "CurrentPrice": 1.105,
             "CurrentPriceType": "Bid",
-            "ProfitLossOnTrade": 500.0
+            "ProfitLossOnTrade": 500.0,
+            "ProfitLossOnTradeInBaseCurrency": 470.53
         }
     });
     merge_json(&mut base, overrides);

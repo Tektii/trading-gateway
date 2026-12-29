@@ -59,7 +59,7 @@ async fn get_positions_long() {
     assert_eq!(positions[0].quantity, dec!(100000));
     assert_eq!(positions[0].average_entry_price, dec!(1.1));
     assert_eq!(positions[0].current_price, dec!(1.105));
-    assert_eq!(positions[0].unrealized_pnl, dec!(500));
+    assert_eq!(positions[0].unrealized_pnl, dec!(470.53));
 }
 
 #[tokio::test]
@@ -83,7 +83,8 @@ async fn get_positions_short() {
                     "AverageOpenPrice": 1.1,
                     "CurrentPrice": 1.104,
                     "CurrentPriceType": "Ask",
-                    "ProfitLossOnTrade": -200.0
+                    "ProfitLossOnTrade": -200.0,
+                    "ProfitLossOnTradeInBaseCurrency": -188.21
                 }
             }))]
         }),
@@ -95,7 +96,7 @@ async fn get_positions_short() {
     assert_eq!(positions[0].quantity, dec!(50000));
     assert_eq!(positions[0].average_entry_price, dec!(1.1));
     assert_eq!(positions[0].current_price, dec!(1.104));
-    assert_eq!(positions[0].unrealized_pnl, dec!(-200));
+    assert_eq!(positions[0].unrealized_pnl, dec!(-188.21));
 }
 
 #[tokio::test]

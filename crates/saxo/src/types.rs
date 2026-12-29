@@ -322,13 +322,15 @@ pub struct SaxoNetPositionBase {
 pub struct SaxoNetPositionView {
     /// Average open price.
     pub average_open_price: Option<f64>,
-    /// Price the position would close at now. Saxo sends 0, with a
-    /// `CurrentPriceType` of `None`, when the account may not see the price.
+    /// Current market price. Saxo sends 0, with a `CurrentPriceType` of `None`,
+    /// when the account may not see the price.
     pub current_price: Option<f64>,
-    /// Which price `current_price` is: `Bid`, `Ask`, or `None` for no price.
+    /// Which price `current_price` is: one of Saxo's `PriceType` values, such as
+    /// `Bid`, `Ask` or `LastTraded`. `None` means that there is no price.
     pub current_price_type: Option<String>,
-    /// Unrealized P&L, in the currency the instrument trades in.
-    pub profit_loss_on_trade: Option<f64>,
+    /// Unrealized P&L in the account's currency, as in the account balance.
+    /// `ProfitLossOnTrade` is in the currency the instrument trades in.
+    pub profit_loss_on_trade_in_base_currency: Option<f64>,
 }
 
 /// Response from `GET /trade/v1/infoprices`.
