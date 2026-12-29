@@ -12,7 +12,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -767,9 +767,10 @@ impl ProviderRegistry {
 
             // Before the first event, so that no fill is counted without them.
             let router = event_routers.read().await.get(&platform).cloned();
-            if let Some(router) = router {
-                router.load_after_first_connect().await;
-            }
+            let mut waiting = match router {
+                Some(router) => router.load_after_first_connect(&mut stream).await,
+                None => VecDeque::new(),
+            };
 
             'outer: loop {
                 loop {
@@ -778,7 +779,12 @@ impl ProviderRegistry {
                             info!(platform = %platform, "Platform task received shutdown signal");
                             break 'outer;
                         }
-                        msg = stream.recv() => {
+                        msg = async {
+                            match waiting.pop_front() {
+                                Some(event) => Some(event),
+                                None => stream.recv().await,
+                            }
+                        } => {
                             if let Some(envelope) = msg {
                                 let ProviderEvent { msg: event, engine_event_id, stream: changed } = envelope;
 

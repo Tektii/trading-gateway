@@ -5,8 +5,8 @@
 //! Thread-safe via internal `Mutex`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use tektii_gateway_core::models::{
     OrderRequest, OrderStatus, OrderType, Position, PositionMode, Quote, Trade, TradeQueryParams,
     TradingPlatform,
 };
+use tokio::sync::Semaphore;
 
 use crate::models::{test_account, test_order_handle};
 
@@ -54,6 +55,7 @@ pub struct MockTradingAdapter {
     market_waits: bool,
     first_order_listing_empty: Mutex<bool>,
     first_position_listing_empty: Mutex<bool>,
+    position_gate: Option<Arc<Semaphore>>,
     /// How many times orders were listed.
     order_listings: AtomicUsize,
 }
@@ -89,6 +91,7 @@ impl MockTradingAdapter {
             market_waits: false,
             first_order_listing_empty: Mutex::new(false),
             first_position_listing_empty: Mutex::new(false),
+            position_gate: None,
             order_listings: AtomicUsize::new(0),
         }
     }
@@ -177,6 +180,13 @@ impl MockTradingAdapter {
     pub fn with_empty_account_first(self) -> Self {
         *self.first_position_listing_empty.lock().expect("lock") = true;
         self.with_empty_order_listing_first()
+    }
+
+    /// Make `get_positions()` wait to answer until the gate has a permit.
+    #[must_use]
+    pub fn with_position_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.position_gate = Some(gate);
+        self
     }
 
     /// Make `get_positions()` return an error instead of querying stored positions.
@@ -596,6 +606,9 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_positions(&self, symbol: Option<&str>) -> GatewayResult<Vec<Position>> {
+        if let Some(gate) = &self.position_gate {
+            let _permit = gate.acquire().await.expect("gate open");
+        }
         if std::mem::take(&mut *self.first_position_listing_empty.lock().expect("lock")) {
             return Ok(Vec::new());
         }
