@@ -422,6 +422,10 @@ impl TradingAdapter for TektiiAdapter {
         self.get_orders(params).await
     }
 
+    fn submitted_oco_group_id(&self, order_id: &str) -> Option<String> {
+        self.state_manager.submitted_oco_group_id(order_id)
+    }
+
     /// The engine has no modify, so [`Self::modify_order`] cancels first.
     fn modify_is_atomic(&self) -> bool {
         false

@@ -373,3 +373,35 @@ async fn cancel_all_orders_with_symbol() {
     let result = adapter.cancel_all_orders(Some("BTCUSDT")).await.unwrap();
     assert_eq!(result.cancelled_count, 2);
 }
+
+/// Binance refuses a limit on the open orders, and more than 1000 on the others.
+#[tokio::test]
+async fn a_large_limit_is_sent_only_where_binance_takes_one() {
+    let (server, base_url) = start_mock_server().await;
+    for path in ["/api/v3/openOrders", "/api/v3/allOrders"] {
+        mount_json(&server, "GET", path, 200, json!([])).await;
+    }
+
+    for (status, limit) in [
+        (OrderStatus::Open, None),
+        (OrderStatus::Filled, Some("1000")),
+    ] {
+        let params = OrderQueryParams {
+            symbol: Some("BTCUSDT".to_string()),
+            status: Some(vec![status]),
+            limit: Some(u32::MAX),
+            ..Default::default()
+        };
+        let adapter = test_spot_adapter(&base_url);
+        adapter.get_orders(&params).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let mut sent = requests.last().unwrap().url.query_pairs();
+        let sent = sent.find(|(key, _)| key == "limit");
+        assert_eq!(
+            sent.as_ref().map(|(_, value)| &**value),
+            limit,
+            "{status:?}"
+        );
+    }
+}

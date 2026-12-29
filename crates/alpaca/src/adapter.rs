@@ -11,7 +11,7 @@ use super::types::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -49,8 +49,11 @@ use tektii_gateway_core::models::{
     Account, Bar, BarParams, CancelAllResult, CancelOrderResult, Capabilities,
     ClosePositionRequest, ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order,
     OrderHandle, OrderQueryParams, OrderStatus, Position, Quote, Trade, TradeQueryParams,
-    TradingPlatform,
+    TradingPlatform, same_symbol,
 };
+
+/// The most orders Alpaca lists in one response.
+const MAX_ORDERS_LISTED: u32 = 500;
 
 const ALPACA_DATA_URL: &str = "https://data.alpaca.markets";
 
@@ -948,6 +951,10 @@ impl TradingAdapter for AlpacaAdapter {
         self.get_order_history_internal(params).await
     }
 
+    fn submitted_oco_group_id(&self, order_id: &str) -> Option<String> {
+        self.state_manager.submitted_oco_group_id(order_id)
+    }
+
     async fn modify_order(
         &self,
         order_id: &str,
@@ -970,9 +977,7 @@ impl TradingAdapter for AlpacaAdapter {
     }
 
     async fn get_trades(&self, params: &TradeQueryParams) -> GatewayResult<Vec<Trade>> {
-        let response = self.get_trades_internal(params.symbol.as_deref()).await?;
-
-        Ok(response)
+        self.get_trades_internal(params).await
     }
 
     async fn get_positions(&self, symbol: Option<&str>) -> GatewayResult<Vec<Position>> {
@@ -1668,6 +1673,30 @@ impl AlpacaAdapter {
             }
         }
     }
+
+    /// The filters Alpaca applies to a list of orders, which it returns newest first.
+    ///
+    /// It is not told of `since`: that would bring in no order the page does not
+    /// already hold, and Alpaca leaves out one placed at exactly that time.
+    fn list_query(params: &OrderQueryParams) -> String {
+        let mut query = String::new();
+        if let Some(symbol) = &params.symbol {
+            query.push_str(&format!("&symbols={symbol}"));
+        }
+        if let Some(limit) = params.limit {
+            query.push_str(&format!("&limit={}", limit.min(MAX_ORDERS_LISTED)));
+        }
+        if let Some(until) = params.until {
+            query.push_str(&format!("&until={}", Self::query_time(until)));
+        }
+        query
+    }
+
+    /// A time for a query string, in which `+00:00` would be read as a space.
+    fn query_time(time: DateTime<Utc>) -> String {
+        time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+    }
+
     async fn get_orders_internal(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
         let (api_key, api_secret) = self.credentials();
 
@@ -1680,36 +1709,15 @@ impl AlpacaAdapter {
         // apart from now carrying `parent_order_id`.
         url.push_str("/v2/orders?nested=true");
 
-        if let Some(statuses) = &params.status {
-            let alpaca_status = if statuses.iter().any(|s| {
-                matches!(
-                    s,
-                    tektii_gateway_core::models::OrderStatus::Pending
-                        | tektii_gateway_core::models::OrderStatus::PendingCancel
-                        | tektii_gateway_core::models::OrderStatus::Open
-                        | tektii_gateway_core::models::OrderStatus::PartiallyFilled
-                )
-            }) {
-                "open"
-            } else {
-                "closed"
-            };
-            url.push_str("&status=");
-            url.push_str(alpaca_status);
-        }
-        if let Some(symbol) = &params.symbol {
-            url.push_str("&symbols=");
-            url.push_str(symbol);
-        }
-        if let Some(limit) = params.limit {
-            url.push_str(&format!("&limit={limit}"));
-        }
-        if let Some(since) = &params.since {
-            url.push_str(&format!("&after={}", since.to_rfc3339()));
-        }
-        if let Some(until) = &params.until {
-            url.push_str(&format!("&until={}", until.to_rfc3339()));
-        }
+        let statuses = params.status.as_deref().unwrap_or_default();
+        url.push_str(if !params.can_match_ended() {
+            "&status=open"
+        } else if statuses.is_empty() || statuses.iter().any(|status| !status.is_terminal()) {
+            "&status=all"
+        } else {
+            "&status=closed"
+        });
+        url.push_str(&Self::list_query(params));
 
         let translation_time = translation_start.elapsed();
         debug!(
@@ -2154,13 +2162,19 @@ impl AlpacaAdapter {
             })
             .collect()
     }
-    async fn get_trades_internal(&self, symbol: Option<&str>) -> GatewayResult<Vec<Trade>> {
+    async fn get_trades_internal(&self, params: &TradeQueryParams) -> GatewayResult<Vec<Trade>> {
         let (api_key, api_secret) = self.credentials();
+
+        // The largest page Alpaca serves, newest first.
+        let mut url = format!("{}/v2/account/activities/FILL?page_size=100", self.base_url);
+        if let Some(until) = params.until {
+            url.push_str(&format!("&until={}", Self::query_time(until)));
+        }
 
         let downstream_start = Instant::now();
         let activities_response = self
             .client
-            .get(format!("{}/v2/account/activities/FILL", self.base_url))
+            .get(url)
             .header("APCA-API-KEY-ID", api_key)
             .header("APCA-API-SECRET-KEY", api_secret)
             .send()
@@ -2201,8 +2215,9 @@ impl AlpacaAdapter {
             .await
             .map_err(|e| GatewayError::internal(format!("Failed to parse activities: {e}")))?;
 
-        let filtered_activities: Vec<_> = if let Some(sym) = symbol {
-            activities.into_iter().filter(|a| a.symbol == sym).collect()
+        let filtered_activities: Vec<_> = if let Some(symbol) = &params.symbol {
+            let traded = |a: &AlpacaActivity| same_symbol(&a.symbol, symbol);
+            activities.into_iter().filter(traded).collect()
         } else {
             activities
         };
@@ -2247,22 +2262,7 @@ impl AlpacaAdapter {
         let mut url = String::with_capacity(self.base_url.len() + 128);
         url.push_str(&self.base_url);
         url.push_str("/v2/orders?status=all&nested=true");
-
-        if let Some(symbol) = &params.symbol {
-            url.push_str(&format!("&symbols={symbol}"));
-        }
-
-        if let Some(limit) = params.limit {
-            url.push_str(&format!("&limit={limit}"));
-        }
-
-        if let Some(since) = &params.since {
-            url.push_str(&format!("&after={}", since.to_rfc3339()));
-        }
-
-        if let Some(until) = &params.until {
-            url.push_str(&format!("&until={}", until.to_rfc3339()));
-        }
+        url.push_str(&Self::list_query(params));
 
         let translation_time = translation_start.elapsed();
         debug!(

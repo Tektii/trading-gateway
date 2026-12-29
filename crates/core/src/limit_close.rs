@@ -19,6 +19,7 @@ use crate::circuit_breaker::without_counting_failures;
 use crate::error::{GatewayError, GatewayResult};
 use crate::models::{
     Order, OrderHandle, OrderQueryParams, OrderRequest, OrderStatus, Position, PositionSide, Side,
+    same_symbol,
 };
 
 const CLIENT_ORDER_ID_PREFIX: &str = "limit-close-";
@@ -276,7 +277,5 @@ async fn named_position_covers(
 
 /// Whether an order in `symbol` on `side` would close `position`.
 pub(crate) fn closes(symbol: &str, side: Side, position: &Position) -> bool {
-    // Alpaca writes a crypto pair as BTC/USD on orders and BTCUSD on positions.
-    let same_symbol = symbol.replace('/', "") == position.symbol.replace('/', "");
-    same_symbol && side == closing_side(position.side)
+    same_symbol(symbol, &position.symbol) && side == closing_side(position.side)
 }

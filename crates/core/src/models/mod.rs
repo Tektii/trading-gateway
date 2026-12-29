@@ -45,6 +45,14 @@ pub(crate) enum OneOrMany<T> {
     One(T),
 }
 
+/// Whether two symbols name the same instrument.
+///
+/// Alpaca writes a crypto pair as BTC/USD on orders and BTCUSD on positions.
+#[must_use]
+pub fn same_symbol(a: &str, b: &str) -> bool {
+    a.replace('/', "") == b.replace('/', "")
+}
+
 /// Order side (buy or sell)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
