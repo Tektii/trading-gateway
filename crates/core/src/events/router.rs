@@ -477,10 +477,8 @@ impl EventRouter {
 
         // Partial fills do NOT trigger sibling cancellation.
         // Manual cancellations do NOT cascade (user intent respected).
-        if matches!(
-            event,
-            OrderEventType::OrderFilled | OrderEventType::OrderRejected
-        ) && let Some(adapter) = self.adapter.get()
+        if Self::ends_oco_group(event)
+            && let Some(adapter) = self.adapter.get()
         {
             self.cancel_oco_siblings(event, order, adapter.as_ref())
                 .await;
@@ -852,8 +850,17 @@ impl EventRouter {
             | OrderEventType::OrderExpired => {
                 // Remove from active orders (terminal state)
                 let _ = self.state_manager.remove_order(&order.id);
+                self.state_manager.settle_oco_group(&order.id);
             }
         }
+    }
+
+    /// Whether an event of one order cancels the others of its OCO group.
+    const fn ends_oco_group(event: OrderEventType) -> bool {
+        matches!(
+            event,
+            OrderEventType::OrderFilled | OrderEventType::OrderRejected
+        )
     }
 
     /// Check if an event type represents a fill.
@@ -1031,11 +1038,12 @@ impl EventRouter {
         adapter: &dyn TradingAdapter,
     ) {
         // Fall back to StateManager lookup — provider WebSocket events may not
-        // populate oco_group_id on the order itself.
+        // populate oco_group_id on the order itself. Having ended, the order may be
+        // out of its group by now.
         let group_id = filled_order
             .oco_group_id
             .clone()
-            .or_else(|| self.state_manager.get_oco_group_id(&filled_order.id));
+            .or_else(|| self.state_manager.submitted_oco_group_id(&filled_order.id));
 
         let Some(group_id) = group_id else {
             return;
@@ -1574,9 +1582,10 @@ impl EventRouter {
     /// 2. Queries the provider for each order's fresh status (with per-query timeout)
     /// 3. Detects status changes (fills, cancellations, partial fills)
     /// 4. Applies them (state update, exit handler routing)
-    /// 5. Syncs state with fresh provider data (open orders + positions)
-    /// 6. Sends the missed order events to strategies, also if the sync failed
-    /// 7. Broadcasts `ConnectionEventType::Connected` only if state sync succeeded
+    /// 5. Cancels the other orders of an OCO group when one filled or was rejected
+    /// 6. Syncs state with fresh provider data (open orders + positions)
+    /// 7. Sends the missed order events to strategies, also if the sync failed
+    /// 8. Broadcasts `ConnectionEventType::Connected` only if state sync succeeded
     ///
     /// The missed events are sent BEFORE the Connected event so strategies
     /// can process missed fills before resuming normal operation.
@@ -1646,6 +1655,9 @@ impl EventRouter {
         // Positions that seem to have closed. The fills are not in the order they
         // happened and some may be missing, so the broker's positions decide.
         let mut closed = Vec::new();
+        // Orders whose OCO group is now to be cancelled, once it is known which others
+        // of the group ended too.
+        let mut ended_oco_orders = Vec::new();
 
         // Bounded to 10 concurrent requests to avoid overwhelming the broker API
         let fetch_results: Vec<_> =
@@ -1693,6 +1705,7 @@ impl EventRouter {
                     missed.extend(cached.map(|c| {
                         self.unknown_order(&c, "filled, but the broker did not say how much")
                     }));
+                    ended_oco_orders.push((OrderEventType::OrderFilled, provider_order));
                 }
                 Ok(provider_order) => {
                     // Noted by the lookup, so it is not in the copy from before it.
@@ -1732,6 +1745,9 @@ impl EventRouter {
                             }
                         }
                         self.release_exits_of_ended_order(event_type, &order).await;
+                        if Self::ends_oco_group(event_type) {
+                            ended_oco_orders.push((event_type, order.clone()));
+                        }
 
                         self.order_events_processed.fetch_add(1, Ordering::Relaxed);
                         // Its replacement is still working. A strategy told of a
@@ -1772,6 +1788,11 @@ impl EventRouter {
                     missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 }
             }
+        }
+
+        for (event, order) in &ended_oco_orders {
+            self.cancel_oco_siblings(*event, order, adapter.as_ref())
+                .await;
         }
 
         // Only broadcast Connected if both the orders and positions queries succeed.

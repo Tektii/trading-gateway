@@ -131,15 +131,15 @@ impl StateManager {
     ///
     /// This performs a full sync, replacing all cached state with fresh data
     /// from the provider. Exit order tracking is NOT preserved - that's handled
-    /// separately by the Exit Handler. OCO groups are also cleared since they
-    /// are client-side concepts not stored by providers.
+    /// separately by the Exit Handler. OCO groups are kept, as providers do not store
+    /// them: one that lists an order without its group has not ended the group. So are
+    /// the fills of a group that still has an order to cancel or to fill.
     pub fn sync_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
         self.orders.clear();
         self.positions.clear();
         self.position_by_symbol.clear();
-        self.oco_groups.clear();
-        self.oco_fills.clear();
-        self.ended_oco_orders.clear();
+        self.oco_fills
+            .retain(|group_id, _| !self.get_oco_siblings(group_id, "").is_empty());
         self.filled_positions.clear();
         self.load_from_provider(orders, positions);
     }
@@ -267,10 +267,15 @@ impl StateManager {
     /// Insert or update an order.
     ///
     /// If the order's `oco_group_id` has changed from a previous upsert,
-    /// the old group index will be cleaned up automatically.
+    /// the old group index will be cleaned up automatically. An order without one keeps
+    /// the group it was submitted with, as providers often leave it out.
     ///
     /// Uses atomic insert to avoid TOCTOU race conditions.
     pub fn upsert_order(&self, order: &Order) {
+        let oco_group_id = order
+            .oco_group_id
+            .clone()
+            .or_else(|| self.submitted_oco_group_id(&order.id));
         let cached = CachedOrder {
             order_id: order.id.clone(),
             symbol: order.symbol.clone(),
@@ -279,7 +284,7 @@ impl StateManager {
             filled_quantity: order.filled_quantity,
             status: order.status,
             position_id: order.position_id.clone(),
-            oco_group_id: order.oco_group_id.clone(),
+            oco_group_id: oco_group_id.clone(),
             replaced: false,
         };
 
@@ -287,7 +292,7 @@ impl StateManager {
         let old_cached = self.orders.insert(order.id.clone(), cached);
 
         if let Some(ref old) = old_cached
-            && old.oco_group_id != order.oco_group_id
+            && old.oco_group_id != oco_group_id
             && let Some(ref old_group_id) = old.oco_group_id
             && let Some(mut orders) = self.oco_groups.get_mut(old_group_id)
         {
@@ -298,9 +303,9 @@ impl StateManager {
             }
         }
 
-        if let Some(ref group_id) = order.oco_group_id {
+        if let Some(group_id) = oco_group_id {
             self.oco_groups
-                .entry(group_id.clone())
+                .entry(group_id)
                 .or_default()
                 .insert(order.id.clone());
         }
@@ -340,20 +345,23 @@ impl StateManager {
     pub fn remove_order(&self, order_id: &str) -> bool {
         self.retire_counted_fill(order_id);
 
-        if let Some((_, order)) = self.orders.remove(order_id) {
-            if let Some(ref group_id) = order.oco_group_id
-                && let Some(mut orders) = self.oco_groups.get_mut(group_id)
-            {
-                orders.remove(order_id);
-                if orders.is_empty() {
-                    drop(orders); // release lock before removing the group entry
-                    self.oco_groups.remove(group_id);
-                }
+        let removed = self.orders.remove(order_id).map(|(_, order)| order);
+        let was_cached = removed.is_some();
+
+        // A sync drops an order that the provider no longer lists, but not its group.
+        let group_id = removed
+            .and_then(|order| order.oco_group_id)
+            .or_else(|| self.submitted_oco_group_id(order_id));
+        if let Some(group_id) = group_id
+            && let Some(mut orders) = self.oco_groups.get_mut(&group_id)
+        {
+            orders.remove(order_id);
+            if orders.is_empty() {
+                drop(orders); // release lock before removing the group entry
+                self.oco_groups.remove(&group_id);
             }
-            true
-        } else {
-            false
         }
+        was_cached
     }
 
     #[must_use]
@@ -480,8 +488,6 @@ impl StateManager {
     }
 
     /// The OCO group an order was submitted with, even if it has since ended.
-    ///
-    /// For reporting only: [`Self::get_oco_group_id`] says which group still acts on it.
     #[must_use]
     pub fn submitted_oco_group_id(&self, order_id: &str) -> Option<String> {
         let group_id = self.submitted_oco_groups.get(order_id)?;
@@ -544,6 +550,18 @@ impl StateManager {
                 vacant.insert(new_record);
                 None
             }
+        }
+    }
+
+    /// Forget the fill of a group that has no order left, now that one ended unfilled.
+    ///
+    /// The strategy can use the group's ID again, and that fill is not one of the new
+    /// group.
+    pub fn settle_oco_group(&self, ended_order_id: &str) {
+        if let Some(group_id) = self.submitted_oco_group_id(ended_order_id)
+            && self.get_oco_siblings(&group_id, ended_order_id).is_empty()
+        {
+            self.clear_oco_fill(&group_id);
         }
     }
 
