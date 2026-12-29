@@ -133,18 +133,21 @@ pub fn saxo_order_response_json(order_id: &str) -> Value {
     json!({ "OrderId": order_id })
 }
 
-/// Net position with optional overrides.
+/// Net position with optional overrides, in the shape Saxo sends: what is held
+/// in `NetPositionBase`, prices and profit in `NetPositionView`.
 pub fn saxo_position_json(overrides: &Value) -> Value {
     let mut base = json!({
         "NetPositionId": "POS-1",
         "NetPositionBase": {
             "Uic": 21,
             "AssetType": "FxSpot",
-            "Amount": 100_000.0,
+            "Amount": 100_000.0
+        },
+        "NetPositionView": {
             "AverageOpenPrice": 1.1,
-            "MarketValue": 100_500.0,
-            "ProfitLossOnTrade": 500.0,
-            "CurrentPrice": 1.105
+            "CurrentPrice": 1.105,
+            "CurrentPriceType": "Bid",
+            "ProfitLossOnTrade": 500.0
         }
     });
     merge_json(&mut base, overrides);

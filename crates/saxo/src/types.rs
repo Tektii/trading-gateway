@@ -299,9 +299,9 @@ pub struct SaxoNetPosition {
     pub net_position_id: String,
     /// Base data for the position.
     pub net_position_base: SaxoNetPositionBase,
-    /// Display and computed data (P&L, etc.).
+    /// Prices and profit.
     #[serde(default)]
-    pub net_position_view: Option<serde_json::Value>,
+    pub net_position_view: Option<SaxoNetPositionView>,
 }
 
 /// Core data of a net position.
@@ -314,18 +314,19 @@ pub struct SaxoNetPositionBase {
     pub asset_type: String,
     /// Signed amount (positive=long, negative=short).
     pub amount: f64,
+}
+
+/// Prices and profit of a net position.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoNetPositionView {
     /// Average open price.
-    #[serde(default)]
-    pub average_open_price: f64,
-    /// Current market value.
-    #[serde(default)]
-    pub market_value: f64,
-    /// Unrealized P&L.
-    #[serde(default)]
-    pub profit_loss_on_trade: f64,
-    /// Current price.
-    #[serde(default)]
-    pub current_price: f64,
+    pub average_open_price: Option<f64>,
+    /// Price the position would close at now. Saxo sends 0, with a
+    /// `CurrentPriceType` of `None`, when the account may not see the price.
+    pub current_price: Option<f64>,
+    /// Unrealized P&L, in the currency the instrument trades in.
+    pub profit_loss_on_trade: Option<f64>,
 }
 
 /// Response from `GET /trade/v1/infoprices`.

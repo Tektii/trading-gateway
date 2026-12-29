@@ -503,6 +503,12 @@ impl SaxoAdapter {
             )
         };
 
+        let view = pos.net_position_view.unwrap_or_default();
+        let decimal = |value: Option<f64>| {
+            value
+                .and_then(rust_decimal::prelude::FromPrimitive::from_f64)
+                .unwrap_or_default()
+        };
         let now = chrono::Utc::now();
 
         Ok(Position {
@@ -510,16 +516,9 @@ impl SaxoAdapter {
             symbol,
             side,
             quantity,
-            average_entry_price: rust_decimal::prelude::FromPrimitive::from_f64(
-                base.average_open_price,
-            )
-            .unwrap_or_default(),
-            current_price: rust_decimal::prelude::FromPrimitive::from_f64(base.current_price)
-                .unwrap_or_default(),
-            unrealized_pnl: rust_decimal::prelude::FromPrimitive::from_f64(
-                base.profit_loss_on_trade,
-            )
-            .unwrap_or_default(),
+            average_entry_price: decimal(view.average_open_price),
+            current_price: decimal(view.current_price),
+            unrealized_pnl: decimal(view.profit_loss_on_trade),
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,
