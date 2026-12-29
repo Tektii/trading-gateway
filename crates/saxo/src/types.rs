@@ -317,7 +317,7 @@ pub struct SaxoNetPositionBase {
 }
 
 /// Prices and profit of a net position.
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SaxoNetPositionView {
     /// Average open price.
@@ -325,6 +325,8 @@ pub struct SaxoNetPositionView {
     /// Price the position would close at now. Saxo sends 0, with a
     /// `CurrentPriceType` of `None`, when the account may not see the price.
     pub current_price: Option<f64>,
+    /// Which price `current_price` is: `Bid`, `Ask`, or `None` for no price.
+    pub current_price_type: Option<String>,
     /// Unrealized P&L, in the currency the instrument trades in.
     pub profit_loss_on_trade: Option<f64>,
 }

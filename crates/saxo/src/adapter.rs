@@ -503,12 +503,28 @@ impl SaxoAdapter {
             )
         };
 
-        let view = pos.net_position_view.unwrap_or_default();
-        let decimal = |value: Option<f64>| {
+        let view = pos.net_position_view.clone().unwrap_or_default();
+        let current_price = view
+            .current_price
+            .filter(|_| view.current_price_type.as_deref() != Some("None"));
+        // `Position` cannot say that a value is unknown, and failing the read would
+        // keep the position from being closed, so the log has to tell.
+        let decimal = |field: &str, value: Option<f64>| {
             value
                 .and_then(rust_decimal::prelude::FromPrimitive::from_f64)
-                .unwrap_or_default()
+                .unwrap_or_else(|| {
+                    warn!(
+                        position_id = %pos.net_position_id,
+                        symbol = %symbol,
+                        field,
+                        "Saxo gave no value for a position field, so it is reported as 0"
+                    );
+                    Decimal::ZERO
+                })
         };
+        let average_entry_price = decimal("average_entry_price", view.average_open_price);
+        let current_price = decimal("current_price", current_price);
+        let unrealized_pnl = decimal("unrealized_pnl", view.profit_loss_on_trade);
         let now = chrono::Utc::now();
 
         Ok(Position {
@@ -516,9 +532,9 @@ impl SaxoAdapter {
             symbol,
             side,
             quantity,
-            average_entry_price: decimal(view.average_open_price),
-            current_price: decimal(view.current_price),
-            unrealized_pnl: decimal(view.profit_loss_on_trade),
+            average_entry_price,
+            current_price,
+            unrealized_pnl,
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,
