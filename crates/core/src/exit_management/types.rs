@@ -598,7 +598,8 @@ impl ExitEntry {
         )
     }
 
-    /// Whether this exit has been given no fill of its entry order yet.
+    /// Whether this exit has been given no fill of its entry order that opened a
+    /// position yet.
     ///
     /// A fill that beat registration may still be waiting in the handler's buffer.
     #[must_use]

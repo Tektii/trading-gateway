@@ -57,7 +57,7 @@ pub fn is_limit_close(order: &Order) -> bool {
     order.client_order_id.as_deref().is_some_and(is_marker)
 }
 
-const fn closing_side(position: PositionSide) -> Side {
+pub(crate) const fn closing_side(position: PositionSide) -> Side {
     match position {
         PositionSide::Long => Side::Sell,
         PositionSide::Short => Side::Buy,
@@ -225,7 +225,7 @@ async fn cancel_if_orphaned(
         .filter(|id| positions.iter().any(|held| held.id == *id));
     let held = positions.iter().position(|held| {
         named.is_none_or(|id| held.id == id)
-            && closes(&order, held)
+            && closes(&order.symbol, order.side, held)
             && order.remaining_quantity <= held.quantity
     });
     if let Some(held) = held
@@ -274,8 +274,9 @@ async fn named_position_covers(
     }
 }
 
-fn closes(order: &Order, position: &Position) -> bool {
+/// Whether an order in `symbol` on `side` would close `position`.
+pub(crate) fn closes(symbol: &str, side: Side, position: &Position) -> bool {
     // Alpaca writes a crypto pair as BTC/USD on orders and BTCUSD on positions.
-    let same_symbol = order.symbol.replace('/', "") == position.symbol.replace('/', "");
-    same_symbol && order.side == closing_side(position.side)
+    let same_symbol = symbol.replace('/', "") == position.symbol.replace('/', "");
+    same_symbol && side == closing_side(position.side)
 }

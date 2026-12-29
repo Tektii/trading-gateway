@@ -14,6 +14,7 @@ use tektii_gateway_core::error::GatewayResult;
 use tektii_gateway_core::exit_management::{
     CancelExitResult, ExitHandling, FailedExitInfo, PlacementResult,
 };
+use tektii_gateway_core::models::PositionSide;
 
 /// A recorded `handle_fill` call.
 #[derive(Debug, Clone)]
@@ -21,7 +22,7 @@ pub struct HandleFillCall {
     pub primary_order_id: String,
     pub filled_qty: Decimal,
     pub total_qty: Decimal,
-    pub position_qty: Option<Decimal>,
+    pub opened_qty: Option<Decimal>,
     pub position_id: Option<String>,
 }
 
@@ -69,7 +70,7 @@ impl ExitHandling for MockExitHandler {
         primary_order_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
         _adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
@@ -77,7 +78,7 @@ impl ExitHandling for MockExitHandler {
             primary_order_id: primary_order_id.to_string(),
             filled_qty,
             total_qty,
-            position_qty,
+            opened_qty,
             position_id: position_id.map(ToString::to_string),
         });
         Vec::new()
@@ -104,6 +105,7 @@ impl ExitHandling for MockExitHandler {
     async fn cancel_for_position_close(
         &self,
         _symbol: &str,
+        _side: PositionSide,
         _position_id: Option<&str>,
         _adapter: &dyn TradingAdapter,
     ) -> Vec<String> {

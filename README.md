@@ -432,6 +432,7 @@ The gateway provides broker-agnostic exit management — stop-loss, take-profit,
 
 1. Place an order with `stop_loss` and/or `take_profit` fields — the gateway registers these as pending exit orders.
 2. When the parent order fills, the gateway detects the fill and places the exit orders with the broker.
+3. Exits the gateway places itself cover only what the order opened. An order that just closes a position gets none; one that reverses it gets exits for the new position, and those of the old one are cancelled.
 
 Exits the gateway manages itself do not survive a restart — see [After a Restart](#after-a-restart).
 

@@ -11,11 +11,12 @@ use std::time::Duration;
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use tektii_gateway_core::adapter::BracketStrategy;
+use tektii_gateway_core::adapter::{BracketStrategy, TradingAdapter};
+use tektii_gateway_core::error::GatewayError;
 use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
 use tektii_gateway_core::models::{
-    Order, OrderHandle, OrderStatus, Position, PositionSide, Side, TradingPlatform,
+    Order, OrderHandle, OrderStatus, OrderType, Position, PositionSide, Side, TradingPlatform,
 };
 use tektii_gateway_core::websocket::messages::{
     InternalTradingEvent, OrderContext, OrderEventType, PositionEventType, WsMessage,
@@ -39,8 +40,13 @@ struct Fixture {
 impl Fixture {
     /// `order_ids` are the ids the broker gives accepted orders, in order.
     async fn new(platform: TradingPlatform, order_ids: &[&str]) -> Self {
+        Self::with_adapter(MockTradingAdapter::new(platform), order_ids).await
+    }
+
+    async fn with_adapter(adapter: MockTradingAdapter, order_ids: &[&str]) -> Self {
+        let platform = adapter.platform();
         let adapter = order_ids.iter().fold(
-            MockTradingAdapter::new(platform).with_bracket_strategy(BracketStrategy::PendingSlTp),
+            adapter.with_bracket_strategy(BracketStrategy::PendingSlTp),
             |adapter, id| {
                 adapter.with_submit_order_response(Ok(OrderHandle {
                     id: (*id).to_string(),
@@ -65,8 +71,12 @@ impl Fixture {
         }
     }
 
-    /// Submit an order with a stop-loss.
+    /// Submit an order for 1 with a stop-loss.
     async fn submit(&self, side: &str) {
+        self.submit_for(side, "1").await;
+    }
+
+    async fn submit_for(&self, side: &str, quantity: &str) {
         let stop = if side == "BUY" { "90" } else { "110" };
         let response = reqwest::Client::new()
             .post(format!("{}/orders", self.gw.base_url()))
@@ -74,7 +84,7 @@ impl Fixture {
                 "symbol": SYMBOL,
                 "side": side,
                 "order_type": "MARKET",
-                "quantity": "1",
+                "quantity": quantity,
                 "stop_loss": stop,
             }))
             .send()
@@ -117,6 +127,25 @@ impl Fixture {
         })
         .await
         .expect("position report was not processed");
+    }
+
+    /// The side and size of each stop sent to the broker so far.
+    fn stops(&self) -> Vec<(Side, Decimal)> {
+        self.adapter
+            .submitted_orders()
+            .iter()
+            .filter(|order| order.order_type == OrderType::Stop)
+            .map(|order| (order.side, order.quantity))
+            .collect()
+    }
+
+    fn is_waiting_to_place_exits(&self, order_id: &str) -> bool {
+        self.gw
+            .state
+            .exit_handler_registry()
+            .get(&self.adapter.platform())
+            .expect("exit handler registered")
+            .has_pending_for_primary(order_id)
     }
 
     fn position(&self) -> Option<Decimal> {
@@ -341,7 +370,7 @@ async fn closing_one_position_keeps_an_exit_not_yet_placed_for_another() {
         }
 
         exits
-            .cancel_for_position_close(SYMBOL, Some("pos-1"), &adapter)
+            .cancel_for_position_close(SYMBOL, PositionSide::Long, Some("pos-1"), &adapter)
             .await;
         exits.process_buffered_fill("entry-2", &adapter).await;
         exits
@@ -351,4 +380,140 @@ async fn closing_one_position_keeps_an_exit_not_yet_placed_for_another() {
         let covered: Decimal = adapter.submitted_orders().iter().map(|o| o.quantity).sum();
         assert_eq!(covered, dec!(1), "first fill of {first_fill}");
     }
+}
+
+/// Both kinds of provider can net: one that names positions does so on every fill
+/// except one that only closes.
+#[tokio::test]
+async fn reversing_a_position_swaps_its_stop_for_one_of_the_new_size() {
+    for platform in [NETTING, HEDGING] {
+        for new_size in [dec!(1), dec!(2)] {
+            let f = Fixture::new(platform, &["entry", "stop", "reversal", "new-stop"]).await;
+            f.submit("BUY").await;
+            let entry = filled("entry", Side::Buy, dec!(1), dec!(1));
+            f.fill(on_position("pos", entry)).await;
+
+            let sold = new_size + dec!(1);
+            f.submit_for("SELL", &sold.to_string()).await;
+            let reversal = filled("reversal", Side::Sell, sold, sold);
+            f.fill(on_position("pos", reversal)).await;
+
+            let case = format!("{platform}, new size {new_size}");
+            assert_eq!(f.adapter.cancelled_orders(), ["stop"], "{case}");
+            assert_eq!(
+                f.stops(),
+                [(Side::Sell, dec!(1)), (Side::Buy, new_size)],
+                "{case}"
+            );
+            let position = f.router.state_manager().get_position_by_symbol(SYMBOL);
+            let position = position.expect("a position is left");
+            assert_eq!(position.side, PositionSide::Short, "{case}");
+            assert_eq!(position.quantity, new_size, "{case}");
+        }
+    }
+}
+
+/// The fill of a market order can arrive before the broker's answer to its submit.
+#[tokio::test]
+async fn an_order_that_only_closes_places_no_stop() {
+    for platform in [NETTING, HEDGING] {
+        for fill_first in [false, true] {
+            let f = Fixture::new(platform, &["entry", "stop", "close"]).await;
+            f.submit("BUY").await;
+            let entry = filled("entry", Side::Buy, dec!(1), dec!(1));
+            f.fill(on_position("pos", entry)).await;
+
+            let close = filled("close", Side::Sell, dec!(1), dec!(1));
+            if fill_first {
+                f.fill(close).await;
+                f.submit("SELL").await;
+            } else {
+                f.submit("SELL").await;
+                f.fill(close).await;
+            }
+
+            let case = format!("{platform}, fill first: {fill_first}");
+            assert_eq!(f.stops(), [(Side::Sell, dec!(1))], "{case}");
+            assert_eq!(f.adapter.cancelled_orders(), ["stop"], "{case}");
+            assert!(!f.is_waiting_to_place_exits("close"), "{case}");
+        }
+    }
+}
+
+/// The part that closes the old position gets no stop, the part that opens the new
+/// one does.
+#[tokio::test]
+async fn a_reversal_that_fills_in_parts_protects_only_what_each_part_opens() {
+    for platform in [NETTING, HEDGING] {
+        let f = Fixture::new(platform, &["entry", "stop", "reversal", "new-stop"]).await;
+        f.submit("BUY").await;
+        let entry = filled("entry", Side::Buy, dec!(1), dec!(1));
+        f.fill(on_position("pos", entry)).await;
+        f.submit_for("SELL", "3").await;
+
+        f.fill(filled("reversal", Side::Sell, dec!(1), dec!(3)))
+            .await;
+        assert_eq!(f.stops(), [(Side::Sell, dec!(1))], "{platform}");
+
+        for total in [dec!(2), dec!(3)] {
+            let reversal = filled("reversal", Side::Sell, total, dec!(3));
+            f.fill(on_position("pos", reversal)).await;
+        }
+
+        assert_eq!(f.adapter.cancelled_orders(), ["stop"], "{platform}");
+        assert_eq!(
+            f.stops()[1..],
+            [(Side::Buy, dec!(1)), (Side::Buy, dec!(1))],
+            "{platform}"
+        );
+    }
+}
+
+/// The gateway does not know of a position held since before it started. It then
+/// takes the sale of it for a new short, and the next buy for the close of that.
+#[tokio::test]
+async fn an_entry_keeps_its_stop_when_the_gateway_miscounted_the_position() {
+    let long = Position {
+        symbol: SYMBOL.to_string(),
+        side: PositionSide::Long,
+        quantity: dec!(1),
+        ..test_position()
+    };
+    let brokers = [
+        MockTradingAdapter::new(NETTING).with_position(long),
+        // One that cannot say what is held.
+        MockTradingAdapter::new(NETTING)
+            .with_get_positions_error(GatewayError::internal("unavailable")),
+    ];
+    for broker in brokers {
+        let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+        f.fill(filled("old", Side::Sell, dec!(1), dec!(1))).await;
+
+        f.submit("BUY").await;
+        f.fill(filled("entry", Side::Buy, dec!(1), dec!(1))).await;
+
+        assert_eq!(f.stops(), [(Side::Sell, dec!(1))]);
+        assert!(f.adapter.cancelled_orders().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn exits_are_released_when_the_rest_of_a_closing_order_is_cancelled() {
+    let f = Fixture::new(NETTING, &["entry", "stop", "close"]).await;
+    f.submit("BUY").await;
+    f.fill(filled("entry", Side::Buy, dec!(1), dec!(1))).await;
+    f.submit_for("SELL", "2").await;
+    let partly = filled("close", Side::Sell, dec!(1), dec!(2));
+    f.fill(partly.clone()).await;
+    assert!(f.is_waiting_to_place_exits("close"));
+
+    let cancelled = Order {
+        status: OrderStatus::Cancelled,
+        ..partly
+    };
+    f.router
+        .handle_order_event(OrderEventType::OrderCancelled, &cancelled, None)
+        .await;
+
+    assert!(!f.is_waiting_to_place_exits("close"));
 }

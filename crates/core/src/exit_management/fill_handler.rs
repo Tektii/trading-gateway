@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::adapter::TradingAdapter;
 use crate::error::GatewayError;
+use crate::limit_close::closes;
 use crate::models::OrderRequest;
 
 use super::handler::BufferedFill;
@@ -86,13 +87,14 @@ impl ExitHandler {
     /// Handle a fill event for a primary order.
     ///
     /// Processes all pending exit entries for the given primary order,
-    /// placing proportional orders based on the fill quantity.
+    /// placing proportional orders based on the fill quantity. `opened_qty` is the part
+    /// of it that opened or added to a position, or `None` when all of it did.
     pub async fn handle_fill_internal(
         &self,
         primary_order_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
@@ -101,7 +103,7 @@ impl ExitHandler {
             primary_order_id,
             filled_qty,
             total_qty,
-            position_qty,
+            opened_qty,
             position_id,
             adapter,
         )
@@ -114,7 +116,7 @@ impl ExitHandler {
         primary_order_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
@@ -149,7 +151,7 @@ impl ExitHandler {
                 primary_order_id,
                 filled_qty,
                 total_qty,
-                position_qty,
+                opened_qty,
                 position_id,
             );
 
@@ -167,13 +169,39 @@ impl ExitHandler {
         }
 
         let is_partial_fill = filled_qty < total_qty;
+        let opened_qty = match opened_qty {
+            Some(opened) => {
+                self.confirm_opened_qty(
+                    &placeholder_ids[0],
+                    filled_qty,
+                    opened,
+                    position_id,
+                    adapter,
+                )
+                .await
+            }
+            None => None,
+        };
+        if opened_qty.is_some_and(|opened| opened.is_zero()) {
+            // Left untouched, the exits still wait for a fill that opens something.
+            if !is_partial_fill {
+                self.drop_waiting_exits(primary_order_id);
+            }
+            info!(
+                primary_order_id,
+                %filled_qty,
+                %total_qty,
+                "Fill only closed a position — no exits placed for it"
+            );
+            return Vec::new();
+        }
 
         info!(
             primary_order_id,
             placeholder_count = placeholder_ids.len(),
             %filled_qty,
             %total_qty,
-            position_qty = ?position_qty,
+            opened_qty = ?opened_qty,
             is_partial_fill,
             "Processing fill event for exit orders"
         );
@@ -186,7 +214,7 @@ impl ExitHandler {
                     &placeholder_id,
                     filled_qty,
                     total_qty,
-                    position_qty,
+                    opened_qty,
                     position_id,
                     adapter,
                 )
@@ -204,6 +232,40 @@ impl ExitHandler {
         );
 
         results
+    }
+
+    /// Check with the broker how much of an order's fills opened or added to a position.
+    ///
+    /// The gateway's own count is wrong when it does not know of a position, such as
+    /// one from before it started. An exit too many is better than a position without
+    /// one, so the larger figure is used, and the whole fill if the broker cannot say.
+    async fn confirm_opened_qty(
+        &self,
+        placeholder_id: &str,
+        filled_qty: Decimal,
+        opened_qty: Decimal,
+        position_id: Option<&str>,
+        adapter: &dyn TradingAdapter,
+    ) -> Option<Decimal> {
+        let entry = self.get_entry(placeholder_id)?;
+        let positions = match adapter.get_positions(None).await {
+            Ok(positions) => positions,
+            Err(e) => {
+                warn!(
+                    primary_order_id = %entry.primary_order_id,
+                    error = %e,
+                    "Could not check whether a fill opened a position — placing exits for all of it"
+                );
+                return None;
+            }
+        };
+        let held: Decimal = positions
+            .iter()
+            .filter(|position| position_id.is_none_or(|id| position.id == id))
+            .filter(|position| closes(&entry.symbol, entry.side, position))
+            .map(|position| position.quantity)
+            .sum();
+        Some(opened_qty.max(held.min(filled_qty)))
     }
 
     /// Replay what happened to an order before its exits were registered: a fill,
@@ -251,7 +313,7 @@ impl ExitHandler {
             primary_order_id,
             fill.filled_qty,
             fill.total_qty,
-            fill.position_qty,
+            fill.opened_qty,
             fill.position_id.as_deref(),
             adapter,
         )
@@ -266,7 +328,7 @@ impl ExitHandler {
         primary_order_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
     ) {
         self.sweep_unmatched_fills();
@@ -288,7 +350,7 @@ impl ExitHandler {
             BufferedFill {
                 filled_qty,
                 total_qty,
-                position_qty,
+                opened_qty,
                 position_id: position_id.map(ToString::to_string),
                 buffered_at: Instant::now(),
             },
@@ -482,17 +544,17 @@ impl ExitHandler {
         entry: &ExitEntry,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         is_partial_fill: bool,
     ) -> Result<Decimal, Box<PlacementResult>> {
         let existing_orders = Self::get_actual_orders_from_entry(entry);
         let already_covered = calculate_active_coverage(&existing_orders, entry.order_type);
 
-        let target_qty = if is_partial_fill {
+        let target_qty = opened_qty.unwrap_or(if is_partial_fill {
             filled_qty
         } else {
-            position_qty.unwrap_or(total_qty)
-        };
+            total_qty
+        });
 
         let qty_to_place = target_qty - already_covered;
 
@@ -522,7 +584,7 @@ impl ExitHandler {
         placeholder_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> PlacementResult {
@@ -543,7 +605,7 @@ impl ExitHandler {
             &entry,
             filled_qty,
             total_qty,
-            position_qty,
+            opened_qty,
             is_partial_fill,
         ) {
             Ok(result) => result,

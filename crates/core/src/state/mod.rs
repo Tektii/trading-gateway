@@ -77,6 +77,14 @@ struct FilledPosition {
     size: Decimal,
 }
 
+/// How much of an order's fills has been counted.
+#[derive(Default)]
+struct CountedFill {
+    filled: Decimal,
+    /// The part that opened or added to a position. The rest closed one.
+    opened: Decimal,
+}
+
 /// Cache for Exit Handler and adapter operations. Provider is always source of truth.
 pub struct StateManager {
     orders: DashMap<String, CachedOrder>,
@@ -89,7 +97,7 @@ pub struct StateManager {
     /// Orders of an OCO group that filled or were rejected.
     ended_oco_orders: DashSet<String>,
     /// How much of each order's filled total is already counted into a position.
-    counted_fills: DashMap<String, Decimal>,
+    counted_fills: DashMap<String, CountedFill>,
     /// Ended orders still in `counted_fills`, oldest first.
     ended_orders: Mutex<VecDeque<String>>,
     /// Open positions by id, as their fills add up. Kept apart from `positions`,
@@ -131,8 +139,10 @@ impl StateManager {
 
         for order in orders {
             self.upsert_order(&order);
-            // The provider's positions already include these fills.
-            self.counted_fills.insert(order.id, order.filled_quantity);
+            // The provider's positions already include these fills. What one not
+            // counted before did to them is unknown, so it is taken to have opened.
+            let new = self.count_fill(&order);
+            self.count_opened(&order.id, new);
         }
         for position in positions {
             self.upsert_position(&position);
@@ -151,9 +161,25 @@ impl StateManager {
     /// Providers report the order's running filled total, not the size of each fill.
     pub fn count_fill(&self, order: &Order) -> Decimal {
         let mut counted = self.counted_fills.entry(order.id.clone()).or_default();
-        let new = (order.filled_quantity - *counted).max(Decimal::ZERO);
-        *counted += new;
+        let new = (order.filled_quantity - counted.filled).max(Decimal::ZERO);
+        counted.filled += new;
         new
+    }
+
+    /// Record how much of an order's counted fill opened or added to a position.
+    pub fn count_opened(&self, order_id: &str, quantity: Decimal) {
+        if let Some(mut counted) = self.counted_fills.get_mut(order_id) {
+            counted.opened += quantity;
+        }
+    }
+
+    /// How much of an order's fills opened or added to a position, when it is known
+    /// that not all of it did.
+    #[must_use]
+    pub fn opened_if_less_than_filled(&self, order: &Order) -> Option<Decimal> {
+        let counted = self.counted_fills.get(&order.id)?;
+        let all_counted = counted.filled >= order.filled_quantity;
+        (all_counted && counted.opened < counted.filled).then_some(counted.opened)
     }
 
     /// The id of the position a fill changed, for a fill that names none.

@@ -13,7 +13,8 @@
 //! # Event Ordering Guarantees
 //!
 //! 1. State Manager updated BEFORE Exit Handler processes
-//! 2. Exit orders placed BEFORE primary fill broadcast
+//! 2. Exit orders placed, and those of a closed position cancelled, BEFORE primary
+//!    fill broadcast
 //! 3. Bracket events broadcast AFTER primary fill
 //!
 //! This prevents race conditions where a strategy sees a fill and calls
@@ -131,6 +132,10 @@ pub struct EventRouter {
     /// Guard to prevent concurrent reconciliation runs.
     reconciling: AtomicBool,
 
+    /// Held from counting a fill until its exits are placed and those of the position
+    /// it closed are cancelled, so that no other fill is counted in between.
+    fill_lock: AsyncMutex<()>,
+
     /// Held while an order's OCO siblings are cancelled, so that a second copy of
     /// its event is not done with before they are.
     oco_cancel_lock: AsyncMutex<()>,
@@ -161,6 +166,41 @@ impl std::fmt::Debug for EventRouter {
             )
             .field("reconciling", &self.reconciling.load(Ordering::Relaxed))
             .finish_non_exhaustive()
+    }
+}
+
+/// What a fill did to a position. Sizes are negative when short.
+struct PositionChange {
+    id: String,
+    before: Decimal,
+    after: Decimal,
+}
+
+type PositionEvent = (PositionEventType, Position);
+
+fn side_of(signed_size: Decimal) -> PositionSide {
+    if signed_size < Decimal::ZERO {
+        PositionSide::Short
+    } else {
+        PositionSide::Long
+    }
+}
+
+impl PositionChange {
+    /// Whether it went from long to short, or back.
+    fn is_reversal(&self) -> bool {
+        !self.before.is_zero()
+            && !self.after.is_zero()
+            && self.before.is_sign_negative() != self.after.is_sign_negative()
+    }
+
+    /// How much was opened or added to, leaving out what was closed.
+    fn opened(&self) -> Decimal {
+        if self.is_reversal() {
+            self.after.abs()
+        } else {
+            (self.after.abs() - self.before.abs()).max(Decimal::ZERO)
+        }
     }
 }
 
@@ -206,6 +246,7 @@ impl EventRouter {
             fills_routed: AtomicU64::new(0),
             critical_notifications_dropped: AtomicU64::new(0),
             reconciling: AtomicBool::new(false),
+            fill_lock: AsyncMutex::new(()),
             oco_cancel_lock: AsyncMutex::new(()),
             trailing_stop_handler: OnceLock::new(),
         }
@@ -233,6 +274,7 @@ impl EventRouter {
             fills_routed: AtomicU64::new(0),
             critical_notifications_dropped: AtomicU64::new(0),
             reconciling: AtomicBool::new(false),
+            fill_lock: AsyncMutex::new(()),
             oco_cancel_lock: AsyncMutex::new(()),
             trailing_stop_handler: OnceLock::new(),
         }
@@ -347,9 +389,11 @@ impl EventRouter {
         self.update_state_for_order_event(event, order);
 
         // Route fills to Exit Handler BEFORE broadcast
+        let mut position_event = None;
         if Self::is_fill_event(event) {
             if let Some(adapter) = self.adapter.get() {
-                self.route_fill_to_exit_handler(order, adapter.as_ref())
+                position_event = self
+                    .route_fill_to_exit_handler(order, adapter.as_ref())
                     .await;
             } else {
                 error!(
@@ -386,6 +430,7 @@ impl EventRouter {
 
         // Broadcast to strategies AFTER exit handler completes
         self.broadcast_order_event(event, order, parent_order_id);
+        self.announce_position(position_event.as_ref());
 
         self.order_events_processed.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
@@ -396,18 +441,24 @@ impl EventRouter {
         .increment(1);
     }
 
-    /// Release the exits waiting on an entry order that ended without filling.
+    /// Release the exits waiting on an entry order that ended without opening a
+    /// position.
     ///
-    /// Skipped when any quantity filled: the exits then cover a real position, and
-    /// the fill event may still be on its way.
+    /// Skipped when any fill may have opened one, which the exits then cover. That is
+    /// any fill not known to have only closed, as its event may still be on its way.
     async fn release_exits_of_ended_order(&self, event: OrderEventType, order: &Order) {
-        let ended_unfilled = matches!(
+        let opened_nothing = order.filled_quantity.is_zero()
+            || self
+                .state_manager
+                .opened_if_less_than_filled(order)
+                .is_some_and(|opened| opened.is_zero());
+        let ended_unopened = matches!(
             event,
             OrderEventType::OrderCancelled
                 | OrderEventType::OrderRejected
                 | OrderEventType::OrderExpired
-        ) && order.filled_quantity.is_zero();
-        if !ended_unfilled {
+        ) && opened_nothing;
+        if !ended_unopened {
             return;
         }
 
@@ -425,33 +476,12 @@ impl EventRouter {
         }
     }
 
-    /// Synthesize and broadcast a position event from a fill with `position_qty`.
-    ///
-    /// This is called when Alpaca (or other providers) sends a fill event with
-    /// `position_qty` (net position after fill). We compare against `StateManager`
-    /// to determine the event type and build a synthetic position.
-    ///
-    /// # Arguments
-    ///
-    /// * `order` - The filled order
-    /// * `position_qty` - Net position quantity after the fill (from provider)
-    ///
-    /// # Event Type Detection
-    ///
-    /// - `0 -> non-zero` = `PositionOpened`
-    /// - `non-zero -> different non-zero` = `PositionModified`
-    /// - `non-zero -> 0` = `PositionClosed`
+    /// Synthesize and broadcast a position event for a fill that left a net position
+    /// of `position_qty`, negative when short.
     pub async fn synthesize_position_from_fill(&self, order: &Order, position_qty: Decimal) {
-        let previous = self
-            .state_manager
-            .get_position_by_symbol(&order.symbol)
-            .map_or(Decimal::ZERO, |p| match p.side {
-                PositionSide::Long => p.quantity,
-                PositionSide::Short => -p.quantity,
-            });
-        let id = format!("{}_position", order.symbol);
-        self.synthesize_position(order, id, previous, position_qty)
-            .await;
+        let change = self.net_position_change(order, position_qty);
+        let event = self.synthesize_position(order, change).await;
+        self.announce_position(event.as_ref());
     }
 
     /// Whether this provider's fills name the position they changed. See
@@ -463,50 +493,96 @@ impl EventRouter {
             .is_some_and(|adapter| adapter.capabilities().fills_name_positions())
     }
 
-    /// Synthesize and broadcast a position event from a fill of `quantity`, for a
-    /// provider whose fills name positions. Others in the symbol are not affected.
-    pub async fn synthesize_named_position_from_fill(&self, order: &Order, quantity: Decimal) {
-        let Some(position_id) = order
-            .position_id
-            .clone()
-            .or_else(|| self.state_manager.position_of_unnamed_fill(order))
-        else {
-            warn!(
-                order_id = %order.id,
-                symbol = %order.symbol,
-                "Fill names no position and several could match — not counted, exits left live"
-            );
-            return;
-        };
-        let change = match order.side {
-            Side::Buy => quantity,
-            Side::Sell => -quantity,
-        };
-        let (previous, current) =
-            self.state_manager
-                .add_to_filled_position(&position_id, &order.symbol, change);
-        self.synthesize_position(order, position_id, previous, current)
-            .await;
+    /// Work out what a fill did to its position, and pass that on.
+    ///
+    /// `provider_qty` is the signed net position after the fill, if the provider sent
+    /// it. A fill already counted changes nothing.
+    pub(crate) async fn apply_fill_to_position(
+        &self,
+        order: &Order,
+        provider_qty: Option<Decimal>,
+    ) {
+        let _applying = self.fill_lock.lock().await;
+        if let Some(change) = self.count_fill(order, provider_qty) {
+            let event = self.synthesize_position(order, change).await;
+            self.announce_position(event.as_ref());
+        }
     }
 
-    /// Broadcast the change of a position from one signed size to another.
+    /// Count a fill into the position it changed, and record how much of it opened one.
+    ///
+    /// Returns `None` if that position is unknown. The fill then counts as opening
+    /// one, so that its exits are placed.
+    fn count_fill(&self, order: &Order, provider_qty: Option<Decimal>) -> Option<PositionChange> {
+        let new_fill = self.state_manager.count_fill(order);
+        let signed_fill = match order.side {
+            Side::Buy => new_fill,
+            Side::Sell => -new_fill,
+        };
+
+        let change = if self.fills_name_positions() {
+            let Some(id) = order
+                .position_id
+                .clone()
+                .or_else(|| self.state_manager.position_of_unnamed_fill(order))
+            else {
+                warn!(
+                    order_id = %order.id,
+                    symbol = %order.symbol,
+                    "Fill names no position and several could match — not counted, exits left live"
+                );
+                self.state_manager.count_opened(&order.id, new_fill);
+                return None;
+            };
+            let (before, after) =
+                self.state_manager
+                    .add_to_filled_position(&id, &order.symbol, signed_fill);
+            PositionChange { id, before, after }
+        } else {
+            let before = self.net_position(&order.symbol);
+            self.net_position_change(order, provider_qty.unwrap_or(before + signed_fill))
+        };
+        self.state_manager.count_opened(&order.id, change.opened());
+        Some(change)
+    }
+
+    /// The signed size of a symbol's position, for a provider with one per symbol.
+    fn net_position(&self, symbol: &str) -> Decimal {
+        self.state_manager
+            .get_position_by_symbol(symbol)
+            .map_or(Decimal::ZERO, |p| match p.side {
+                PositionSide::Long => p.quantity,
+                PositionSide::Short => -p.quantity,
+            })
+    }
+
+    fn net_position_change(&self, order: &Order, after: Decimal) -> PositionChange {
+        PositionChange {
+            id: format!("{}_position", order.symbol),
+            before: self.net_position(&order.symbol),
+            after,
+        }
+    }
+
+    /// Turn the change of a position into an event, cancelling the exits of a position
+    /// that closed. The caller passes the event on with [`Self::announce_position`].
+    ///
+    /// - `0 -> non-zero` = `PositionOpened`
+    /// - `non-zero -> different non-zero` = `PositionModified`, also when it swaps sides
+    /// - `non-zero -> 0` = `PositionClosed`
     async fn synthesize_position(
         &self,
         order: &Order,
-        id: String,
-        previous: Decimal,
-        position_qty: Decimal,
-    ) {
+        change: PositionChange,
+    ) -> Option<PositionEvent> {
         let symbol = &order.symbol;
-        let position_qty_decimal = position_qty.abs();
-        let previous_qty = previous.abs();
+        let position_qty_decimal = change.after.abs();
+        let previous_qty = change.before.abs();
 
         let event_type = match (previous_qty.is_zero(), position_qty_decimal.is_zero()) {
             (true, false) => PositionEventType::PositionOpened,
             (false, true) => PositionEventType::PositionClosed,
-            (false, false) if previous_qty != position_qty_decimal => {
-                PositionEventType::PositionModified
-            }
+            (false, false) if change.before != change.after => PositionEventType::PositionModified,
             _ => {
                 debug!(
                     symbol = %symbol,
@@ -514,25 +590,20 @@ impl EventRouter {
                     new_qty = %position_qty_decimal,
                     "No position change detected, skipping position event"
                 );
-                return;
+                return None;
             }
         };
 
         // A closed position keeps the side it had.
-        let sided_qty = if position_qty.is_zero() {
-            previous
+        let position_side = side_of(if change.after.is_zero() {
+            change.before
         } else {
-            position_qty
-        };
-        let position_side = if sided_qty < Decimal::ZERO {
-            PositionSide::Short
-        } else {
-            PositionSide::Long
-        };
+            change.after
+        });
 
         let now = Utc::now();
         let position = Position {
-            id,
+            id: change.id.clone(),
             symbol: symbol.clone(),
             side: position_side,
             quantity: position_qty_decimal,
@@ -556,7 +627,12 @@ impl EventRouter {
             "Synthesized position event from fill"
         );
 
-        self.handle_position_event(event_type, &position).await;
+        if change.is_reversal() {
+            self.cancel_exits_of_closed_position(symbol, side_of(change.before), &change.id)
+                .await;
+        }
+        self.apply_position_event(event_type, &position).await;
+        Some((event_type, position))
     }
 
     /// Log a structured message for the given order event type.
@@ -701,8 +777,13 @@ impl EventRouter {
         )
     }
 
-    /// Route a fill event to the Exit Handler for SL/TP placement.
-    async fn route_fill_to_exit_handler(&self, order: &Order, adapter: &dyn TradingAdapter) {
+    /// Route a fill event to the Exit Handler for SL/TP placement, and apply what the
+    /// fill did to its position. Returns the event for that change, if there is one.
+    async fn route_fill_to_exit_handler(
+        &self,
+        order: &Order,
+        adapter: &dyn TradingAdapter,
+    ) -> Option<PositionEvent> {
         info!(
             order_id = %order.id,
             filled_qty = %order.filled_quantity,
@@ -710,15 +791,15 @@ impl EventRouter {
             "Routing fill to exit handler"
         );
 
-        // Note: position_qty is not available from the Order type
-        // Exit Handler will use filled_qty for sizing
+        let _applying = self.fill_lock.lock().await;
+        let change = self.count_fill(order, None);
         let results = self
             .exit_handler
             .handle_fill(
                 &order.id,
                 order.filled_quantity,
                 order.quantity,
-                None,
+                self.state_manager.opened_if_less_than_filled(order),
                 order.position_id.as_deref(),
                 adapter,
             )
@@ -739,7 +820,15 @@ impl EventRouter {
         self.broadcast_unprotected_position_if_needed(&order.id, &order.symbol, &results)
             .await;
 
+        // After the exits: if this order was itself an exit, it must be off the list
+        // of those a closed position still needs cancelled.
+        let event = match change {
+            Some(change) => self.synthesize_position(order, change).await,
+            None => None,
+        };
+
         self.fills_routed.fetch_add(1, Ordering::Relaxed);
+        event
     }
 
     /// Broadcast a `PositionUnprotected` error if exit orders failed or circuit breaker blocked them.
@@ -1058,36 +1147,52 @@ impl EventRouter {
             "Processing position event"
         );
 
+        self.apply_position_event(event, position).await;
+        self.announce_position(Some(&(event, position.clone())));
+    }
+
+    /// Update the State Manager for a position event, and cancel the exits of a
+    /// position that closed.
+    async fn apply_position_event(&self, event: PositionEventType, position: &Position) {
         match event {
             PositionEventType::PositionOpened | PositionEventType::PositionModified => {
                 self.state_manager.upsert_position(position);
             }
             PositionEventType::PositionClosed => {
                 let _ = self.state_manager.remove_position(&position.id);
-
-                if let Some(adapter) = self.adapter.get() {
-                    let position_id = self.fills_name_positions().then_some(position.id.as_str());
-                    let cancelled = self
-                        .exit_handler
-                        .cancel_for_position_close(&position.symbol, position_id, adapter.as_ref())
-                        .await;
-
-                    if !cancelled.is_empty() {
-                        info!(
-                            position_id = %position.id,
-                            symbol = %position.symbol,
-                            cancelled_count = cancelled.len(),
-                            "Cancelled exit orders due to position close"
-                        );
-                    }
-                }
+                self.cancel_exits_of_closed_position(&position.symbol, position.side, &position.id)
+                    .await;
             }
         }
+    }
 
-        self.broadcast_position_event(event, position);
+    async fn cancel_exits_of_closed_position(&self, symbol: &str, side: PositionSide, id: &str) {
+        let Some(adapter) = self.adapter.get() else {
+            return;
+        };
+        let position_id = self.fills_name_positions().then_some(id);
+        let cancelled = self
+            .exit_handler
+            .cancel_for_position_close(symbol, side, position_id, adapter.as_ref())
+            .await;
 
-        self.position_events_processed
-            .fetch_add(1, Ordering::Relaxed);
+        if !cancelled.is_empty() {
+            info!(
+                position_id = %id,
+                symbol = %symbol,
+                cancelled_count = cancelled.len(),
+                "Cancelled exit orders due to position close"
+            );
+        }
+    }
+
+    /// Broadcast a position event that has been applied, and count it.
+    fn announce_position(&self, event: Option<&PositionEvent>) {
+        if let Some((event, position)) = event {
+            self.broadcast_position_event(*event, position);
+            self.position_events_processed
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Broadcast a position event to strategies.
@@ -1240,6 +1345,7 @@ impl EventRouter {
                         self.update_state_for_order_event(event_type, &provider_order);
 
                         if Self::is_fill_event(event_type) {
+                            // The sync below replaces the positions, so none is announced.
                             self.route_fill_to_exit_handler(&provider_order, adapter.as_ref())
                                 .await;
                         }

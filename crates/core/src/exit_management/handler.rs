@@ -19,7 +19,7 @@ use tracing::{debug, info};
 
 use crate::adapter::TradingAdapter;
 use crate::error::{GatewayError, GatewayResult};
-use crate::models::{OrderRequest, TradingPlatform};
+use crate::models::{OrderRequest, PositionSide, TradingPlatform};
 
 use super::{
     ActualOrder, CancelExitResult, CancellationReason, CircuitState, ExitBackupRegistration,
@@ -40,6 +40,8 @@ pub trait ExitHandling: Send + Sync {
     /// Handle a fill event by placing exit orders (SL/TP).
     ///
     /// Returns placement results for each exit order attempted.
+    /// `opened_qty` is how much of `filled_qty` opened or added to a position, or
+    /// `None` when all of it did. Exits are placed for that much only.
     /// `position_id` is the filled entry order's position, when the provider
     /// reports one. Exit legs must name it or a hedging provider treats them as
     /// new opposite positions instead of closes.
@@ -48,7 +50,7 @@ pub trait ExitHandling: Send + Sync {
         primary_order_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult>;
@@ -71,7 +73,10 @@ pub trait ExitHandling: Send + Sync {
     /// Find the entry order that `order_id` exits, if it is a tracked exit leg.
     fn parent_order_id_for(&self, order_id: &str) -> Option<String>;
 
-    /// Cancel exit orders when a position closes.
+    /// Cancel exit orders when a position on `side` closes.
+    ///
+    /// Exits that would not reduce it are left alone. They belong to a position the
+    /// other way, such as the one opened by the order that closed this one.
     ///
     /// With a `position_id`, exits known to protect another position are left alone.
     ///
@@ -80,6 +85,7 @@ pub trait ExitHandling: Send + Sync {
     async fn cancel_for_position_close(
         &self,
         symbol: &str,
+        side: PositionSide,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<String>;
@@ -104,7 +110,7 @@ pub trait ExitHandling: Send + Sync {
 pub(super) struct BufferedFill {
     pub(super) filled_qty: Decimal,
     pub(super) total_qty: Decimal,
-    pub(super) position_qty: Option<Decimal>,
+    pub(super) opened_qty: Option<Decimal>,
     pub(super) position_id: Option<String>,
     pub(super) buffered_at: std::time::Instant,
 }
@@ -601,7 +607,7 @@ impl ExitHandling for ExitHandler {
         primary_order_id: &str,
         filled_qty: Decimal,
         total_qty: Decimal,
-        position_qty: Option<Decimal>,
+        opened_qty: Option<Decimal>,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
@@ -609,7 +615,7 @@ impl ExitHandling for ExitHandler {
             primary_order_id,
             filled_qty,
             total_qty,
-            position_qty,
+            opened_qty,
             position_id,
             adapter,
         )
@@ -641,11 +647,12 @@ impl ExitHandling for ExitHandler {
     async fn cancel_for_position_close(
         &self,
         symbol: &str,
+        side: PositionSide,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<String> {
         let cancelled_entries = self
-            .cancel_for_position_close_internal(symbol, position_id, adapter)
+            .cancel_for_position_close_internal(symbol, side, position_id, adapter)
             .await;
         cancelled_entries
             .iter()
@@ -1226,7 +1233,7 @@ mod tests {
         handler.insert_entry(partly_filled);
 
         let cancelled = handler
-            .cancel_for_position_close_internal("BTCUSD", None, &adapter)
+            .cancel_for_position_close_internal("BTCUSD", PositionSide::Long, None, &adapter)
             .await;
         assert_eq!(cancelled.len(), 2);
     }
@@ -1249,7 +1256,7 @@ mod tests {
         ));
 
         let cancelled = handler
-            .cancel_for_position_close_internal("BTCUSD", None, &adapter)
+            .cancel_for_position_close_internal("BTCUSD", PositionSide::Long, None, &adapter)
             .await;
         assert!(cancelled.is_empty());
     }

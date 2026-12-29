@@ -10,6 +10,8 @@ use tracing::{debug, error, info, warn};
 use crate::adapter::TradingAdapter;
 use crate::circuit_breaker::without_counting_failures;
 use crate::error::GatewayError;
+use crate::limit_close::closing_side;
+use crate::models::PositionSide;
 
 use super::fill_handler::EARLY_EVENT_TTL;
 use super::{
@@ -135,7 +137,8 @@ impl ExitHandler {
         }
     }
 
-    /// Release the exits waiting on a primary order that ended without filling.
+    /// Release the exits waiting on a primary order that ended without opening a
+    /// position.
     ///
     /// Only untouched `Pending` legs are dropped. A leg that has seen a fill, or
     /// has orders at the provider, stays tracked: it covers a real position.
@@ -170,21 +173,11 @@ impl ExitHandler {
         let _fill_guard = self.fill_processing_lock.lock().await;
         self.ended_primaries.remove(primary_order_id);
 
-        let released: HashSet<String> = self
-            .get_placeholders_for_primary(primary_order_id)
-            .into_iter()
-            .filter(|placeholder_id| {
-                self.pending_by_placeholder
-                    .remove_if(placeholder_id, |_, entry| entry.is_awaiting_first_fill())
-                    .is_some()
-            })
-            .collect();
-        self.remove_batch_from_secondary_index(primary_order_id, &released);
-
+        let released = self.drop_waiting_exits(primary_order_id);
         info!(
             primary_order_id,
             released_count = released.len(),
-            "Primary order ended unfilled — released its waiting exits"
+            "Primary order ended without opening a position — released its waiting exits"
         );
         if rejected {
             let original_id = self
@@ -199,7 +192,23 @@ impl ExitHandler {
         released.into_iter().collect()
     }
 
-    /// Whether no fill of the exit's entry order has arrived, not even one still
+    /// Stop tracking a primary order's exits that no fill has touched, returning their
+    /// placeholder IDs. The caller holds the fill-processing lock.
+    pub(super) fn drop_waiting_exits(&self, primary_order_id: &str) -> HashSet<String> {
+        let dropped: HashSet<String> = self
+            .get_placeholders_for_primary(primary_order_id)
+            .into_iter()
+            .filter(|placeholder_id| {
+                self.pending_by_placeholder
+                    .remove_if(placeholder_id, |_, entry| entry.is_awaiting_first_fill())
+                    .is_some()
+            })
+            .collect();
+        self.remove_batch_from_secondary_index(primary_order_id, &dropped);
+        dropped
+    }
+
+    /// Whether no fill of the exit's entry order has opened a position, not even one still
     /// buffered because it came before the exit was registered.
     fn is_entry_order_unfilled(&self, entry: &ExitEntry) -> bool {
         entry.is_awaiting_first_fill()
@@ -294,11 +303,17 @@ impl ExitHandler {
         }
     }
 
-    /// Whether the exit may protect the position that closed: it is in the symbol, and
-    /// not known to protect another position. The position of an entry fill still
+    /// Whether the exit may protect the position that closed: it is in the symbol, would
+    /// reduce that side, and is not known to protect another position. The position of an entry fill still
     /// buffered counts as known.
-    fn may_protect(&self, entry: &ExitEntry, symbol: &str, position_id: Option<&str>) -> bool {
-        if entry.symbol != symbol {
+    fn may_protect(
+        &self,
+        entry: &ExitEntry,
+        symbol: &str,
+        side: PositionSide,
+        position_id: Option<&str>,
+    ) -> bool {
+        if entry.symbol != symbol || entry.side != closing_side(side) {
             return false;
         }
         let buffered = self.unmatched_fills.get(&entry.primary_order_id);
@@ -312,8 +327,10 @@ impl ExitHandler {
         }
     }
 
-    /// Cancel every SL/TP order for a symbol whose position closed.
+    /// Cancel every SL/TP order for a symbol whose position on `side` closed.
     ///
+    /// Exits that would not reduce that side are left alone: they protect a position
+    /// the other way.
     /// With a `position_id`, exits known to protect another position are left alone.
     ///
     /// Exits whose own entry order has not filled yet are left alone: they protect a
@@ -321,13 +338,14 @@ impl ExitHandler {
     ///
     /// An exit is marked `Cancelled`, and returned, only once none of its orders can
     /// still be live. Otherwise it stays tracked with the orders that may be, so the
-    /// next position close for the symbol tries them again.
+    /// next close of a position on that side tries them again.
     ///
     /// Holds the fill-processing lock, so no order is placed for these exits between
     /// reading which orders to cancel and recording the outcome.
     pub async fn cancel_for_position_close_internal(
         &self,
         symbol: &str,
+        side: PositionSide,
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Vec<CancelledExitInfo> {
@@ -339,7 +357,7 @@ impl ExitHandler {
             let failed = matches!(entry.status, ExitEntryStatus::Failed { .. });
             if failed
                 && entry.status.finished_at().is_some()
-                && self.may_protect(&entry, symbol, position_id)
+                && self.may_protect(&entry, symbol, side, position_id)
             {
                 entry.set_status(ExitEntryStatus::Cancelled {
                     cancelled_at: Utc::now(),
@@ -351,9 +369,10 @@ impl ExitHandler {
         let entries_to_cancel: Vec<(String, Vec<String>)> = self
             .pending_by_placeholder
             .iter()
+            .filter(|entry| self.may_protect(entry, symbol, side, position_id))
             .filter_map(|entry| {
                 let e = entry.value();
-                if !self.may_protect(e, symbol, position_id) || self.is_entry_order_unfilled(e) {
+                if self.is_entry_order_unfilled(e) {
                     return None;
                 }
 
