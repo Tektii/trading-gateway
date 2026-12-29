@@ -70,14 +70,16 @@ const MAX_ORDERS_LISTED: u32 = 500;
 /// retry of it, once it has filled.
 const RETRY_WINDOW: Duration = Duration::from_secs(600);
 
-/// What a replaced order hands on to its replacement: the exits OANDA attaches
-/// when it fills, and the client's own labels.
-const FIELDS_KEPT_ON_REPLACE: [&str; 6] = [
+/// What the gateway copies from a replaced order to its replacement: the exits
+/// OANDA attaches when it fills, and the labels for the trade it opens.
+///
+/// Not `clientExtensions`: OANDA's documented replace hands those on when the
+/// request leaves them out, and it can refuse the client order id of a live order.
+const FIELDS_KEPT_ON_REPLACE: [&str; 5] = [
     "stopLossOnFill",
     "guaranteedStopLossOnFill",
     "takeProfitOnFill",
     "trailingStopLossOnFill",
-    "clientExtensions",
     "tradeClientExtensions",
 ];
 
@@ -1764,11 +1766,22 @@ impl TradingAdapter for OandaAdapter {
         // Oanda puts the change on a new order, so a limit close needs a new
         // marker to stay recognisable as one.
         if is_limit_close_id(current.client_order_id.as_deref()) {
+            replacement["clientExtensions"] = raw["clientExtensions"].clone();
             replacement["clientExtensions"]["id"] = limit_close::new_client_order_id().into();
         }
 
+        // A guaranteed stop is moved, not joined by a second stop: that would leave
+        // it at its old price, and some accounts refuse the pair.
+        let only_stop_is_guaranteed = replacement["stopLossOnFill"].is_null()
+            && !replacement["guaranteedStopLossOnFill"].is_null();
+        let stop_loss_field = if only_stop_is_guaranteed {
+            "guaranteedStopLossOnFill"
+        } else {
+            "stopLossOnFill"
+        };
+
         for (field, price, leg) in [
-            ("stopLossOnFill", request.stop_loss, ExitLegType::StopLoss),
+            (stop_loss_field, request.stop_loss, ExitLegType::StopLoss),
             (
                 "takeProfitOnFill",
                 request.take_profit,
@@ -1783,6 +1796,10 @@ impl TradingAdapter for OandaAdapter {
                 {
                     replacement[field]["clientExtensions"] = serde_json::json!(extensions);
                 }
+            }
+            // OANDA refuses an exit that has both.
+            if let Some(exit) = replacement[field].as_object_mut() {
+                exit.remove("distance");
             }
             replacement[field]["price"] = price.to_string().into();
         }

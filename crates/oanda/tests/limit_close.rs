@@ -271,11 +271,7 @@ async fn repricing_a_limit_close_keeps_it_marked_as_one() {
     assert!(is_marker(replacement), "sent: {replacement}");
     assert_ne!(replacement, marker, "Oanda refuses the id of a live order");
     assert_eq!(sent[0]["tag"], "222");
-    assert_eq!(
-        sent[1],
-        json!({"id": "limit-close-1", "tag": "222"}),
-        "a caller's own id is kept, not replaced by a marker"
-    );
+    assert!(sent[1].is_null(), "sent: {}", sent[1]);
 }
 
 /// The trade the close names has gone. Another on the same side is still open, and

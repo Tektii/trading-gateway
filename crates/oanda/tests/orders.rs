@@ -1705,7 +1705,7 @@ fn entry_with_exits() -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn repricing_an_entry_keeps_its_exits_and_client_order_id() {
+async fn repricing_an_entry_keeps_its_exits() {
     let (server, base_url) = start_mock_server().await;
     let adapter = test_adapter(&base_url);
     let entry = entry_with_exits();
@@ -1723,11 +1723,12 @@ async fn repricing_an_entry_keeps_its_exits_and_client_order_id() {
         "takeProfitOnFill",
         "guaranteedStopLossOnFill",
         "trailingStopLossOnFill",
-        "clientExtensions",
         "tradeClientExtensions",
     ] {
         assert_eq!(order[field], entry[field], "{field}");
     }
+    // OANDA hands these on itself, and may refuse the id of an order still live.
+    assert!(order.get("clientExtensions").is_none());
 }
 
 #[tokio::test]
@@ -1781,4 +1782,30 @@ async fn a_modify_can_add_an_exit_the_entry_did_not_have() {
         })
     );
     assert!(order.get("takeProfitOnFill").is_none());
+}
+
+/// A second stop beside a guaranteed one would leave that at its old price, and
+/// some OANDA accounts refuse the pair.
+#[tokio::test]
+async fn a_new_stop_loss_moves_a_guaranteed_stop_instead_of_adding_another() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let entry = oanda_order_json(&json!({
+        "id": "100",
+        "guaranteedStopLossOnFill": {"distance": "0.00500", "timeInForce": "GTC"}
+    }));
+    mount_modify_exchange(&server, entry).await;
+
+    let request = ModifyOrderRequest {
+        stop_loss: Some(dec!(1.06)),
+        ..ModifyOrderRequest::default()
+    };
+    adapter.modify_order("100", &request).await.unwrap();
+
+    let order = &modified_order_body(&server).await["order"];
+    assert_eq!(
+        order["guaranteedStopLossOnFill"],
+        json!({"price": "1.06", "timeInForce": "GTC"})
+    );
+    assert!(order.get("stopLossOnFill").is_none());
 }
