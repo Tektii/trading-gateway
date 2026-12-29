@@ -172,6 +172,7 @@ impl std::fmt::Debug for EventRouter {
 /// What a fill did to a position. Sizes are negative when short.
 struct PositionChange {
     id: String,
+    symbol: String,
     before: Decimal,
     after: Decimal,
 }
@@ -192,6 +193,12 @@ impl PositionChange {
         !self.before.is_zero()
             && !self.after.is_zero()
             && self.before.is_sign_negative() != self.after.is_sign_negative()
+    }
+
+    /// The side of the position it closed, if it closed or reversed one.
+    fn closed_side(&self) -> Option<PositionSide> {
+        let closed = self.is_reversal() || (self.after.is_zero() && !self.before.is_zero());
+        closed.then(|| side_of(self.before))
     }
 
     /// How much was opened or added to, leaving out what was closed.
@@ -392,9 +399,15 @@ impl EventRouter {
         let mut position_event = None;
         if Self::is_fill_event(event) {
             if let Some(adapter) = self.adapter.get() {
-                position_event = self
+                let _applying = self.fill_lock.lock().await;
+                let change = self
                     .route_fill_to_exit_handler(order, adapter.as_ref())
                     .await;
+                // After the exits: if this order was itself an exit, it must be off the
+                // list of those a closed position still needs cancelled.
+                if let Some(change) = change {
+                    position_event = self.apply_position_change(order, &change).await;
+                }
             } else {
                 error!(
                     order_id = %order.id,
@@ -480,7 +493,7 @@ impl EventRouter {
     /// of `position_qty`, negative when short.
     pub async fn synthesize_position_from_fill(&self, order: &Order, position_qty: Decimal) {
         let change = self.net_position_change(order, position_qty);
-        let event = self.synthesize_position(order, change).await;
+        let event = self.apply_position_change(order, &change).await;
         self.announce_position(event.as_ref());
     }
 
@@ -504,7 +517,7 @@ impl EventRouter {
     ) {
         let _applying = self.fill_lock.lock().await;
         if let Some(change) = self.count_fill(order, provider_qty) {
-            let event = self.synthesize_position(order, change).await;
+            let event = self.apply_position_change(order, &change).await;
             self.announce_position(event.as_ref());
         }
     }
@@ -512,7 +525,8 @@ impl EventRouter {
     /// Count a fill into the position it changed, and record how much of it opened one.
     ///
     /// Returns `None` if that position is unknown. The fill then counts as opening
-    /// one, so that its exits are placed.
+    /// one, so that its exits are placed. `provider_qty` is out of date, and ignored,
+    /// when the fill has been counted already.
     fn count_fill(&self, order: &Order, provider_qty: Option<Decimal>) -> Option<PositionChange> {
         let new_fill = self.state_manager.count_fill(order);
         let signed_fill = match order.side {
@@ -537,9 +551,15 @@ impl EventRouter {
             let (before, after) =
                 self.state_manager
                     .add_to_filled_position(&id, &order.symbol, signed_fill);
-            PositionChange { id, before, after }
+            PositionChange {
+                id,
+                symbol: order.symbol.clone(),
+                before,
+                after,
+            }
         } else {
             let before = self.net_position(&order.symbol);
+            let provider_qty = provider_qty.filter(|_| !new_fill.is_zero());
             self.net_position_change(order, provider_qty.unwrap_or(before + signed_fill))
         };
         self.state_manager.count_opened(&order.id, change.opened());
@@ -559,22 +579,33 @@ impl EventRouter {
     fn net_position_change(&self, order: &Order, after: Decimal) -> PositionChange {
         PositionChange {
             id: format!("{}_position", order.symbol),
+            symbol: order.symbol.clone(),
             before: self.net_position(&order.symbol),
             after,
         }
     }
 
-    /// Turn the change of a position into an event, cancelling the exits of a position
-    /// that closed. The caller passes the event on with [`Self::announce_position`].
+    /// Record the change of a position and cancel the exits of one that closed. The
+    /// caller passes the event on with [`Self::announce_position`].
+    async fn apply_position_change(
+        &self,
+        order: &Order,
+        change: &PositionChange,
+    ) -> Option<PositionEvent> {
+        let event = self.synthesize_position(order, change);
+        if let Some(side) = change.closed_side() {
+            self.cancel_exits_of_closed_position(&change.symbol, side, &change.id)
+                .await;
+        }
+        event
+    }
+
+    /// Record the change of a position, and turn it into an event.
     ///
     /// - `0 -> non-zero` = `PositionOpened`
     /// - `non-zero -> different non-zero` = `PositionModified`, also when it swaps sides
     /// - `non-zero -> 0` = `PositionClosed`
-    async fn synthesize_position(
-        &self,
-        order: &Order,
-        change: PositionChange,
-    ) -> Option<PositionEvent> {
+    fn synthesize_position(&self, order: &Order, change: &PositionChange) -> Option<PositionEvent> {
         let symbol = &order.symbol;
         let position_qty_decimal = change.after.abs();
         let previous_qty = change.before.abs();
@@ -627,11 +658,7 @@ impl EventRouter {
             "Synthesized position event from fill"
         );
 
-        if change.is_reversal() {
-            self.cancel_exits_of_closed_position(symbol, side_of(change.before), &change.id)
-                .await;
-        }
-        self.apply_position_event(event_type, &position).await;
+        self.record_position(event_type, &position);
         Some((event_type, position))
     }
 
@@ -777,13 +804,13 @@ impl EventRouter {
         )
     }
 
-    /// Route a fill event to the Exit Handler for SL/TP placement, and apply what the
-    /// fill did to its position. Returns the event for that change, if there is one.
+    /// Count a fill and route it to the Exit Handler for SL/TP placement. The caller
+    /// holds `fill_lock`, and applies the change of the position that is returned.
     async fn route_fill_to_exit_handler(
         &self,
         order: &Order,
         adapter: &dyn TradingAdapter,
-    ) -> Option<PositionEvent> {
+    ) -> Option<PositionChange> {
         info!(
             order_id = %order.id,
             filled_qty = %order.filled_quantity,
@@ -791,7 +818,6 @@ impl EventRouter {
             "Routing fill to exit handler"
         );
 
-        let _applying = self.fill_lock.lock().await;
         let change = self.count_fill(order, None);
         let results = self
             .exit_handler
@@ -820,15 +846,8 @@ impl EventRouter {
         self.broadcast_unprotected_position_if_needed(&order.id, &order.symbol, &results)
             .await;
 
-        // After the exits: if this order was itself an exit, it must be off the list
-        // of those a closed position still needs cancelled.
-        let event = match change {
-            Some(change) => self.synthesize_position(order, change).await,
-            None => None,
-        };
-
         self.fills_routed.fetch_add(1, Ordering::Relaxed);
-        event
+        change
     }
 
     /// Broadcast a `PositionUnprotected` error if exit orders failed or circuit breaker blocked them.
@@ -1147,21 +1166,22 @@ impl EventRouter {
             "Processing position event"
         );
 
-        self.apply_position_event(event, position).await;
+        self.record_position(event, position);
+        if event == PositionEventType::PositionClosed {
+            self.cancel_exits_of_closed_position(&position.symbol, position.side, &position.id)
+                .await;
+        }
         self.announce_position(Some(&(event, position.clone())));
     }
 
-    /// Update the State Manager for a position event, and cancel the exits of a
-    /// position that closed.
-    async fn apply_position_event(&self, event: PositionEventType, position: &Position) {
+    /// Update the State Manager for a position event.
+    fn record_position(&self, event: PositionEventType, position: &Position) {
         match event {
             PositionEventType::PositionOpened | PositionEventType::PositionModified => {
                 self.state_manager.upsert_position(position);
             }
             PositionEventType::PositionClosed => {
                 let _ = self.state_manager.remove_position(&position.id);
-                self.cancel_exits_of_closed_position(&position.symbol, position.side, &position.id)
-                    .await;
             }
         }
     }
@@ -1292,6 +1312,9 @@ impl EventRouter {
 
         let mut changes_detected: u32 = 0;
         let mut errors: u32 = 0;
+        // Positions that seem to have closed. The fills are not in the order they
+        // happened and some may be missing, so the broker's positions decide.
+        let mut closed = Vec::new();
 
         // Bounded to 10 concurrent requests to avoid overwhelming the broker API
         let fetch_results: Vec<_> =
@@ -1345,9 +1368,15 @@ impl EventRouter {
                         self.update_state_for_order_event(event_type, &provider_order);
 
                         if Self::is_fill_event(event_type) {
-                            // The sync below replaces the positions, so none is announced.
-                            self.route_fill_to_exit_handler(&provider_order, adapter.as_ref())
+                            let _applying = self.fill_lock.lock().await;
+                            let change = self
+                                .route_fill_to_exit_handler(&provider_order, adapter.as_ref())
                                 .await;
+                            if let Some(change) = change {
+                                // The sync below replaces the positions, so none is announced.
+                                let _ = self.synthesize_position(&provider_order, &change);
+                                closed.extend(change.closed_side().map(|side| (change, side)));
+                            }
                         }
                         self.release_exits_of_ended_order(event_type, &provider_order)
                             .await;
@@ -1398,6 +1427,7 @@ impl EventRouter {
             }
         };
 
+        let applying = self.fill_lock.lock().await;
         let positions = match adapter.get_positions(None).await {
             Ok(pos) => pos,
             Err(e) => {
@@ -1410,7 +1440,18 @@ impl EventRouter {
             }
         };
 
+        closed.retain(|(change, side)| {
+            let exit_side = limit_close::closing_side(*side);
+            !positions
+                .iter()
+                .any(|position| limit_close::closes(&change.symbol, exit_side, position))
+        });
         self.sync_state_from_provider(open_orders, positions);
+        for (change, side) in closed {
+            self.cancel_exits_of_closed_position(&change.symbol, side, &change.id)
+                .await;
+        }
+        drop(applying);
 
         // Re-broadcast PositionUnprotected — these may have been dropped during the disconnect.
         let mut failed_entries = self.exit_handler.get_failed_entries();

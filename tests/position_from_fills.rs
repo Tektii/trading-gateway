@@ -517,3 +517,96 @@ async fn exits_are_released_when_the_rest_of_a_closing_order_is_cancelled() {
 
     assert!(!f.is_waiting_to_place_exits("close"));
 }
+
+/// Fills missed during a disconnect are looked up in no particular order, and some
+/// not at all. Only the broker can say whether the position closed.
+#[tokio::test]
+async fn a_reconnect_cancels_a_stop_only_if_the_broker_holds_no_position() {
+    let long = Position {
+        symbol: SYMBOL.to_string(),
+        side: PositionSide::Long,
+        quantity: dec!(1),
+        ..test_position()
+    };
+    let sold = filled("sell", Side::Sell, dec!(1), dec!(1));
+    let broker = || MockTradingAdapter::new(NETTING).with_order(sold.clone());
+    let cases = [
+        // Something the gateway did not see bought it back.
+        ("held", broker().with_position(long), false),
+        ("flat", broker(), true),
+        (
+            "unknown",
+            broker().with_get_positions_error(GatewayError::internal("unavailable")),
+            false,
+        ),
+    ];
+    for (case, broker, is_cancelled) in cases {
+        let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+        f.submit("BUY").await;
+        f.fill(filled("entry", Side::Buy, dec!(1), dec!(1))).await;
+        let waiting = Order {
+            status: OrderStatus::Open,
+            filled_quantity: dec!(0),
+            ..sold.clone()
+        };
+        f.router
+            .handle_order_event(OrderEventType::OrderCreated, &waiting, None)
+            .await;
+
+        f.router.reconcile_after_reconnect().await;
+
+        let cancelled = f.adapter.cancelled_orders().contains(&"stop".to_string());
+        assert_eq!(cancelled, is_cancelled, "{case}");
+    }
+}
+
+/// A simulation reports every fill from the start of its run, so what it holds beyond
+/// the gateway's count comes from fills still to be handled, not from missed ones.
+#[tokio::test]
+async fn in_a_simulation_a_close_gets_no_stop_for_what_the_next_order_opened() {
+    let short = Position {
+        symbol: SYMBOL.to_string(),
+        side: PositionSide::Short,
+        quantity: dec!(1),
+        ..test_position()
+    };
+    let engine = MockTradingAdapter::new(HEDGING)
+        .with_market_that_waits()
+        .with_position(short);
+    let f = Fixture::with_adapter(engine, &["entry", "stop", "close", "short", "new-stop"]).await;
+    f.submit("BUY").await;
+    let entry = filled("entry", Side::Buy, dec!(1), dec!(1));
+    f.fill(on_position("pos", entry)).await;
+    f.submit("SELL").await;
+    f.submit("SELL").await;
+
+    f.fill(filled("close", Side::Sell, dec!(1), dec!(1))).await;
+    let opening = filled("short", Side::Sell, dec!(1), dec!(1));
+    f.fill(on_position("pos", opening)).await;
+
+    assert_eq!(f.stops(), [(Side::Sell, dec!(1)), (Side::Buy, dec!(1))]);
+}
+
+/// The size a provider sends with a fill is out of date once later fills are counted.
+#[tokio::test]
+async fn a_position_size_sent_with_a_fill_already_counted_is_ignored() {
+    let f = Fixture::new(NETTING, &["entry", "stop", "reversal", "new-stop"]).await;
+    f.submit("BUY").await;
+    let entry = filled("entry", Side::Buy, dec!(1), dec!(1));
+    f.fill(entry.clone()).await;
+    f.submit_for("SELL", "2").await;
+    f.fill(filled("reversal", Side::Sell, dec!(2), dec!(2)))
+        .await;
+
+    let internal = f.gw.state.provider_registry().order_updates_sender();
+    internal
+        .send(InternalTradingEvent::with_context(
+            fill_event(entry),
+            OrderContext::new().with_position_qty(dec!(1)),
+            NETTING,
+        ))
+        .expect("synthesis task is listening");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
+}

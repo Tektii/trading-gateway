@@ -239,6 +239,8 @@ impl ExitHandler {
     /// The gateway's own count is wrong when it does not know of a position, such as
     /// one from before it started. An exit too many is better than a position without
     /// one, so the larger figure is used, and the whole fill if the broker cannot say.
+    /// That can credit this order with what another opened whose fill is still to be
+    /// handled. A simulation reports every fill of its run, so there the count is right.
     async fn confirm_opened_qty(
         &self,
         placeholder_id: &str,
@@ -247,6 +249,9 @@ impl ExitHandler {
         position_id: Option<&str>,
         adapter: &dyn TradingAdapter,
     ) -> Option<Decimal> {
+        if adapter.market_waits_for_strategy() {
+            return Some(opened_qty);
+        }
         let entry = self.get_entry(placeholder_id)?;
         let positions = match adapter.get_positions(None).await {
             Ok(positions) => positions,

@@ -304,8 +304,8 @@ impl ExitHandler {
     }
 
     /// Whether the exit may protect the position that closed: it is in the symbol, would
-    /// reduce that side, and is not known to protect another position. The position of an entry fill still
-    /// buffered counts as known.
+    /// reduce that side, and is not known to protect another position. The position of
+    /// an entry fill still buffered counts as known.
     fn may_protect(
         &self,
         entry: &ExitEntry,
