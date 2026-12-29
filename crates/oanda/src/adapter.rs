@@ -18,6 +18,7 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ use tektii_gateway_core::models::{
     Account, Bar, BarParams, CancelOrderResult, Capabilities, ClosePositionRequest,
     ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order, OrderHandle, OrderQueryParams,
     OrderRequest, OrderStatus, Position, PositionSide, Quote, Side, Timeframe, Trade,
-    TradeQueryParams, TradingPlatform,
+    TradeQueryParams, TradingPlatform, join_order_lists,
 };
 
 /// Base URL for Oanda practice (demo) accounts.
@@ -63,8 +64,8 @@ const REDUCE_ONLY_POSITION_FILL: &str = "REDUCE_ONLY";
 /// Oanda `units` value meaning "the whole thing" on a close request.
 const ALL_UNITS: &str = "ALL";
 
-/// The most orders Oanda lists in one response.
-const MAX_ORDERS_LISTED: u32 = 500;
+/// The most orders or trades Oanda lists in one response.
+const MAX_LISTED: u32 = 500;
 
 /// How long after a limit close was placed the same close still counts as a
 /// retry of it, once it has filled.
@@ -1210,13 +1211,109 @@ impl OandaAdapter {
         self.unresolved_limit_closes().iter().find(repeats).cloned()
     }
 
+    /// List the orders in one state, or in every state for `ALL`.
+    async fn list_orders(
+        &self,
+        params: &OrderQueryParams,
+        state: &str,
+    ) -> GatewayResult<Vec<Order>> {
+        if params.oco_group_id.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: "Oanda orders have no OCO group to filter by".to_string(),
+                field: Some("oco_group_id".to_string()),
+            });
+        }
+        self.check_circuit_breaker().await?;
+
+        // Oanda lists 50 unless asked for more.
+        let count = params.limit.unwrap_or(50).min(MAX_LISTED);
+        let mut url = self.account_url(&format!("/orders?state={state}&count={count}"));
+        if let Some(ref symbol) = params.symbol {
+            url = format!("{url}&instrument={symbol}");
+        }
+
+        let result: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
+
+        if let Err(ref error) = result {
+            self.record_if_outage(error).await;
+        }
+
+        let listed = result?.orders;
+        // Read only for a side filter, as it costs a request.
+        let exit_sides = match params.side {
+            Some(_) => self.sides_of_attached_exits(&listed).await?,
+            None => HashMap::new(),
+        };
+        // The largest page holds orders the caller never asked about. One the gateway
+        // cannot translate must not fail the list.
+        let largest_page = params.limit.is_some_and(|limit| limit > MAX_LISTED);
+
+        let mut orders = Vec::with_capacity(listed.len());
+        for order in listed {
+            let id = order.id.clone();
+            match Self::translate_oanda_order(order) {
+                Ok(mut order) => {
+                    order.side = exit_sides.get(&id).copied().unwrap_or(order.side);
+                    orders.push(order);
+                }
+                Err(error) if largest_page => {
+                    warn!(order_id = %id, %error, "Failed to translate order, skipping");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(orders)
+    }
+
+    /// The side of each order that Oanda gives no units, by order id.
+    ///
+    /// These are the exits attached to a trade: each closes the trade it names.
+    async fn sides_of_attached_exits(
+        &self,
+        orders: &[OandaOrder],
+    ) -> GatewayResult<HashMap<String, Side>> {
+        let exits = || orders.iter().filter(|order| order.units.is_none());
+        let mut trade_ids: Vec<&str> = exits().filter_map(|o| o.trade_id.as_deref()).collect();
+        trade_ids.dedup();
+        let trades = if trade_ids.is_empty() {
+            Vec::new()
+        } else {
+            let ids = trade_ids.join(",");
+            let url = self.account_url(&format!("/trades?ids={ids}&state=ALL&count={MAX_LISTED}"));
+            let result: GatewayResult<OandaTradesResponse> = self.get_json(&url).await;
+            if let Err(ref error) = result {
+                self.record_if_outage(error).await;
+            }
+            result?.trades
+        };
+
+        let side = |exit: &OandaOrder| {
+            let trade = trades
+                .iter()
+                .find(|t| Some(&t.id) == exit.trade_id.as_ref());
+            let trade = trade.ok_or_else(|| GatewayError::ProviderError {
+                message: format!("Oanda did not say which side order {} is on", exit.id),
+                provider: Some("oanda".to_string()),
+                source: None,
+            })?;
+            // A closed trade has no units left, only those it began with.
+            let units = trade.initial_units.as_ref().unwrap_or(&trade.current_units);
+            let closing = match Self::from_oanda_units(units)?.0 {
+                Side::Buy => Side::Sell,
+                Side::Sell => Side::Buy,
+            };
+            Ok((exit.id.clone(), closing))
+        };
+        exits().map(side).collect()
+    }
+
     /// Look up a limit close by its client order id, in every state.
     ///
     /// Only that order is translated: the listing can hold types the gateway
     /// does not know, and one of those must not hide it.
     async fn find_limit_close(&self, order: &OrderRequest) -> GatewayResult<Option<Order>> {
         let url = self.account_url(&format!(
-            "/orders?state=ALL&instrument={}&count={MAX_ORDERS_LISTED}",
+            "/orders?state=ALL&instrument={}&count={MAX_LISTED}",
             order.symbol
         ));
         let listed: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
@@ -1716,55 +1813,20 @@ impl TradingAdapter for OandaAdapter {
 
     #[instrument(skip(self, params), name = "oanda_get_orders")]
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
-        self.check_circuit_breaker().await?;
-
-        // Oanda lists 50 unless asked for more.
-        let count = params.limit.unwrap_or(50).min(MAX_ORDERS_LISTED);
-        let mut url = self.account_url(&format!("/orders?count={count}"));
-
-        if let Some(ref symbol) = params.symbol {
-            url = format!("{url}&instrument={symbol}");
+        let mut orders = if params.can_match_open() {
+            self.list_orders(params, "PENDING").await?
+        } else {
+            Vec::new()
+        };
+        if params.can_match_ended() {
+            orders = join_order_lists(orders, self.list_orders(params, "ALL").await?);
         }
-
-        let result: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
-
-        if let Err(ref error) = result {
-            self.record_if_outage(error).await;
-        }
-
-        let resp = result?;
-        resp.orders
-            .into_iter()
-            .map(Self::translate_oanda_order)
-            .collect()
+        Ok(orders)
     }
 
     #[instrument(skip(self, params), name = "oanda_get_order_history")]
     async fn get_order_history(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
-        self.check_circuit_breaker().await?;
-
-        // Oanda: use state=ALL to get historical orders
-        let mut url = self.account_url("/orders?state=ALL");
-
-        if let Some(ref symbol) = params.symbol {
-            url = format!("{url}&instrument={symbol}");
-        }
-
-        if let Some(limit) = params.limit {
-            url = format!("{url}&count={limit}");
-        }
-
-        let result: GatewayResult<OandaOrdersResponse> = self.get_json(&url).await;
-
-        if let Err(ref error) = result {
-            self.record_if_outage(error).await;
-        }
-
-        let resp = result?;
-        resp.orders
-            .into_iter()
-            .map(Self::translate_oanda_order)
-            .collect()
+        self.list_orders(params, "ALL").await
     }
 
     #[instrument(skip(self, request), name = "oanda_modify_order")]
@@ -2008,12 +2070,18 @@ impl TradingAdapter for OandaAdapter {
 
     #[instrument(skip(self, params), name = "oanda_get_trades")]
     async fn get_trades(&self, params: &TradeQueryParams) -> GatewayResult<Vec<Trade>> {
+        if params.order_id.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: "Oanda does not report which order a trade came from".to_string(),
+                field: Some("order_id".to_string()),
+            });
+        }
         self.check_circuit_breaker().await?;
 
-        let mut url = self.account_url("/trades");
+        let mut url = self.account_url(&format!("/trades?count={MAX_LISTED}"));
 
         if let Some(ref symbol) = params.symbol {
-            url = format!("{url}?instrument={symbol}");
+            url = format!("{url}&instrument={symbol}");
         }
 
         let result: GatewayResult<OandaTradesResponse> = self.get_json(&url).await;

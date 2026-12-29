@@ -1006,6 +1006,12 @@ impl TradingAdapter for SaxoAdapter {
 
     #[instrument(skip(self, params), name = "saxo_get_orders")]
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
+        if params.oco_group_id.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: "Saxo orders are not reported with an OCO group to filter by".to_string(),
+                field: Some("oco_group_id".to_string()),
+            });
+        }
         self.check_circuit_breaker().await?;
 
         let result: Result<SaxoOrdersResponse, SaxoError> =
@@ -1141,6 +1147,12 @@ impl TradingAdapter for SaxoAdapter {
 
     #[instrument(skip(self, params), name = "saxo_get_trades")]
     async fn get_trades(&self, params: &TradeQueryParams) -> GatewayResult<Vec<Trade>> {
+        if params.order_id.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: "Saxo does not report which order a trade came from".to_string(),
+                field: Some("order_id".to_string()),
+            });
+        }
         self.check_circuit_breaker().await?;
 
         let path = format!("/port/v1/closedpositions?ClientKey={}", self.client_key);

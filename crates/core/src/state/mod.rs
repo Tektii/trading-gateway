@@ -94,6 +94,8 @@ pub struct StateManager {
     /// For netting mode - one position per symbol
     position_by_symbol: DashMap<String, String>,
     oco_groups: DashMap<String, HashSet<String>>,
+    /// The group each order was submitted with, kept once the order has ended.
+    submitted_oco_groups: DashMap<String, String>,
     /// Tracks first exit fill per OCO group for double-exit detection.
     oco_fills: DashMap<String, OcoFillRecord>,
     /// Orders of an OCO group that filled or were rejected.
@@ -116,6 +118,7 @@ impl StateManager {
             positions: DashMap::new(),
             position_by_symbol: DashMap::new(),
             oco_groups: DashMap::new(),
+            submitted_oco_groups: DashMap::new(),
             oco_fills: DashMap::new(),
             ended_oco_orders: DashSet::new(),
             counted_fills: DashMap::new(),
@@ -442,6 +445,8 @@ impl StateManager {
             .entry(group_id.to_string())
             .or_default()
             .insert(order_id.to_string());
+        self.submitted_oco_groups
+            .insert(order_id.to_string(), group_id.to_string());
 
         if let Some(mut entry) = self.orders.get_mut(order_id) {
             entry.oco_group_id = Some(group_id.to_string());
@@ -464,6 +469,15 @@ impl StateManager {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The OCO group an order was submitted with, even if it has since ended.
+    ///
+    /// For reporting only: [`Self::get_oco_group_id`] says which group still acts on it.
+    #[must_use]
+    pub fn submitted_oco_group_id(&self, order_id: &str) -> Option<String> {
+        let group_id = self.submitted_oco_groups.get(order_id)?;
+        Some(group_id.clone())
     }
 
     #[must_use]

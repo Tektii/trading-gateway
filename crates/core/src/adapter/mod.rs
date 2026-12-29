@@ -126,10 +126,20 @@ pub trait TradingAdapter: Send + Sync {
     async fn get_order(&self, order_id: &str) -> GatewayResult<Order>;
 
     /// List orders with optional filters.
+    ///
+    /// The gateway applies every filter to the result, so an adapter may ignore one,
+    /// but an order it leaves out cannot be found. A limit above the provider's
+    /// largest page asks for that page. A filter on something the provider never
+    /// reports is an error, not an empty list.
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>>;
 
     /// Get order history (filled, cancelled, etc.).
     async fn get_order_history(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>>;
+
+    /// The OCO group an order was submitted with, for an adapter that records it.
+    fn submitted_oco_group_id(&self, _order_id: &str) -> Option<String> {
+        None
+    }
 
     /// Whether a failed [`Self::modify_order`] leaves the original order resting.
     ///
@@ -182,7 +192,8 @@ pub trait TradingAdapter: Send + Sync {
         })
     }
 
-    /// Get trade history.
+    /// Get trade history. The gateway applies the filters, as for [`Self::get_orders`],
+    /// except that no limit is passed on: an adapter always asks for the largest page.
     async fn get_trades(&self, params: &TradeQueryParams) -> GatewayResult<Vec<Trade>>;
 
     /// Get open positions.

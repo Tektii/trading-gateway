@@ -251,6 +251,15 @@ fn resolve_parent_order_id(state: &GatewayState, order: &mut Order) {
     }
 }
 
+/// Add what only the gateway knows about an order the provider reported.
+fn add_gateway_fields(state: &GatewayState, order: &mut Order) {
+    order.correlation_id = state.correlation_store().get(&order.id);
+    if order.oco_group_id.is_none() {
+        order.oco_group_id = state.adapter().submitted_oco_group_id(&order.id);
+    }
+    resolve_parent_order_id(state, order);
+}
+
 /// Get order by ID.
 #[utoipa::path(
     get,
@@ -275,12 +284,14 @@ pub async fn get_order(
 
     let adapter = state.adapter();
     let mut order = adapter.get_order(&order_id).await?;
-    order.correlation_id = state.correlation_store().get(&order.id);
-    resolve_parent_order_id(&state, &mut order);
+    add_gateway_fields(&state, &mut order);
     Ok(Json(order))
 }
 
 /// List open orders.
+///
+/// Filtered by `client_order_id` and not by `status`, it also finds an order that has
+/// ended, on a provider that still lists it.
 #[utoipa::path(
     get,
     path = "/orders",
@@ -301,13 +312,11 @@ pub async fn get_orders(
     tracing::Span::current().record("platform", platform.to_string());
 
     let adapter = state.adapter();
-    let mut orders = adapter.get_orders(&params).await?;
-    let store = state.correlation_store();
+    let mut orders = adapter.get_orders(&params.largest_page()).await?;
     for order in &mut orders {
-        order.correlation_id = store.get(&order.id);
-        resolve_parent_order_id(&state, order);
+        add_gateway_fields(&state, order);
     }
-    Ok(Json(orders))
+    Ok(Json(params.select(orders)))
 }
 
 /// Get order history.
@@ -331,13 +340,11 @@ pub async fn get_order_history(
     tracing::Span::current().record("platform", platform.to_string());
 
     let adapter = state.adapter();
-    let mut orders = adapter.get_order_history(&params).await?;
-    let store = state.correlation_store();
+    let mut orders = adapter.get_order_history(&params.largest_page()).await?;
     for order in &mut orders {
-        order.correlation_id = store.get(&order.id);
-        resolve_parent_order_id(&state, order);
+        add_gateway_fields(&state, order);
     }
-    Ok(Json(orders))
+    Ok(Json(params.select(orders)))
 }
 
 /// Modify an existing order.
@@ -512,7 +519,7 @@ pub async fn get_trades(
 
     let adapter = state.adapter();
     let trades = adapter.get_trades(&params).await?;
-    Ok(Json(trades))
+    Ok(Json(params.select(trades)))
 }
 
 /// Get open positions.

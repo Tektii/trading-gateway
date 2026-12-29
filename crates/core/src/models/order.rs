@@ -1,12 +1,17 @@
 //! Order-related models.
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
 
-use super::{MarginMode, OrderStatus, OrderType, RejectReason, Side, TimeInForce, TrailingType};
+use super::{
+    MarginMode, OrderStatus, OrderType, RejectReason, Side, TimeInForce, TrailingType, same_symbol,
+};
 use crate::error::GatewayError;
 
 /// Request to submit a new order.
@@ -609,17 +614,90 @@ pub struct OrderQueryParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oco_group_id: Option<String>,
 
-    /// Filter orders created after this time
+    /// Filter orders created after this time (inclusive)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
 
-    /// Filter orders created before this time
+    /// Filter orders created before this time (exclusive)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
 
-    /// Maximum number of orders to return
+    /// Maximum number of orders to return, open orders first and then newest first
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+impl OrderQueryParams {
+    /// This query with no useful limit, for an adapter to cut to its provider's
+    /// largest page. The caller's own limit counts only orders that match, so it
+    /// has to wait for [`Self::select`].
+    #[must_use]
+    pub fn largest_page(&self) -> Self {
+        Self {
+            limit: Some(u32::MAX),
+            ..self.clone()
+        }
+    }
+
+    /// The orders that match every filter, up to the limit: open ones first, then
+    /// newest first. A limit must not drop an old open order behind ended ones.
+    #[must_use]
+    pub fn select(&self, mut orders: Vec<Order>) -> Vec<Order> {
+        orders.retain(|order| self.matches(order));
+        // A stable sort: the engine lists orders of one moment by a sequence that it
+        // does not report.
+        orders.sort_by_key(|order| (order.status.is_terminal(), Reverse(order.created_at)));
+        orders.truncate(self.limit.map_or(usize::MAX, |limit| limit as usize));
+        orders
+    }
+
+    fn matches(&self, order: &Order) -> bool {
+        // Oanda names no instrument on the exits attached to a trade. It has
+        // already applied the symbol filter to them.
+        let symbol =
+            |symbol: &String| order.symbol.is_empty() || same_symbol(&order.symbol, symbol);
+        let statuses = self.status.as_deref().unwrap_or_default();
+
+        self.symbol.as_ref().is_none_or(symbol)
+            && (statuses.is_empty() || statuses.contains(&order.status))
+            && self.side.is_none_or(|side| order.side == side)
+            && (self.client_order_id.is_none() || order.client_order_id == self.client_order_id)
+            && (self.oco_group_id.is_none() || order.oco_group_id == self.oco_group_id)
+            && self.since.is_none_or(|since| order.created_at >= since)
+            && self.until.is_none_or(|until| order.created_at < until)
+    }
+
+    /// Whether an open order can match.
+    #[must_use]
+    pub fn can_match_open(&self) -> bool {
+        let statuses = self.status.as_deref().unwrap_or_default();
+        statuses.is_empty() || statuses.iter().any(|status| !status.is_terminal())
+    }
+
+    /// Whether an order that has ended can match, for a provider that lists only
+    /// open ones unless asked. Where both can, ask for each on its own: ended orders
+    /// can push an open one off a shared page.
+    ///
+    /// A caller looking for its own order ID wants that order whatever became of
+    /// it: not finding one that filled would read as "never placed".
+    #[must_use]
+    pub fn can_match_ended(&self) -> bool {
+        match self.status.as_deref() {
+            None | Some([]) => self.client_order_id.is_some(),
+            Some(statuses) => statuses.iter().any(OrderStatus::is_terminal),
+        }
+    }
+}
+
+/// Join a list of open orders with a later one that holds ended orders.
+///
+/// An order that ended in between is on both. The later reading stands.
+#[must_use]
+pub fn join_order_lists(mut open: Vec<Order>, later: Vec<Order>) -> Vec<Order> {
+    let ids: HashSet<&str> = later.iter().map(|order| order.id.as_str()).collect();
+    open.retain(|order| !ids.contains(order.id.as_str()));
+    open.extend(later);
+    open
 }
 
 /// Deserialize status field accepting both repeated params (`?status=X&status=Y`)

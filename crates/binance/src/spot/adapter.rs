@@ -441,8 +441,11 @@ impl TradingAdapter for BinanceSpotAdapter {
             query_params.push(format!("symbol={sym}"));
         }
 
-        if let Some(limit) = params.limit {
-            query_params.push(format!("limit={limit}"));
+        // Binance lists at most 1000 orders, and takes no limit on the open ones.
+        if let Some(limit) = params.limit
+            && !use_open_orders
+        {
+            query_params.push(format!("limit={}", limit.min(1000)));
         }
 
         if let Some(after) = params.since {

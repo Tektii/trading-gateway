@@ -143,9 +143,12 @@ pub async fn spawn_test_gateway_without_provider(adapter: Arc<MockTradingAdapter
 
 /// Spawn a full gateway backed by a shared mock adapter reference.
 ///
-/// Like [`spawn_test_gateway`], but accepts an `Arc<MockTradingAdapter>` so the caller
-/// can retain a clone for post-test assertions (e.g., checking `cancelled_orders()`).
-pub async fn spawn_test_gateway_with_adapter(adapter: Arc<MockTradingAdapter>) -> TestGateway {
+/// Like [`spawn_test_gateway`], but accepts an `Arc` so the caller can retain a clone
+/// for post-test assertions (e.g., checking `cancelled_orders()`). Takes a broker's own
+/// adapter as well as the mock one.
+pub async fn spawn_test_gateway_with_adapter(
+    adapter: Arc<impl TradingAdapter + 'static>,
+) -> TestGateway {
     spawn_gateway(adapter, false).await
 }
 
@@ -163,19 +166,18 @@ pub async fn spawn_test_gateway_with_exit_management(
 }
 
 async fn spawn_gateway(
-    adapter: Arc<MockTradingAdapter>,
+    adapter: Arc<dyn TradingAdapter>,
     with_exit_management: bool,
 ) -> TestGateway {
     spawn_gateway_inner(adapter, with_exit_management, true).await
 }
 
 async fn spawn_gateway_inner(
-    adapter: Arc<MockTradingAdapter>,
+    adapter: Arc<dyn TradingAdapter>,
     with_exit_management: bool,
     with_mock_provider: bool,
 ) -> TestGateway {
     let platform = adapter.platform();
-    let adapter: Arc<dyn TradingAdapter> = adapter;
 
     let adapter_registry = AdapterRegistry::new(Arc::clone(&adapter), platform);
 
