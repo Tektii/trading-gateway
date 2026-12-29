@@ -752,6 +752,29 @@ async fn a_trade_opened_and_closed_during_the_first_load_leaves_no_stop() {
     assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
 }
 
+/// Alpaca takes its crypto fee from the coins bought, so the broker holds less than was
+/// filled. The stop covers what is held, and goes when that is sold.
+#[tokio::test]
+async fn an_entry_that_fills_during_the_first_load_gets_a_stop_for_what_the_fee_left() {
+    let gate = Arc::new(Semaphore::new(0));
+    let broker = MockTradingAdapter::new(NETTING)
+        .with_position_gate(Arc::clone(&gate))
+        .with_position(long(dec!(0.9975)));
+    let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+    f.submit("BUY").await;
+    f.gw.inject_event(fill_event(filled("entry", Side::Buy, dec!(1), dec!(1))));
+    gate.add_permits(1);
+    positions_changed(&f, 1).await;
+
+    assert_eq!(f.stops(), [(Side::Sell, dec!(0.9975))]);
+    assert!(f.adapter.cancelled_orders().is_empty());
+
+    f.fill(filled("close", Side::Sell, dec!(0.9975), dec!(0.9975)))
+        .await;
+    assert_eq!(f.position(), None);
+    assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
+}
+
 #[tokio::test]
 async fn a_first_load_that_fails_is_tried_again() {
     let gate = Arc::new(Semaphore::new(0));

@@ -1562,7 +1562,7 @@ impl EventRouter {
             ]),
             ..Default::default()
         };
-        adapter.get_orders(&params).await
+        adapter.get_orders(&params.largest_page()).await
     }
 
     /// Reconcile state after a WebSocket reconnection.
