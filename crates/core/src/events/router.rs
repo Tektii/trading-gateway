@@ -829,6 +829,11 @@ impl EventRouter {
     /// Update State Manager based on order event type.
     fn update_state_for_order_event(&self, event: OrderEventType, order: &Order) {
         match event {
+            // OANDA names only the order when another replaces it. The order is over, and
+            // storing it would put blanks over what is known of it.
+            OrderEventType::OrderModified if order.symbol.is_empty() => {
+                let _ = self.state_manager.remove_order(&order.id);
+            }
             OrderEventType::OrderCreated
             | OrderEventType::OrderModified
             | OrderEventType::BracketOrderCreated

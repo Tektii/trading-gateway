@@ -530,6 +530,10 @@ pub struct OandaTransactionStreamLine {
     /// so it needs an explicit rename rather than the container camelCase.
     #[serde(default, rename = "clientOrderID")]
     pub client_order_id: Option<String>,
+    /// Order that took the place of the one an `ORDER_CANCEL` names. Only sent when it
+    /// was cancelled to be replaced, as a modify does.
+    #[serde(default, rename = "replacedByOrderID")]
+    pub replaced_by_order_id: Option<String>,
     /// Reason for this transaction.
     #[serde(default)]
     pub reason: Option<String>,

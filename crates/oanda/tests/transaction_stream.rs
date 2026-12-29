@@ -28,7 +28,7 @@ use tektii_gateway_core::websocket::provider::{
     EventStream, ProviderConfig, ProviderEvent, WebSocketProvider,
 };
 use tektii_gateway_oanda::{OandaCredentials, OandaWebSocketProvider};
-use tektii_gateway_test_support::models::test_order_request;
+use tektii_gateway_test_support::models::{test_order, test_order_request};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, mount_text, start_mock_server};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -957,4 +957,61 @@ async fn native_bracket_stop_loss_loser_surfaces_and_then_terminates() {
         2,
         "entry fill + take-profit fill, each delivered exactly once"
     );
+}
+
+/// A modify at OANDA cancels the order and puts a new one in its place. A strategy
+/// told of a cancellation could place the order a second time.
+#[tokio::test]
+async fn a_replaced_order_is_reported_as_modified() {
+    let (server, base_url) = start_mock_server().await;
+    let replaced = json!({
+        "type": "ORDER_CANCEL",
+        "id": "6370",
+        "orderID": "6369",
+        "reason": "CLIENT_REQUEST_REPLACED",
+        "replacedByOrderID": "6371",
+        "time": "2024-01-15T10:30:00.000000000Z"
+    });
+    let body = format!("{replaced}\n{}\n", sentinel_line("6371"));
+    mount_text(&server, "GET", STREAM_PATH, 200, &body).await;
+    let adapter = test_adapter(&base_url);
+    let router = adapter.event_router();
+    let original = Order {
+        id: "6369".to_string(),
+        status: OrderStatus::Open,
+        ..test_order()
+    };
+    router
+        .handle_order_event(OrderEventType::OrderCreated, &original, None)
+        .await;
+
+    let provider = test_provider(&base_url);
+    let mut rx = provider.connect(provider_config()).await.unwrap();
+    let mut events = collect_events(&mut rx, Duration::from_millis(500)).await;
+    events.retain(|event| matches!(event, WsMessage::Order { .. }));
+
+    let [
+        WsMessage::Order {
+            event: OrderEventType::OrderModified,
+            order: old,
+            ..
+        },
+        WsMessage::Order {
+            event: OrderEventType::OrderCreated,
+            order: new,
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("expected the old order modified and the new one created, got {events:?}");
+    };
+    assert_eq!((old.id.as_str(), new.id.as_str()), ("6369", "6371"));
+    assert_ne!(old.status, OrderStatus::Cancelled);
+
+    // The event has no symbol or quantity, so tracking the order by it would store blanks.
+    router
+        .handle_order_event(OrderEventType::OrderModified, old, None)
+        .await;
+    let tracked = router.state_manager().get_order("6369");
+    assert!(tracked.is_none(), "{tracked:?}");
 }
