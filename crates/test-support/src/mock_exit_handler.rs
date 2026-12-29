@@ -116,6 +116,7 @@ impl ExitHandling for MockExitHandler {
         &self,
         _primary_order_id: &str,
         _position_id: &str,
+        _closed_qty: Decimal,
         _position_qty: Decimal,
         _adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {

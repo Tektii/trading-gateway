@@ -147,6 +147,7 @@ impl ExitHandler {
         &self,
         primary_order_id: &str,
         position_id: &str,
+        closed_qty: Decimal,
         position_qty: Decimal,
         adapter: &dyn TradingAdapter,
     ) -> Vec<PlacementResult> {
@@ -159,8 +160,12 @@ impl ExitHandler {
             else {
                 continue;
             };
-            let mut surplus = self.covered_by_others(&entry, &[]) - position_qty;
-            for order in entry.status.actual_orders() {
+            // Not worked out from what all exits of the position cover: another order may
+            // have none, or have lost a lot that is still to be handled.
+            let orders = entry.status.actual_orders();
+            let covered = calculate_active_coverage(orders, entry.order_type);
+            let mut surplus = closed_qty.max(covered - position_qty);
+            for order in orders {
                 if surplus <= Decimal::ZERO {
                     break;
                 }

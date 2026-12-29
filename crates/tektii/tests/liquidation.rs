@@ -181,7 +181,7 @@ impl Backtest {
             .await;
     }
 
-    /// Liquidate the long trade that `order_id` opened, leaving `held` in the symbol.
+    /// Liquidate a long trade of 1 that `order_id` opened, leaving `held` in the symbol.
     async fn liquidate(
         &mut self,
         trade_id: &str,
@@ -194,6 +194,7 @@ impl Backtest {
             id: trade_id.to_string(),
             order_id: order_id.to_string(),
             position_id: Some(position_id.to_string()),
+            quantity: dec!(1),
             realized_pnl: Some(dec!(-5)),
             ..helpers::make_engine_trade()
         };
@@ -295,6 +296,43 @@ async fn a_liquidated_lot_takes_its_own_stop_and_leaves_the_others() {
     );
 }
 
+/// Otherwise its stop would go on to close the other order's lot.
+#[tokio::test]
+async fn a_liquidated_lot_loses_its_stop_when_another_lot_has_none() {
+    let engine = MockTradingAdapter::new(PLATFORM);
+    let mut run = Backtest::start(engine, &["stop-2"]).await;
+    run.fill("order-1", engine::Side::Buy, dec!(1), dec!(1), NET)
+        .await;
+    run.buy("order-2", dec!(1), dec!(90), NET).await;
+
+    let held = vec![long(NET, dec!(1))];
+    run.liquidate("trade-2", "order-2", NET, held).await;
+
+    assert_eq!(run.adapter.cancelled_orders(), ["stop-2"]);
+}
+
+/// Every lot is closed before the first event, so the size left says nothing about one.
+#[tokio::test]
+async fn each_lot_liquidated_together_loses_only_its_own_share_of_the_stops() {
+    let engine = MockTradingAdapter::new(PLATFORM);
+    let stops = ["stop-1", "stop-2a", "stop-2b", "stop-3"];
+    let mut run = Backtest::start(engine, &stops).await;
+    run.buy("order-1", dec!(1), dec!(80), NET).await;
+    run.submit_with_stop("order-2", Side::Buy, dec!(2), dec!(90));
+    for filled in [dec!(1), dec!(2)] {
+        run.fill("order-2", engine::Side::Buy, filled, dec!(2), NET)
+            .await;
+    }
+    run.buy("order-3", dec!(1), dec!(85), NET).await;
+
+    let held = vec![long(NET, dec!(2))];
+    run.liquidate("trade-2a", "order-2", NET, held.clone())
+        .await;
+    run.liquidate("trade-3", "order-3", NET, held).await;
+
+    assert_eq!(run.adapter.cancelled_orders(), ["stop-2a", "stop-3"]);
+}
+
 /// Buy 4 in parts of 3 and 1, each with its own lot and stop. Sell 1 of the first, and
 /// have the second liquidated.
 async fn liquidate_the_second_part(run: &mut Backtest) {
@@ -351,4 +389,20 @@ async fn nothing_is_cancelled_while_the_positions_cannot_be_read() {
     run.liquidate("trade-0", "order-0", NET, held).await;
 
     assert!(run.adapter.cancelled_orders().is_empty());
+}
+
+#[tokio::test]
+async fn a_lot_whose_positions_read_failed_is_settled_at_the_next_event() {
+    let engine =
+        MockTradingAdapter::new(PLATFORM).with_get_positions_error(engine_error("no answer"));
+    let mut run = Backtest::start(engine, &["stop-1", "stop-2", "stop-3"]).await;
+    run.buy("order-1", dec!(1), dec!(80), NET).await;
+    run.buy("order-2", dec!(1), dec!(90), NET).await;
+    run.buy("order-3", dec!(1), dec!(85), NET).await;
+
+    let held = vec![long(NET, dec!(1))];
+    run.liquidate("trade-2", "order-2", NET, held.clone()).await;
+    run.liquidate("trade-3", "order-3", NET, held).await;
+
+    assert_eq!(run.adapter.cancelled_orders(), ["stop-2", "stop-3"]);
 }

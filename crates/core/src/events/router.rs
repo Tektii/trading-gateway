@@ -39,13 +39,12 @@
 //! router.handle_position_event(event, position).await;
 //! ```
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use chrono::Utc;
 use dashmap::DashMap;
 use futures_util::stream::StreamExt;
-use std::sync::OnceLock;
 
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tracing::{debug, error, info, warn};
@@ -149,9 +148,8 @@ pub struct EventRouter {
     /// its event is not done with before they are.
     oco_cancel_lock: AsyncMutex<()>,
 
-    /// The order that opened each lot reported closed without a fill, until its
-    /// position event is handled.
-    closed_lots: DashMap<String, String>,
+    /// Lots closed without a fill whose exits are still to be cancelled, oldest first.
+    closed_lots: Mutex<Vec<ClosedLot>>,
 
     /// Trailing stop handler for activating tracking on fills and cancelling on reject/cancel.
     ///
@@ -202,6 +200,15 @@ struct PositionChange {
     symbol: String,
     before: Decimal,
     after: Decimal,
+}
+
+/// A lot of a symbol's position that closed without a fill.
+#[derive(Debug, Clone)]
+pub struct ClosedLot {
+    pub symbol: String,
+    /// The order that opened it.
+    pub order_id: String,
+    pub quantity: Decimal,
 }
 
 type PositionEvent = (PositionEventType, Position);
@@ -283,7 +290,7 @@ impl EventRouter {
             reconciling: AtomicBool::new(false),
             fill_lock: AsyncMutex::new(()),
             oco_cancel_lock: AsyncMutex::new(()),
-            closed_lots: DashMap::new(),
+            closed_lots: Mutex::new(Vec::new()),
             trailing_stop_handler: OnceLock::new(),
         }
     }
@@ -313,7 +320,7 @@ impl EventRouter {
             reconciling: AtomicBool::new(false),
             fill_lock: AsyncMutex::new(()),
             oco_cancel_lock: AsyncMutex::new(()),
-            closed_lots: DashMap::new(),
+            closed_lots: Mutex::new(Vec::new()),
             trailing_stop_handler: OnceLock::new(),
         }
     }
@@ -1231,14 +1238,24 @@ impl EventRouter {
         self.announce_position(Some(&(event, position.clone())));
     }
 
-    /// Note which order opened a lot that closed without a fill, before the lot's own
-    /// position event is handled.
+    /// Note a lot that closed without a fill, before its position event is handled.
     ///
     /// For a provider that adds the lots of a symbol up to one position: the event names
     /// the lot, and nothing in it says whose exits are now too many.
-    pub fn note_closed_lot(&self, lot_id: &str, order_id: &str) {
+    pub fn note_closed_lot(&self, lot: ClosedLot) {
         self.closed_lots
-            .insert(lot_id.to_string(), order_id.to_string());
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(lot);
+    }
+
+    /// Take the closed lots noted for a symbol.
+    fn take_closed_lots(&self, symbol: &str) -> Vec<ClosedLot> {
+        self.closed_lots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extract_if(.., |lot| lot.symbol == symbol)
+            .collect()
     }
 
     /// Settle what closed when a provider whose fills name positions reports one empty.
@@ -1249,7 +1266,6 @@ impl EventRouter {
     async fn settle_empty_position(&self, empty: &Position) {
         let symbol = &empty.symbol;
         let _ = self.state_manager.remove_position(&empty.id);
-        let closed_lot = self.closed_lots.remove(&empty.id);
         let Some(adapter) = self.adapter.get() else {
             return;
         };
@@ -1257,6 +1273,7 @@ impl EventRouter {
         let _applying = self.fill_lock.lock().await;
         let tracked = self.state_manager.filled_positions(symbol);
         if tracked.is_empty() {
+            self.take_closed_lots(symbol);
             return;
         }
         let positions = match adapter.get_positions(Some(symbol)).await {
@@ -1272,6 +1289,8 @@ impl EventRouter {
             }
         };
 
+        // Only now: after a failed read, the next event has to settle these too.
+        let closed_lots = self.take_closed_lots(symbol);
         for (id, before) in tracked {
             let side = side_of(before);
             let held = positions
@@ -1298,10 +1317,11 @@ impl EventRouter {
             match held {
                 Some(position) if !left.is_zero() => {
                     self.state_manager.upsert_position(position);
-                    if let Some((_, order_id)) = &closed_lot {
+                    for lot in &closed_lots {
+                        let order_id = &lot.order_id;
                         let results = self
                             .exit_handler
-                            .trim_exits(order_id, &id, left, adapter.as_ref())
+                            .trim_exits(order_id, &id, lot.quantity, left, adapter.as_ref())
                             .await;
                         self.broadcast_unprotected_position_if_needed(order_id, symbol, &results)
                             .await;

@@ -33,7 +33,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use tektii_gateway_core::events::router::EventRouter;
+use tektii_gateway_core::events::router::{ClosedLot, EventRouter};
 use tektii_gateway_core::models::{Bar, Timeframe, TradingPlatform};
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{
@@ -546,7 +546,11 @@ fn note_liquidated_lot(
         && trade.id == position.id
         && trade.position_id.as_ref().is_some_and(|id| *id != trade.id)
     {
-        event_router.note_closed_lot(&trade.id, &trade.order_id);
+        event_router.note_closed_lot(ClosedLot {
+            symbol: trade.symbol.clone(),
+            order_id: trade.order_id.clone(),
+            quantity: trade.quantity,
+        });
     }
 }
 
