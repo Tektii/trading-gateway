@@ -41,10 +41,11 @@ use tektii_gateway_core::models::{
 };
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{
-    AccountEventType, EventAckMessage, InternalTradingEvent, OrderEventType, WsMessage,
+    AccountEventType, ConnectionEventType, EventAckMessage, InternalTradingEvent, OrderEventType,
+    WsMessage,
 };
 use tektii_gateway_core::websocket::provider::{
-    EventStream, ProviderConfig, ProviderEvent, WebSocketProvider,
+    EventStream, ProviderConfig, ProviderEvent, ProviderStream, WebSocketProvider,
 };
 
 /// Base URL for Oanda practice streaming endpoints.
@@ -432,6 +433,56 @@ impl WebSocketProvider for OandaWebSocketProvider {
     }
 }
 
+/// Tell the registry that a stream was lost, connected or stopped for good.
+async fn report_stream(
+    event_tx: &RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>,
+    platform: TradingPlatform,
+    stream: ProviderStream,
+    event: ConnectionEventType,
+) {
+    if let Some(tx) = event_tx.read().await.as_ref() {
+        let _ = tx.send(ProviderEvent::stream_change(platform, stream, event));
+    }
+}
+
+/// Open a stream and wait for its first data, for no longer than for a heartbeat.
+///
+/// A stream that is accepted and closed without data has not connected.
+async fn open_stream(
+    client: &Client,
+    url: &str,
+    api_token: &str,
+    stream_cancel: &CancellationToken,
+    parent_cancel: &CancellationToken,
+) -> Result<(reqwest::Response, BytesMut), StreamError> {
+    let network = |e: reqwest::Error| StreamError::Network(e.to_string());
+    let open = async {
+        let request = client.get(url).bearer_auth(api_token);
+        let mut response = request.send().await.map_err(network)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(StreamError::PermanentAuth(format!("HTTP {status}")));
+        }
+        if !status.is_success() {
+            return Err(StreamError::Network(format!("HTTP {status}")));
+        }
+        let first = response
+            .chunk()
+            .await
+            .map_err(network)?
+            .ok_or_else(|| StreamError::Network("Stream ended (EOF)".to_string()))?;
+        Ok((response, BytesMut::from(&first[..])))
+    };
+
+    tokio::select! {
+        opened = tokio::time::timeout(HEARTBEAT_TIMEOUT, open) => {
+            opened.unwrap_or(Err(StreamError::HeartbeatTimeout))
+        }
+        () = stream_cancel.cancelled() => Err(StreamError::Cancelled),
+        () = parent_cancel.cancelled() => Err(StreamError::Cancelled),
+    }
+}
+
 /// Run the price stream with reconnection.
 #[allow(clippy::too_many_arguments)]
 async fn run_price_stream(
@@ -449,19 +500,19 @@ async fn run_price_stream(
     let url = format!(
         "{stream_url}/v3/accounts/{account_id}/pricing/stream?instruments={instrument_param}"
     );
+    let report = |event| report_stream(&event_tx, platform, ProviderStream::Prices, event);
     let mut backoff = INITIAL_BACKOFF;
 
     loop {
-        let result = run_single_price_stream(
-            client,
-            &url,
-            api_token,
-            platform,
-            &event_tx,
-            &stream_cancel,
-            &parent_cancel,
-        )
-        .await;
+        let opened = open_stream(client, &url, api_token, &stream_cancel, &parent_cancel).await;
+        let result = match opened {
+            Ok(opened) => {
+                backoff = INITIAL_BACKOFF;
+                report(ConnectionEventType::BrokerReconnected).await;
+                read_price_stream(opened, platform, &event_tx, &stream_cancel, &parent_cancel).await
+            }
+            Err(e) => e,
+        };
 
         match result {
             StreamError::Cancelled => {
@@ -470,6 +521,7 @@ async fn run_price_stream(
             }
             StreamError::PermanentAuth(msg) => {
                 error!(platform = %platform, error = %msg, "Price stream permanent auth error -- stopping");
+                report(ConnectionEventType::BrokerConnectionFailed).await;
                 return;
             }
             StreamError::HeartbeatTimeout => {
@@ -488,6 +540,7 @@ async fn run_price_stream(
                 );
             }
         }
+        report(ConnectionEventType::BrokerDisconnected).await;
 
         tokio::select! {
             () = tokio::time::sleep(backoff) => {},
@@ -499,33 +552,15 @@ async fn run_price_stream(
     }
 }
 
-/// Run a single price stream connection. Returns when the stream ends.
-async fn run_single_price_stream(
-    client: &Client,
-    url: &str,
-    api_token: &str,
+/// Read an open price stream. Returns when the stream ends.
+async fn read_price_stream(
+    (mut response, mut buffer): (reqwest::Response, BytesMut),
     platform: TradingPlatform,
     event_tx: &Arc<RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     stream_cancel: &CancellationToken,
     parent_cancel: &CancellationToken,
 ) -> StreamError {
-    let mut response = match client.get(url).bearer_auth(api_token).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return StreamError::PermanentAuth(format!("HTTP {status}"));
-            }
-            if !status.is_success() {
-                return StreamError::Network(format!("HTTP {status}"));
-            }
-            resp
-        }
-        Err(e) => return StreamError::Network(e.to_string()),
-    };
-
-    let mut buffer = BytesMut::new();
+    process_price_buffer(&mut buffer, platform, event_tx).await;
     let mut deadline = Instant::now() + HEARTBEAT_TIMEOUT;
 
     loop {
@@ -899,23 +934,25 @@ async fn run_transaction_stream(
         platform,
         timeout: ACCOUNT_FETCH_TIMEOUT,
     };
+    let sink = TransactionSink::Strategy {
+        slot: &event_tx,
+        dedupe: &PUBLISHED_TRANSACTIONS,
+        account_fetcher: Some(&account_fetcher),
+    };
+    let report = |event| report_stream(&event_tx, platform, ProviderStream::Transactions, event);
     let mut backoff = INITIAL_BACKOFF;
 
     loop {
-        let result = run_single_transaction_stream(
-            client,
-            &url,
-            api_token,
-            platform,
-            &TransactionSink::Strategy {
-                slot: &event_tx,
-                dedupe: &PUBLISHED_TRANSACTIONS,
-                account_fetcher: Some(&account_fetcher),
-            },
-            &stream_cancel,
-            &parent_cancel,
-        )
-        .await;
+        let opened = open_stream(client, &url, api_token, &stream_cancel, &parent_cancel).await;
+        let result = match opened {
+            Ok(opened) => {
+                backoff = INITIAL_BACKOFF;
+                report(ConnectionEventType::BrokerReconnected).await;
+                read_transaction_stream(opened, platform, &sink, &stream_cancel, &parent_cancel)
+                    .await
+            }
+            Err(e) => e,
+        };
 
         match &result {
             StreamError::Cancelled => {
@@ -928,6 +965,7 @@ async fn run_transaction_stream(
                     error = %msg,
                     "Transaction stream permanent auth error -- stopping"
                 );
+                report(ConnectionEventType::BrokerConnectionFailed).await;
                 return;
             }
             StreamError::HeartbeatTimeout => {
@@ -946,6 +984,7 @@ async fn run_transaction_stream(
                 );
             }
         }
+        report(ConnectionEventType::BrokerDisconnected).await;
 
         tokio::select! {
             () = tokio::time::sleep(backoff) => {},
@@ -972,16 +1011,15 @@ async fn run_transaction_stream_internal(
 
     loop {
         // Registry owns a single lifecycle token here, so both select arms collapse onto it.
-        let result = run_single_transaction_stream(
-            client,
-            &url,
-            api_token,
-            platform,
-            &TransactionSink::Internal(&internal_tx, platform),
-            &cancel_token,
-            &cancel_token,
-        )
-        .await;
+        let opened = open_stream(client, &url, api_token, &cancel_token, &cancel_token).await;
+        let result = match opened {
+            Ok(opened) => {
+                backoff = INITIAL_BACKOFF;
+                let sink = TransactionSink::Internal(&internal_tx, platform);
+                read_transaction_stream(opened, platform, &sink, &cancel_token, &cancel_token).await
+            }
+            Err(e) => e,
+        };
 
         match &result {
             StreamError::Cancelled => {
@@ -1092,37 +1130,19 @@ impl<'a> TransactionSink<'a> {
     }
 }
 
-/// Run a single transaction stream connection, emitting events on `sink`
-/// inline as they are parsed. Returns the reason the connection ended.
+/// Read an open transaction stream, emitting events on `sink` inline as they
+/// are parsed. Returns the reason the connection ended.
 ///
 /// Selects on both `stream_cancel` (per-spawn, fires on respawn) and `parent_cancel`
 /// (top-level, fires on disconnect) so the old generation always terminates.
-async fn run_single_transaction_stream(
-    client: &Client,
-    url: &str,
-    api_token: &str,
+async fn read_transaction_stream(
+    (mut response, mut buffer): (reqwest::Response, BytesMut),
     platform: TradingPlatform,
     sink: &TransactionSink<'_>,
     stream_cancel: &CancellationToken,
     parent_cancel: &CancellationToken,
 ) -> StreamError {
-    let mut response = match client.get(url).bearer_auth(api_token).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return StreamError::PermanentAuth(format!("HTTP {status}"));
-            }
-            if !status.is_success() {
-                return StreamError::Network(format!("HTTP {status}"));
-            }
-            resp
-        }
-        Err(e) => return StreamError::Network(e.to_string()),
-    };
-
-    let mut buffer = BytesMut::new();
+    process_transaction_buffer(&mut buffer, platform, sink, stream_cancel, parent_cancel).await;
     let mut deadline = Instant::now() + HEARTBEAT_TIMEOUT;
 
     loop {
@@ -1851,7 +1871,7 @@ mod tests {
     use crate::types::{OandaPriceBucket, OandaTradeRef};
     use tektii_gateway_core::websocket::messages::TradeEventType;
     use tektii_gateway_test_support::wiremock_helpers::{
-        mount_json, mount_json_with_delay, start_mock_server,
+        mount_json, mount_json_with_delay, mount_text, start_mock_server,
     };
 
     fn trade_ref(trade_id: &str) -> OandaTradeRef {
@@ -4180,6 +4200,36 @@ mod tests {
             MAX_CONSECUTIVE_CANDLE_POLL_FAILURES as usize,
             "candle poll should give up only after exactly the sustained-failure budget"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_never_answers_counts_as_lost() {
+        // Accepts connections and says nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let never = CancellationToken::new();
+
+        let opened = open_stream(&Client::new(), &url, "test-token", &never, &never).await;
+
+        assert!(matches!(opened, Err(StreamError::HeartbeatTimeout)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_closed_before_any_data_has_not_connected() {
+        let (server, url) = start_mock_server().await;
+        mount_text(&server, "GET", "/closed", 200, "").await;
+        let never = CancellationToken::new();
+
+        let opened = open_stream(
+            &Client::new(),
+            &format!("{url}/closed"),
+            "test-token",
+            &never,
+            &never,
+        )
+        .await;
+
+        assert!(matches!(opened, Err(StreamError::Network(_))));
     }
 
     #[tokio::test]

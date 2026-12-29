@@ -2414,6 +2414,7 @@ name = "tektii-gateway-oanda"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "chrono",
  "futures-util",

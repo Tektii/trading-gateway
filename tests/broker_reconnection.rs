@@ -18,6 +18,7 @@ use tektii_gateway_core::subscription::filter::SubscriptionFilter;
 use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{ConnectionEventType, WsMessage};
+use tektii_gateway_core::websocket::provider::{ProviderEvent, ProviderStream};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
 use tektii_gateway_test_support::mock_provider::MockWebSocketProvider;
 
@@ -573,4 +574,176 @@ async fn reconnect_triggers_reconciliation() {
     );
 
     drop(new_tx);
+}
+
+/// A provider that reconnects its own streams, subscribed to AAPL.
+async fn self_reconnecting_provider(
+    registry: &ProviderRegistry,
+) -> mpsc::UnboundedSender<ProviderEvent> {
+    let (tx, stream) = MockWebSocketProvider::make_event_stream();
+    registry
+        .register_provider(
+            PLATFORM,
+            Box::new(MockWebSocketProvider::new(true)),
+            stream,
+            vec!["AAPL".to_string()],
+            vec![],
+        )
+        .await
+        .unwrap();
+    tx
+}
+
+fn report(
+    tx: &mpsc::UnboundedSender<ProviderEvent>,
+    stream: ProviderStream,
+    event: ConnectionEventType,
+) {
+    tx.send(ProviderEvent::stream_change(PLATFORM, stream, event))
+        .unwrap();
+}
+
+/// Everything the strategy is told until nothing more comes, by event name.
+async fn told(rx: &mut mpsc::Receiver<(WsMessage, Option<String>)>) -> Vec<String> {
+    let mut told = Vec::new();
+    while let Ok(Some((message, _))) = timeout(Duration::from_millis(100), rx.recv()).await {
+        told.push(match message {
+            WsMessage::Connection { event, .. } => format!("{event:?}"),
+            WsMessage::DataStaleness { event, .. } => format!("{event:?}"),
+            WsMessage::Candle { .. } => "Candle".to_string(),
+            WsMessage::QuoteData { .. } => "Quote".to_string(),
+            other => panic!("unexpected message {other:?}"),
+        });
+    }
+    told
+}
+
+#[tokio::test]
+async fn two_streams_lost_together_are_one_outage() {
+    use ConnectionEventType::{BrokerDisconnected, BrokerReconnected};
+    use ProviderStream::{Prices, Transactions};
+
+    let (ws_manager, registry, _cancel) = setup(fast_reconnection_config());
+    let mut rx = strategy_connection(&ws_manager, &registry).await;
+    let tx = self_reconnecting_provider(&registry).await;
+
+    // Both connect at startup, which is no news to the strategy.
+    report(&tx, Prices, BrokerReconnected);
+    report(&tx, Transactions, BrokerReconnected);
+    assert!(told(&mut rx).await.is_empty());
+
+    // The second report for prices is a failed retry.
+    report(&tx, Transactions, BrokerDisconnected);
+    report(&tx, Prices, BrokerDisconnected);
+    report(&tx, Prices, BrokerDisconnected);
+    assert_eq!(told(&mut rx).await, ["BrokerDisconnected", "Stale"]);
+
+    report(&tx, Prices, BrokerReconnected);
+    assert!(
+        told(&mut rx).await.is_empty(),
+        "the broker is not back while the transaction stream is down"
+    );
+
+    report(&tx, Transactions, BrokerReconnected);
+    assert_eq!(told(&mut rx).await, ["BrokerReconnected"]);
+}
+
+#[tokio::test]
+async fn only_live_prices_end_the_staleness_of_a_lost_price_stream() {
+    let (ws_manager, registry, _cancel) = setup(fast_reconnection_config());
+    let mut rx = strategy_connection(&ws_manager, &registry).await;
+    let tx = self_reconnecting_provider(&registry).await;
+    let candle = tektii_gateway_test_support::models::test_bar("AAPL");
+    let quote = tektii_gateway_test_support::models::test_quote("AAPL");
+
+    report(
+        &tx,
+        ProviderStream::Prices,
+        ConnectionEventType::BrokerDisconnected,
+    );
+    tx.send(WsMessage::candle(candle).into()).unwrap();
+    assert_eq!(
+        told(&mut rx).await,
+        ["BrokerDisconnected", "Stale", "Candle"]
+    );
+    assert_eq!(registry.get_staleness(PLATFORM).await.unwrap(), ["AAPL"]);
+
+    report(
+        &tx,
+        ProviderStream::Prices,
+        ConnectionEventType::BrokerReconnected,
+    );
+    tx.send(WsMessage::quote(quote).into()).unwrap();
+    assert_eq!(told(&mut rx).await, ["BrokerReconnected", "Fresh", "Quote"]);
+    assert!(registry.get_staleness(PLATFORM).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stream_that_stopped_for_good_does_not_hide_the_loss_of_the_other() {
+    use ConnectionEventType::{BrokerConnectionFailed, BrokerDisconnected};
+    use ProviderStream::{Prices, Transactions};
+
+    let (ws_manager, registry, _cancel) = setup(fast_reconnection_config());
+    let mut rx = strategy_connection(&ws_manager, &registry).await;
+    let tx = self_reconnecting_provider(&registry).await;
+
+    report(&tx, Prices, BrokerConnectionFailed);
+    assert_eq!(
+        told(&mut rx).await,
+        ["BrokerDisconnected", "BrokerConnectionFailed", "Stale"]
+    );
+
+    report(&tx, Transactions, BrokerDisconnected);
+    assert_eq!(told(&mut rx).await, ["BrokerDisconnected"]);
+
+    report(&tx, Transactions, BrokerConnectionFailed);
+    assert_eq!(told(&mut rx).await, ["BrokerConnectionFailed"]);
+}
+
+#[tokio::test]
+async fn a_strategy_that_connects_during_the_outage_is_told_of_it() {
+    use tektii_gateway_test_support::harness::{
+        StrategyClient, spawn_test_gateway_without_provider,
+    };
+    use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
+
+    let gw = spawn_test_gateway_without_provider(Arc::new(MockTradingAdapter::new(PLATFORM))).await;
+    let registry = gw.state.provider_registry();
+    let tx = self_reconnecting_provider(registry).await;
+
+    // At startup the provider connects before any strategy does.
+    report(
+        &tx,
+        ProviderStream::Prices,
+        ConnectionEventType::BrokerConnectionFailed,
+    );
+    while registry.get_staleness(PLATFORM).await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut strategy = StrategyClient::connect(&gw).await;
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        let Some(message) = strategy.recv_raw(Duration::from_secs(2)).await else {
+            break;
+        };
+        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        told.push(message["event"].as_str().unwrap().to_string());
+    }
+    assert_eq!(
+        told,
+        ["BROKER_DISCONNECTED", "BROKER_CONNECTION_FAILED", "STALE"]
+    );
+
+    let health: serde_json::Value = reqwest::get(format!("{}/health", gw.root_url()))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(
+        health["providers"][0]["stale_instruments"],
+        serde_json::json!(["AAPL"])
+    );
 }
