@@ -58,6 +58,21 @@ struct SubscriptionState {
     event_types: Vec<String>,
 }
 
+impl SubscriptionState {
+    fn add(&mut self, symbols: &[String], event_types: &[String]) {
+        for symbol in symbols {
+            if !self.symbols.contains(symbol) {
+                self.symbols.push(symbol.clone());
+            }
+        }
+        for event_type in event_types {
+            if !self.event_types.contains(event_type) {
+                self.event_types.push(event_type.clone());
+            }
+        }
+    }
+}
+
 /// Authentication message sent to Alpaca market data WebSocket.
 #[derive(Debug, Serialize)]
 struct AlpacaAuthMessage {
@@ -233,6 +248,9 @@ struct AlpacaTradingOrderInfo {
 /// Manages two separate authenticated WebSocket connections:
 /// - **Market data** (`stream.data.alpaca.markets`): quotes, bars, trades
 /// - **Trading stream** (`api.alpaca.markets/stream`): order updates
+///
+/// The two live and die together: losing either ends the event stream, which is
+/// what makes the gateway reconnect both.
 #[derive(Clone)]
 pub struct AlpacaWebSocketProvider {
     /// Feed type: "iex" (free) or "sip" (paid).
@@ -752,6 +770,7 @@ impl AlpacaWebSocketProvider {
         credentials: &Credentials,
         platform: TradingPlatform,
         tx: mpsc::UnboundedSender<ProviderEvent>,
+        connection: CancellationToken,
     ) -> Result<(), WebSocketError> {
         let url = self.trading_stream_url(platform);
         info!(platform = ?platform, %url, "Connecting to Alpaca trading stream");
@@ -798,7 +817,7 @@ impl AlpacaWebSocketProvider {
             read,
             tx,
             platform,
-            self.cancellation_token.clone(),
+            connection,
             self.trading_connection_state.clone(),
             self.bracket_links.clone(),
         );
@@ -812,8 +831,9 @@ impl AlpacaWebSocketProvider {
         credentials: &Credentials,
         platform: TradingPlatform,
         tx: mpsc::UnboundedSender<ProviderEvent>,
+        connection: CancellationToken,
     ) -> Result<(), WebSocketError> {
-        self.connect_internal_trading_stream(credentials, platform, tx)
+        self.connect_internal_trading_stream(credentials, platform, tx, connection)
             .await
     }
 
@@ -882,18 +902,21 @@ impl AlpacaWebSocketProvider {
 
 /// Spawn a background task that reads trading stream messages and forwards
 /// parsed order events to the provided channel.
+///
+/// Cancels `connection` when it ends, so the market data reader ends too.
 fn spawn_trading_stream_reader(
     mut read: futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     tx: mpsc::UnboundedSender<ProviderEvent>,
     platform: TradingPlatform,
-    cancel_token: CancellationToken,
+    connection: CancellationToken,
     trading_state: Arc<RwLock<ConnectionState>>,
     bracket_links: Arc<BracketLinks>,
 ) {
     tokio::spawn(async move {
+        let _end_connection = connection.clone().drop_guard();
         loop {
             tokio::select! {
-                () = cancel_token.cancelled() => {
+                () = connection.cancelled() => {
                     *trading_state.write().await = ConnectionState::Disconnected;
                     break;
                 }
@@ -1031,18 +1054,21 @@ fn process_trading_stream_text(
 
 /// Spawn a background task that reads market data WebSocket messages and
 /// forwards parsed events to the provided channel.
+///
+/// Cancels `connection` when it ends, so the trading stream reader ends too.
 fn spawn_market_data_reader(
     mut read: futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     tx: mpsc::UnboundedSender<ProviderEvent>,
     platform: TradingPlatform,
-    cancel_token: CancellationToken,
+    connection: CancellationToken,
     connection_state: Arc<RwLock<ConnectionState>>,
     last_pong: Arc<RwLock<Option<SystemTime>>>,
 ) {
     tokio::spawn(async move {
+        let _end_connection = connection.clone().drop_guard();
         loop {
             tokio::select! {
-                () = cancel_token.cancelled() => {
+                () = connection.cancelled() => {
                     *connection_state.write().await = ConnectionState::Disconnected;
                     break;
                 }
@@ -1121,11 +1147,16 @@ fn spawn_market_data_reader(
     });
 }
 
-#[async_trait]
-impl WebSocketProvider for AlpacaWebSocketProvider {
-    async fn connect(&self, config: ProviderConfig) -> Result<EventStream, WebSocketError> {
-        *self.stored_config.write().await = Some(config.clone());
-
+impl AlpacaWebSocketProvider {
+    /// Open the market data stream and, if order events are wanted, the trading
+    /// stream.
+    ///
+    /// Fails if market data does not connect. The second value says whether the
+    /// trading stream did; if not, the returned event stream ends at once.
+    async fn open_streams(
+        &self,
+        config: &ProviderConfig,
+    ) -> Result<(EventStream, Result<(), WebSocketError>), WebSocketError> {
         let credentials = config.credentials.as_ref().ok_or_else(|| {
             WebSocketError::ConfigError("Alpaca requires credentials for WebSocket".to_string())
         })?;
@@ -1153,30 +1184,26 @@ impl WebSocketProvider for AlpacaWebSocketProvider {
         Self::wait_for_auth_response(&mut read).await?;
         *self.connection_state.write().await = ConnectionState::Authenticated;
 
-        Self::send_subscription(
-            &mut write,
-            &config.symbols,
-            &config.event_types,
-            "subscribe",
-        )
-        .await?;
-
-        {
+        // Added to, not replaced: a reconnect must also restore what `subscribe`
+        // asked for since the first connection.
+        let subs = {
             let mut subs = self.subscriptions.write().await;
-            subs.symbols.clone_from(&config.symbols);
-            subs.event_types.clone_from(&config.event_types);
-        }
+            subs.add(&config.symbols, &config.event_types);
+            subs.clone()
+        };
+        Self::send_subscription(&mut write, &subs.symbols, &subs.event_types, "subscribe").await?;
         *self.connection_state.write().await = ConnectionState::Subscribed;
 
         *self.write_half.lock().await = Some(write);
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let connection = self.cancellation_token.child_token();
 
         spawn_market_data_reader(
             read,
             tx.clone(),
             platform,
-            self.cancellation_token.clone(),
+            connection.clone(),
             self.connection_state.clone(),
             self.last_pong.clone(),
         );
@@ -1188,18 +1215,36 @@ impl WebSocketProvider for AlpacaWebSocketProvider {
             )
         });
 
-        if needs_trading
-            && let Err(e) = self.connect_trading_stream(credentials, platform, tx).await
-        {
-            warn!(
-                platform = ?platform,
-                "Failed to connect trading stream: {e}"
-            );
-            // Market data still works -- log but don't fail
+        let trading = if needs_trading {
+            self.connect_trading_stream(credentials, platform, tx, connection.clone())
+                .await
+        } else {
+            Ok(())
+        };
+        if trading.is_err() {
+            connection.cancel();
         }
 
-        info!(platform = ?platform, "Alpaca WebSocket provider connected");
-        Ok(rx)
+        Ok((rx, trading))
+    }
+}
+
+#[async_trait]
+impl WebSocketProvider for AlpacaWebSocketProvider {
+    async fn connect(&self, config: ProviderConfig) -> Result<EventStream, WebSocketError> {
+        *self.stored_config.write().await = Some(config.clone());
+
+        let (stream, trading) = self.open_streams(&config).await?;
+        match trading {
+            Ok(()) => info!(platform = ?config.platform, "Alpaca WebSocket provider connected"),
+            // Not an error: a provider whose first connect fails is never retried,
+            // while a stream that has ended is reconnected.
+            Err(e) => warn!(
+                platform = ?config.platform,
+                "Failed to connect trading stream, reconnecting both streams: {e}"
+            ),
+        }
+        Ok(stream)
     }
 
     async fn subscribe(
@@ -1216,16 +1261,7 @@ impl WebSocketProvider for AlpacaWebSocketProvider {
         drop(write_guard);
 
         let mut subs = self.subscriptions.write().await;
-        for symbol in &symbols {
-            if !subs.symbols.contains(symbol) {
-                subs.symbols.push(symbol.clone());
-            }
-        }
-        for event_type in &event_types {
-            if !subs.event_types.contains(event_type) {
-                subs.event_types.push(event_type.clone());
-            }
-        }
+        subs.add(&symbols, &event_types);
         drop(subs);
 
         Ok(())
@@ -1282,7 +1318,10 @@ impl WebSocketProvider for AlpacaWebSocketProvider {
         *self.trading_connection_state.write().await = ConnectionState::Disconnected;
         *self.write_half.lock().await = None;
 
-        self.connect(config).await
+        let (stream, trading) = self.open_streams(&config).await?;
+        trading?;
+        info!(platform = ?config.platform, "Alpaca WebSocket provider reconnected");
+        Ok(stream)
     }
 }
 
