@@ -552,6 +552,8 @@ Connection event types: `CONNECTED`, `DISCONNECTING`, `RECONNECTING`, `BROKER_DI
 
 When the broker's stream comes back, the gateway looks up each order it was tracking and sends the order events the strategy missed, before `BROKER_RECONNECTED`. Each carries the order as it is now, so several fills in the gap arrive as one. When the gateway cannot tell what happened to an order, because the lookup failed, the broker no longer has it, or the broker does not say how much of it filled, it sends an error with code `INTERNAL_ERROR` and the `order_id` in `details` instead. That order may have filled: read orders and positions over REST. An order that a modify replaced with a new one gets no `ORDER_CANCELLED`, because the new one is still working. Position events are not sent for the gap.
 
+OANDA is the exception. Its price and transaction streams reconnect separately, and the gateway does not look up orders when one comes back. `BROKER_RECONNECTED` then means only that the streams are back: order events from the gap are not sent, and an entry that filled in it gets no stop-loss or take-profit from the gateway. Read orders and positions over REST.
+
 If a strategy reads too slowly and 1024 messages queue up for it, the gateway drops what is queued and closes the connection with code `1013`. A strategy that is still behind 5 seconds later is cut off without a close frame, so treat any unexpected close the same way. Reconnect, then read orders and positions over REST: events sent in between are not replayed.
 
 What is dropped can include an alert such as `POSITION_UNPROTECTED`, and reconnecting does not send it again. The gateway logs an ERROR for each alert it drops from the queue and counts it in `gateway_critical_notifications_dropped_total`.

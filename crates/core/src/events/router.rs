@@ -1315,6 +1315,9 @@ impl EventRouter {
     /// The missed events are sent BEFORE the Connected event so strategies
     /// can process missed fills before resuming normal operation.
     ///
+    /// Not called when a stream the provider reconnects by itself comes back (see
+    /// `ProviderStream`), so OANDA orders are not looked up then.
+    ///
     /// Only one reconciliation runs at a time — concurrent reconnect signals
     /// are skipped with a warning.
     pub async fn reconcile_after_reconnect(&self) {
