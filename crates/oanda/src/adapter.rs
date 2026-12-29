@@ -17,6 +17,7 @@ use chrono::Utc;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretBox};
+use serde::Deserialize;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -68,6 +69,19 @@ const MAX_ORDERS_LISTED: u32 = 500;
 /// How long after a limit close was placed the same close still counts as a
 /// retry of it, once it has filled.
 const RETRY_WINDOW: Duration = Duration::from_secs(600);
+
+/// What the gateway copies from a replaced order to its replacement: the exits
+/// OANDA attaches when it fills, and the labels for the trade it opens.
+///
+/// Not `clientExtensions`: OANDA's documented replace hands those on when the
+/// request leaves them out, and it can refuse the client order id of a live order.
+const FIELDS_KEPT_ON_REPLACE: [&str; 5] = [
+    "stopLossOnFill",
+    "guaranteedStopLossOnFill",
+    "takeProfitOnFill",
+    "trailingStopLossOnFill",
+    "tradeClientExtensions",
+];
 
 /// The only `Trade.state` a caller can still act on.
 const OPEN_TRADE_STATE: &str = "OPEN";
@@ -555,6 +569,54 @@ impl OandaAdapter {
                 message: format!("Unknown order type from Oanda: {other}"),
             }),
         }
+    }
+
+    /// Each SL/TP leg carries the synthesized-exit id convention
+    /// (`{parent_client_order_id}-{sl|tp}`) so the server-side dependent order's
+    /// fill is pairable by client id, matching the id the client-side exit path
+    /// would have minted for the same leg.
+    fn leg_client_extensions(
+        parent_client_order_id: Option<&str>,
+        leg: ExitLegType,
+    ) -> Option<OandaClientExtensions> {
+        parent_client_order_id
+            .filter(|id| !id.is_empty())
+            .map(|id| OandaClientExtensions {
+                id: Some(format!("{id}-{suffix}", suffix = leg.client_order_suffix())),
+                tag: None,
+                comment: None,
+            })
+    }
+
+    /// Fetch an order as OANDA sends it.
+    async fn get_raw_order(&self, order_id: &str) -> GatewayResult<serde_json::Value> {
+        // Oanda wraps single order in {"order": {...}}
+        #[derive(Deserialize)]
+        struct SingleOrderResponse {
+            order: serde_json::Value,
+        }
+
+        let url = self.account_url(&format!("/orders/{order_id}"));
+        let result: GatewayResult<SingleOrderResponse> = self.get_json(&url).await;
+
+        if let Err(ref error) = result {
+            self.record_if_outage(error).await;
+            if matches!(error, GatewayError::ProviderError { message, .. } if message.contains("404"))
+            {
+                return Err(GatewayError::OrderNotFound {
+                    id: order_id.to_string(),
+                });
+            }
+        }
+
+        Ok(result?.order)
+    }
+
+    /// Translate an order as OANDA sends it to a gateway `Order`.
+    fn translate_raw_order(raw: &serde_json::Value) -> GatewayResult<Order> {
+        let order = OandaOrder::deserialize(raw)
+            .map_err(|e| GatewayError::internal(format!("Failed to parse Oanda response: {e}")))?;
+        Self::translate_oanda_order(order)
     }
 
     /// Convert gateway `TimeInForce` to Oanda string.
@@ -1374,21 +1436,8 @@ impl TradingAdapter for OandaAdapter {
             .or(request.stop_price)
             .map(|d| d.to_string());
 
-        // Build bracket (SL/TP on fill). Each leg carries the synthesized-exit
-        // id convention ({parent_client_order_id}-{sl|tp}) so the server-side
-        // dependent order's fill is pairable by client id, matching the id the
-        // client-side exit path would have minted for the same leg.
-        let leg_client_extensions = |leg: ExitLegType| {
-            request
-                .client_order_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .map(|id| OandaClientExtensions {
-                    id: Some(format!("{id}-{suffix}", suffix = leg.client_order_suffix())),
-                    tag: None,
-                    comment: None,
-                })
-        };
+        let leg_client_extensions =
+            |leg| Self::leg_client_extensions(request.client_order_id.as_deref(), leg);
 
         let stop_loss_on_fill = request.stop_loss.map(|sl| OandaStopLossOnFill {
             price: sl.to_string(),
@@ -1602,28 +1651,7 @@ impl TradingAdapter for OandaAdapter {
     async fn get_order(&self, order_id: &str) -> GatewayResult<Order> {
         self.check_circuit_breaker().await?;
 
-        let url = self.account_url(&format!("/orders/{order_id}"));
-
-        // Oanda wraps single order in {"order": {...}}
-        #[derive(serde::Deserialize)]
-        struct SingleOrderResponse {
-            order: OandaOrder,
-        }
-
-        let result: GatewayResult<SingleOrderResponse> = self.get_json(&url).await;
-
-        if let Err(ref error) = result {
-            self.record_if_outage(error).await;
-            if matches!(error, GatewayError::ProviderError { message, .. } if message.contains("404"))
-            {
-                return Err(GatewayError::OrderNotFound {
-                    id: order_id.to_string(),
-                });
-            }
-        }
-
-        let resp = result?;
-        Self::translate_oanda_order(resp.order)
+        Self::translate_raw_order(&self.get_raw_order(order_id).await?)
     }
 
     #[instrument(skip(self, params), name = "oanda_get_orders")]
@@ -1688,7 +1716,8 @@ impl TradingAdapter for OandaAdapter {
         self.check_circuit_breaker().await?;
 
         // Oanda modify is a full replacement via PUT.
-        let current = self.get_order(order_id).await?;
+        let raw = self.get_raw_order(order_id).await?;
+        let current = Self::translate_raw_order(&raw)?;
 
         let oanda_type = Self::to_oanda_order_type(current.order_type)?;
 
@@ -1713,29 +1742,67 @@ impl TradingAdapter for OandaAdapter {
             .or(current.stop_price)
             .map(|d| d.to_string());
 
+        let mut replacement = serde_json::json!(OandaOrderRequest {
+            order_type: oanda_type.to_string(),
+            instrument: current.symbol.clone(),
+            units: oanda_units,
+            time_in_force: tif.to_string(),
+            position_fill,
+            price,
+            stop_loss_on_fill: None,
+            take_profit_on_fill: None,
+            trailing_stop_loss_on_fill: None,
+            client_extensions: None,
+        });
+
+        // Copied as OANDA sent them, so that settings the gateway does not model
+        // survive too.
+        for field in FIELDS_KEPT_ON_REPLACE {
+            if !raw[field].is_null() {
+                replacement[field] = raw[field].clone();
+            }
+        }
+
         // Oanda puts the change on a new order, so a limit close needs a new
         // marker to stay recognisable as one.
-        let client_extensions =
-            is_limit_close_id(current.client_order_id.as_deref()).then(|| OandaClientExtensions {
-                id: Some(limit_close::new_client_order_id()),
-                tag: current.position_id.clone(),
-                comment: None,
-            });
+        if is_limit_close_id(current.client_order_id.as_deref()) {
+            replacement["clientExtensions"] = raw["clientExtensions"].clone();
+            replacement["clientExtensions"]["id"] = limit_close::new_client_order_id().into();
+        }
 
-        let replacement = OandaOrderRequestWrapper {
-            order: OandaOrderRequest {
-                order_type: oanda_type.to_string(),
-                instrument: current.symbol.clone(),
-                units: oanda_units,
-                time_in_force: tif.to_string(),
-                position_fill,
-                price,
-                stop_loss_on_fill: None,
-                take_profit_on_fill: None,
-                trailing_stop_loss_on_fill: None,
-                client_extensions,
-            },
+        // A guaranteed stop is moved, not joined by a second stop: that would leave
+        // it at its old price, and some accounts refuse the pair.
+        let only_stop_is_guaranteed = replacement["stopLossOnFill"].is_null()
+            && !replacement["guaranteedStopLossOnFill"].is_null();
+        let stop_loss_field = if only_stop_is_guaranteed {
+            "guaranteedStopLossOnFill"
+        } else {
+            "stopLossOnFill"
         };
+
+        for (field, price, leg) in [
+            (stop_loss_field, request.stop_loss, ExitLegType::StopLoss),
+            (
+                "takeProfitOnFill",
+                request.take_profit,
+                ExitLegType::TakeProfit,
+            ),
+        ] {
+            let Some(price) = price else { continue };
+            if replacement[field].is_null() {
+                replacement[field] = serde_json::json!({"timeInForce": "GTC"});
+                if let Some(extensions) =
+                    Self::leg_client_extensions(current.client_order_id.as_deref(), leg)
+                {
+                    replacement[field]["clientExtensions"] = serde_json::json!(extensions);
+                }
+            }
+            // OANDA refuses an exit that has both.
+            if let Some(exit) = replacement[field].as_object_mut() {
+                exit.remove("distance");
+            }
+            replacement[field]["price"] = price.to_string().into();
+        }
 
         let url = self.account_url(&format!("/orders/{order_id}"));
         let downstream_start = Instant::now();
@@ -1745,7 +1812,7 @@ impl TradingAdapter for OandaAdapter {
             .put(&url)
             .header("Authorization", self.auth_header())
             .header("Content-Type", "application/json")
-            .json(&replacement)
+            .json(&serde_json::json!({ "order": replacement }))
             .send()
             .await
             .map_err(|e| GatewayError::ProviderError {
