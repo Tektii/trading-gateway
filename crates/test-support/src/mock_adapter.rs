@@ -53,6 +53,7 @@ pub struct MockTradingAdapter {
     limit_close: bool,
     market_waits: bool,
     first_order_listing_empty: Mutex<bool>,
+    first_position_listing_empty: Mutex<bool>,
     /// How many times orders were listed.
     order_listings: AtomicUsize,
 }
@@ -87,6 +88,7 @@ impl MockTradingAdapter {
             limit_close: false,
             market_waits: false,
             first_order_listing_empty: Mutex::new(false),
+            first_position_listing_empty: Mutex::new(false),
             order_listings: AtomicUsize::new(0),
         }
     }
@@ -165,6 +167,16 @@ impl MockTradingAdapter {
     pub fn with_empty_order_listing_first(self) -> Self {
         *self.first_order_listing_empty.lock().expect("lock") = true;
         self
+    }
+
+    /// Make the first `get_orders()` and `get_positions()` calls return nothing.
+    ///
+    /// The gateway lists both when it first connects. The orders, positions and errors
+    /// set on this adapter are then what the broker reports later.
+    #[must_use]
+    pub fn with_empty_account_first(self) -> Self {
+        *self.first_position_listing_empty.lock().expect("lock") = true;
+        self.with_empty_order_listing_first()
     }
 
     /// Make `get_positions()` return an error instead of querying stored positions.
@@ -431,11 +443,11 @@ impl TradingAdapter for MockTradingAdapter {
 
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
         self.order_listings.fetch_add(1, Ordering::Relaxed);
-        if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
-            return Err(err);
-        }
         if std::mem::take(&mut *self.first_order_listing_empty.lock().expect("lock")) {
             return Ok(Vec::new());
+        }
+        if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
+            return Err(err);
         }
 
         let mut result: Vec<Order> = {
@@ -584,6 +596,9 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_positions(&self, symbol: Option<&str>) -> GatewayResult<Vec<Position>> {
+        if std::mem::take(&mut *self.first_position_listing_empty.lock().expect("lock")) {
+            return Ok(Vec::new());
+        }
         if let Some(err) = self.get_positions_error.lock().expect("lock").take() {
             return Err(err);
         }

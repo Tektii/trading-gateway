@@ -11,7 +11,7 @@ use crate::adapter::TradingAdapter;
 use crate::circuit_breaker::without_counting_failures;
 use crate::error::GatewayError;
 use crate::limit_close::closing_side;
-use crate::models::PositionSide;
+use crate::models::{PositionSide, same_symbol};
 
 use super::fill_handler::EARLY_EVENT_TTL;
 use super::{
@@ -313,7 +313,7 @@ impl ExitHandler {
         side: PositionSide,
         position_id: Option<&str>,
     ) -> bool {
-        if entry.symbol != symbol || entry.side != closing_side(side) {
+        if !same_symbol(&entry.symbol, symbol) || entry.side != closing_side(side) {
             return false;
         }
         let buffered = self.unmatched_fills.get(&entry.primary_order_id);

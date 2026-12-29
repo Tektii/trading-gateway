@@ -82,7 +82,7 @@ struct Fixture {
 impl Fixture {
     /// `adapter` holds the orders as the broker reports them after the disconnect.
     async fn new(adapter: MockTradingAdapter, subscriptions: &[InstrumentSubscription]) -> Self {
-        let adapter = Arc::new(adapter);
+        let adapter = Arc::new(adapter.with_empty_account_first());
         let exits = Arc::new(ExitHandler::with_defaults(PLATFORM));
         let router = Arc::new(EventRouter::new(
             Arc::new(StateManager::new()),

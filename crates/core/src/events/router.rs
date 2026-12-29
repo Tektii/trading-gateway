@@ -53,7 +53,7 @@ use rust_decimal::Decimal;
 
 use crate::adapter::TradingAdapter;
 use crate::correlation::CorrelationStore;
-use crate::error::GatewayError;
+use crate::error::{GatewayError, GatewayResult};
 use crate::exit_management::{ExitHandling, FailedExitInfo, PlacementOutcome, PlacementResult};
 use crate::limit_close;
 use crate::models::{
@@ -605,7 +605,7 @@ impl EventRouter {
                 after,
             }
         } else {
-            let before = self.net_position(&order.symbol);
+            let before = self.net_position(&order.symbol).1;
             let provider_qty = provider_qty.filter(|_| !new_fill.is_zero());
             self.net_position_change(order, provider_qty.unwrap_or(before + signed_fill))
         };
@@ -613,21 +613,26 @@ impl EventRouter {
         Some(change)
     }
 
-    /// The signed size of a symbol's position, for a provider with one per symbol.
-    fn net_position(&self, symbol: &str) -> Decimal {
-        self.state_manager
-            .get_position_by_symbol(symbol)
-            .map_or(Decimal::ZERO, |p| match p.side {
-                PositionSide::Long => p.quantity,
-                PositionSide::Short => -p.quantity,
-            })
+    /// The id and signed size of a symbol's position, for a provider with one per
+    /// symbol.
+    fn net_position(&self, symbol: &str) -> (String, Decimal) {
+        let tracked = self.state_manager.get_position_by_symbol(symbol);
+        tracked.map_or_else(
+            || (format!("{symbol}_position"), Decimal::ZERO),
+            |p| match p.side {
+                PositionSide::Long => (p.position_id, p.quantity),
+                PositionSide::Short => (p.position_id, -p.quantity),
+            },
+        )
     }
 
     fn net_position_change(&self, order: &Order, after: Decimal) -> PositionChange {
+        // The id the broker gave it, if it did, or closing it would not remove it.
+        let (id, before) = self.net_position(&order.symbol);
         PositionChange {
-            id: format!("{}_position", order.symbol),
+            id,
             symbol: order.symbol.clone(),
-            before: self.net_position(&order.symbol),
+            before,
             after,
         }
     }
@@ -1417,6 +1422,54 @@ impl EventRouter {
         let _ = self.broadcaster.send(message);
     }
 
+    /// Load what the account already holds, when the provider's stream first connects.
+    ///
+    /// A position the gateway does not know of counts as none, and selling part of it
+    /// would then look like closing it. A simulation starts with nothing and reports
+    /// every fill of its run, so it is not asked.
+    pub(crate) async fn load_after_first_connect(&self) {
+        let Some(adapter) = self.adapter.get() else {
+            return;
+        };
+        if adapter.market_waits_for_strategy() {
+            return;
+        }
+        let _applying = self.fill_lock.lock().await;
+        let loaded = async {
+            let orders = Self::open_orders(adapter).await?;
+            Ok::<_, GatewayError>((orders, adapter.get_positions(None).await?))
+        };
+        match loaded.await {
+            Ok((orders, positions)) => {
+                info!(
+                    orders = orders.len(),
+                    positions = positions.len(),
+                    platform = ?self.platform,
+                    "Loaded open orders and positions from provider"
+                );
+                self.state_manager.load_from_provider(orders, positions);
+            }
+            Err(e) => error!(
+                error = %e,
+                platform = ?self.platform,
+                "Could not load the positions the account already holds — until the next \
+                 reconnect, selling part of one can cancel the exits of the rest"
+            ),
+        }
+    }
+
+    async fn open_orders(adapter: &Arc<dyn TradingAdapter>) -> GatewayResult<Vec<Order>> {
+        let params = OrderQueryParams {
+            status: Some(vec![
+                OrderStatus::Open,
+                OrderStatus::PartiallyFilled,
+                OrderStatus::Pending,
+            ]),
+            ..Default::default()
+        };
+        adapter.get_orders(&params).await
+    }
+
     /// Reconcile state after a WebSocket reconnection.
     ///
     /// During a disconnect, fills and cancellations may have occurred that the
@@ -1627,17 +1680,7 @@ impl EventRouter {
         }
 
         // Only broadcast Connected if both the orders and positions queries succeed.
-        let open_orders = match adapter
-            .get_orders(&OrderQueryParams {
-                status: Some(vec![
-                    OrderStatus::Open,
-                    OrderStatus::PartiallyFilled,
-                    OrderStatus::Pending,
-                ]),
-                ..Default::default()
-            })
-            .await
-        {
+        let open_orders = match Self::open_orders(adapter).await {
             Ok(orders) => orders,
             Err(e) => {
                 error!(
@@ -1886,7 +1929,7 @@ impl EventRouter {
 
     /// Sync State Manager from provider data.
     ///
-    /// Called on initial connect or reconnect to ensure state is accurate.
+    /// Called on reconnect to ensure state is accurate.
     /// This replaces all cached state with fresh data from the provider.
     pub fn sync_state_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
         info!(

@@ -77,11 +77,15 @@ impl Fixture {
     }
 
     async fn submit_for(&self, side: &str, quantity: &str) {
+        self.submit_in(SYMBOL, side, quantity).await;
+    }
+
+    async fn submit_in(&self, symbol: &str, side: &str, quantity: &str) {
         let stop = if side == "BUY" { "90" } else { "110" };
         let response = reqwest::Client::new()
             .post(format!("{}/orders", self.gw.base_url()))
             .json(&serde_json::json!({
-                "symbol": SYMBOL,
+                "symbol": symbol,
                 "side": side,
                 "order_type": "MARKET",
                 "quantity": quantity,
@@ -469,7 +473,7 @@ async fn a_reversal_that_fills_in_parts_protects_only_what_each_part_opens() {
     }
 }
 
-/// The gateway does not know of a position held since before it started. It then
+/// The gateway does not know of a position opened without it seeing a fill. It then
 /// takes the sale of it for a new short, and the next buy for the close of that.
 #[tokio::test]
 async fn an_entry_keeps_its_stop_when_the_gateway_miscounted_the_position() {
@@ -486,6 +490,7 @@ async fn an_entry_keeps_its_stop_when_the_gateway_miscounted_the_position() {
             .with_get_positions_error(GatewayError::internal("unavailable")),
     ];
     for broker in brokers {
+        let broker = broker.with_empty_account_first();
         let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
         f.fill(filled("old", Side::Sell, dec!(1), dec!(1))).await;
 
@@ -541,6 +546,7 @@ async fn a_reconnect_cancels_a_stop_only_if_the_broker_holds_no_position() {
         ),
     ];
     for (case, broker, is_cancelled) in cases {
+        let broker = broker.with_empty_account_first();
         let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
         f.submit("BUY").await;
         f.fill(filled("entry", Side::Buy, dec!(1), dec!(1))).await;
@@ -609,4 +615,44 @@ async fn a_position_size_sent_with_a_fill_already_counted_is_ignored() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
+}
+
+/// A position from before the gateway connected, or that it found after a reconnect,
+/// counts. Alpaca writes a crypto pair as BTC/USD on orders and BTCUSD on positions.
+#[tokio::test]
+async fn a_position_the_broker_already_held_keeps_the_stop_until_all_of_it_closes() {
+    let held = Position {
+        symbol: "BTCUSD".to_string(),
+        side: PositionSide::Long,
+        quantity: dec!(1),
+        ..test_position()
+    };
+    let pair = |order: Order| Order {
+        symbol: "BTC/USD".to_string(),
+        ..order
+    };
+    for (case, ordered_as, reconnects) in [
+        ("restart", "BTC/USD", false),
+        ("reconnect", "BTC/USD", true),
+        ("ordered as the position is written", "BTCUSD", false),
+    ] {
+        let broker = MockTradingAdapter::new(NETTING).with_position(held.clone());
+        let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+        if reconnects {
+            f.router.reconcile_after_reconnect().await;
+        }
+        f.submit_in(ordered_as, "BUY", "1").await;
+        f.fill(pair(filled("entry", Side::Buy, dec!(1), dec!(1))))
+            .await;
+
+        f.fill(pair(filled("sell-1", Side::Sell, dec!(1), dec!(1))))
+            .await;
+        assert!(f.adapter.cancelled_orders().is_empty(), "{case}");
+        assert_eq!(f.position(), Some(dec!(1)), "{case}");
+
+        f.fill(pair(filled("sell-2", Side::Sell, dec!(1), dec!(1))))
+            .await;
+        assert_eq!(f.adapter.cancelled_orders(), ["stop"], "{case}");
+        assert_eq!(f.position(), None, "{case}");
+    }
 }
