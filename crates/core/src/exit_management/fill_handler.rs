@@ -242,8 +242,9 @@ impl ExitHandler {
     /// Check with the broker how much of an order's fills opened or added to a position.
     ///
     /// The gateway's own count is wrong when it does not know of a position, such as
-    /// one from before it started. An exit too many is better than a position without
-    /// one, so the larger figure is used, and the whole fill if the broker cannot say.
+    /// one it could not load when it started. An exit too many is better than a position
+    /// without one, so the larger figure is used, and the whole fill if the broker
+    /// cannot say.
     /// That can credit this order with what another opened whose fill is still to be
     /// handled. A simulation reports every fill of its run, so there the count is right.
     async fn confirm_opened_qty(

@@ -5,8 +5,8 @@
 //! Thread-safe via internal `Mutex`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use tektii_gateway_core::models::{
     OrderRequest, OrderStatus, OrderType, Position, PositionMode, Quote, Trade, TradeQueryParams,
     TradingPlatform,
 };
+use tokio::sync::Semaphore;
 
 use crate::models::{test_account, test_order_handle};
 
@@ -53,6 +54,8 @@ pub struct MockTradingAdapter {
     limit_close: bool,
     market_waits: bool,
     first_order_listing_empty: Mutex<bool>,
+    first_position_listing_empty: Mutex<bool>,
+    position_gate: Option<Arc<Semaphore>>,
     /// How many times orders were listed.
     order_listings: AtomicUsize,
 }
@@ -87,6 +90,8 @@ impl MockTradingAdapter {
             limit_close: false,
             market_waits: false,
             first_order_listing_empty: Mutex::new(false),
+            first_position_listing_empty: Mutex::new(false),
+            position_gate: None,
             order_listings: AtomicUsize::new(0),
         }
     }
@@ -164,6 +169,23 @@ impl MockTradingAdapter {
     #[must_use]
     pub fn with_empty_order_listing_first(self) -> Self {
         *self.first_order_listing_empty.lock().expect("lock") = true;
+        self
+    }
+
+    /// Make the first `get_orders()` and `get_positions()` calls return nothing.
+    ///
+    /// The gateway lists both when it first connects. The orders, positions and errors
+    /// set on this adapter are then what the broker reports later.
+    #[must_use]
+    pub fn with_empty_account_first(self) -> Self {
+        *self.first_position_listing_empty.lock().expect("lock") = true;
+        self.with_empty_order_listing_first()
+    }
+
+    /// Make `get_positions()` wait to answer until the gate has a permit.
+    #[must_use]
+    pub fn with_position_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.position_gate = Some(gate);
         self
     }
 
@@ -431,11 +453,11 @@ impl TradingAdapter for MockTradingAdapter {
 
     async fn get_orders(&self, params: &OrderQueryParams) -> GatewayResult<Vec<Order>> {
         self.order_listings.fetch_add(1, Ordering::Relaxed);
-        if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
-            return Err(err);
-        }
         if std::mem::take(&mut *self.first_order_listing_empty.lock().expect("lock")) {
             return Ok(Vec::new());
+        }
+        if let Some(err) = self.get_orders_error.lock().expect("lock").take() {
+            return Err(err);
         }
 
         let mut result: Vec<Order> = {
@@ -584,6 +606,12 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_positions(&self, symbol: Option<&str>) -> GatewayResult<Vec<Position>> {
+        if let Some(gate) = &self.position_gate {
+            let _permit = gate.acquire().await.expect("gate open");
+        }
+        if std::mem::take(&mut *self.first_position_listing_empty.lock().expect("lock")) {
+            return Ok(Vec::new());
+        }
         if let Some(err) = self.get_positions_error.lock().expect("lock").take() {
             return Err(err);
         }

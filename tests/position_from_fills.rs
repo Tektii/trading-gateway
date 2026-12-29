@@ -24,6 +24,7 @@ use tektii_gateway_core::websocket::messages::{
 use tektii_gateway_test_support::harness::{TestGateway, spawn_test_gateway_with_exit_management};
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::{test_order, test_order_request, test_position};
+use tokio::sync::Semaphore;
 
 const SYMBOL: &str = "BTCUSD";
 /// A provider with one position per symbol, whose fills name none.
@@ -77,11 +78,15 @@ impl Fixture {
     }
 
     async fn submit_for(&self, side: &str, quantity: &str) {
+        self.submit_in(SYMBOL, side, quantity).await;
+    }
+
+    async fn submit_in(&self, symbol: &str, side: &str, quantity: &str) {
         let stop = if side == "BUY" { "90" } else { "110" };
         let response = reqwest::Client::new()
             .post(format!("{}/orders", self.gw.base_url()))
             .json(&serde_json::json!({
-                "symbol": SYMBOL,
+                "symbol": symbol,
                 "side": side,
                 "order_type": "MARKET",
                 "quantity": quantity,
@@ -469,7 +474,7 @@ async fn a_reversal_that_fills_in_parts_protects_only_what_each_part_opens() {
     }
 }
 
-/// The gateway does not know of a position held since before it started. It then
+/// The gateway does not know of a position opened without it seeing a fill. It then
 /// takes the sale of it for a new short, and the next buy for the close of that.
 #[tokio::test]
 async fn an_entry_keeps_its_stop_when_the_gateway_miscounted_the_position() {
@@ -486,6 +491,7 @@ async fn an_entry_keeps_its_stop_when_the_gateway_miscounted_the_position() {
             .with_get_positions_error(GatewayError::internal("unavailable")),
     ];
     for broker in brokers {
+        let broker = broker.with_empty_account_first();
         let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
         f.fill(filled("old", Side::Sell, dec!(1), dec!(1))).await;
 
@@ -541,6 +547,7 @@ async fn a_reconnect_cancels_a_stop_only_if_the_broker_holds_no_position() {
         ),
     ];
     for (case, broker, is_cancelled) in cases {
+        let broker = broker.with_empty_account_first();
         let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
         f.submit("BUY").await;
         f.fill(filled("entry", Side::Buy, dec!(1), dec!(1))).await;
@@ -609,4 +616,191 @@ async fn a_position_size_sent_with_a_fill_already_counted_is_ignored() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
+}
+
+/// A position from before the gateway connected, or that it found after a reconnect,
+/// counts. Alpaca writes a crypto pair as BTC/USD on orders and BTCUSD on positions.
+#[tokio::test]
+async fn a_position_the_broker_already_held_keeps_the_stop_until_all_of_it_closes() {
+    let held = Position {
+        symbol: "BTCUSD".to_string(),
+        side: PositionSide::Long,
+        quantity: dec!(1),
+        ..test_position()
+    };
+    let pair = |order: Order| Order {
+        symbol: "BTC/USD".to_string(),
+        ..order
+    };
+    for (case, ordered_as, reconnects) in [
+        ("restart", "BTC/USD", false),
+        ("reconnect", "BTC/USD", true),
+        ("ordered as the position is written", "BTCUSD", false),
+    ] {
+        let broker = MockTradingAdapter::new(NETTING).with_position(held.clone());
+        let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+        if reconnects {
+            f.router.reconcile_after_reconnect().await;
+        }
+        f.submit_in(ordered_as, "BUY", "1").await;
+        f.fill(pair(filled("entry", Side::Buy, dec!(1), dec!(1))))
+            .await;
+
+        f.fill(pair(filled("sell-1", Side::Sell, dec!(1), dec!(1))))
+            .await;
+        assert!(f.adapter.cancelled_orders().is_empty(), "{case}");
+        assert_eq!(f.position(), Some(dec!(1)), "{case}");
+
+        f.fill(pair(filled("sell-2", Side::Sell, dec!(1), dec!(1))))
+            .await;
+        assert_eq!(f.adapter.cancelled_orders(), ["stop"], "{case}");
+        assert_eq!(f.position(), None, "{case}");
+    }
+}
+
+fn long(quantity: Decimal) -> Position {
+    Position {
+        symbol: SYMBOL.to_string(),
+        side: PositionSide::Long,
+        quantity,
+        ..test_position()
+    }
+}
+
+/// Wait until the first `count` fills have changed the position.
+async fn positions_changed(f: &Fixture, count: u64) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while f.router.position_events_processed() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fills were not processed");
+}
+
+/// The broker's stream is open before it is asked what it holds, so its answer can
+/// already include a fill that the stream brings too.
+#[tokio::test]
+async fn a_fill_during_the_first_load_is_counted_once() {
+    let broker = || MockTradingAdapter::new(NETTING);
+    let bought = filled("order", Side::Buy, dec!(1), dec!(1));
+    let sold = filled("order", Side::Sell, dec!(1), dec!(1));
+    let partly = filled("order", Side::Buy, dec!(4), dec!(10));
+    let unfilled = Order {
+        status: OrderStatus::Open,
+        ..filled("order", Side::Buy, dec!(0), dec!(10))
+    };
+    let cases = [
+        (
+            "opened",
+            broker().with_position(long(dec!(1))),
+            bought.clone(),
+            Some(dec!(1)),
+        ),
+        ("closed what was held", broker(), sold, None),
+        (
+            "part of an order listed before it",
+            broker().with_order(unfilled).with_position(long(dec!(4))),
+            partly.clone(),
+            Some(dec!(4)),
+        ),
+        (
+            "part of an order listed after it",
+            broker()
+                .with_order(partly.clone())
+                .with_position(long(dec!(4))),
+            partly,
+            Some(dec!(4)),
+        ),
+        (
+            "the first answer came before it",
+            broker()
+                .with_empty_account_first()
+                .with_position(long(dec!(1))),
+            bought,
+            Some(dec!(1)),
+        ),
+    ];
+    for (case, broker, fill, expected) in cases {
+        let gate = Arc::new(Semaphore::new(0));
+        let f = Fixture::with_adapter(broker.with_position_gate(Arc::clone(&gate)), &[]).await;
+        while f.adapter.order_listings() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        f.gw.inject_event(fill_event(fill));
+        gate.add_permits(1);
+        positions_changed(&f, 1).await;
+
+        assert_eq!(f.position(), expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_trade_opened_and_closed_during_the_first_load_leaves_no_stop() {
+    let gate = Arc::new(Semaphore::new(0));
+    let broker = MockTradingAdapter::new(NETTING).with_position_gate(Arc::clone(&gate));
+    let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+    f.submit("BUY").await;
+    for (id, side) in [("entry", Side::Buy), ("close", Side::Sell)] {
+        f.gw.inject_event(fill_event(filled(id, side, dec!(1), dec!(1))));
+    }
+    gate.add_permits(1);
+    positions_changed(&f, 2).await;
+
+    assert_eq!(f.position(), None);
+    assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
+}
+
+/// Alpaca takes its crypto fee from the coins bought, so the broker holds less than was
+/// filled. The stop covers what is held, and goes when that is sold.
+#[tokio::test]
+async fn an_entry_that_fills_during_the_first_load_gets_a_stop_for_what_the_fee_left() {
+    let gate = Arc::new(Semaphore::new(0));
+    let broker = MockTradingAdapter::new(NETTING)
+        .with_position_gate(Arc::clone(&gate))
+        .with_position(long(dec!(0.9975)));
+    let f = Fixture::with_adapter(broker, &["entry", "stop"]).await;
+    f.submit("BUY").await;
+    f.gw.inject_event(fill_event(filled("entry", Side::Buy, dec!(1), dec!(1))));
+    gate.add_permits(1);
+    positions_changed(&f, 1).await;
+
+    assert_eq!(f.stops(), [(Side::Sell, dec!(0.9975))]);
+    assert!(f.adapter.cancelled_orders().is_empty());
+
+    f.fill(filled("close", Side::Sell, dec!(0.9975), dec!(0.9975)))
+        .await;
+    assert_eq!(f.position(), None);
+    assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
+}
+
+#[tokio::test]
+async fn a_first_load_that_fails_is_tried_again() {
+    let gate = Arc::new(Semaphore::new(0));
+    let broker = MockTradingAdapter::new(NETTING)
+        .with_position_gate(Arc::clone(&gate))
+        .with_position(long(dec!(1)))
+        .with_get_positions_error(GatewayError::internal("unavailable"));
+    let f = Fixture::with_adapter(broker, &[]).await;
+
+    f.gw.inject_event(fill_event(filled("sell", Side::Sell, dec!(0.4), dec!(0.4))));
+    gate.add_permits(1);
+    positions_changed(&f, 1).await;
+
+    // The broker's answer came after the fill, so it is what is left.
+    assert_eq!(f.position(), Some(dec!(1)));
+}
+
+/// Fills still have to get their exits, and strategies their prices.
+#[tokio::test(start_paused = true)]
+async fn a_broker_that_never_answers_the_first_load_does_not_hold_up_fills() {
+    let gate = Arc::new(Semaphore::new(0));
+    let broker = MockTradingAdapter::new(NETTING).with_position_gate(gate);
+    let f = Fixture::with_adapter(broker, &[]).await;
+
+    f.gw.inject_event(fill_event(filled("buy", Side::Buy, dec!(1), dec!(1))));
+    positions_changed(&f, 1).await;
+
+    assert_eq!(f.position(), Some(dec!(1)));
 }

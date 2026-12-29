@@ -39,8 +39,10 @@
 //! router.handle_position_event(event, position).await;
 //! ```
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use chrono::Utc;
 use dashmap::DashMap;
@@ -53,7 +55,7 @@ use rust_decimal::Decimal;
 
 use crate::adapter::TradingAdapter;
 use crate::correlation::CorrelationStore;
-use crate::error::GatewayError;
+use crate::error::{GatewayError, GatewayResult};
 use crate::exit_management::{ExitHandling, FailedExitInfo, PlacementOutcome, PlacementResult};
 use crate::limit_close;
 use crate::models::{
@@ -66,6 +68,12 @@ use crate::websocket::connection::WsConnectionManager;
 use crate::websocket::messages::{
     ConnectionEventType, OrderEventType, PositionEventType, WsErrorCode, WsMessage,
 };
+use crate::websocket::provider::{EventStream, ProviderEvent};
+
+/// Longest the first load may hold up events: fills waiting for their exits, and prices.
+const FIRST_LOAD_LIMIT: Duration = Duration::from_secs(10);
+const FIRST_LOAD_ATTEMPTS: u32 = 5;
+const FIRST_LOAD_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Configuration for the Event Router.
 #[derive(Debug, Clone)]
@@ -605,7 +613,7 @@ impl EventRouter {
                 after,
             }
         } else {
-            let before = self.net_position(&order.symbol);
+            let before = self.net_position(&order.symbol).1;
             let provider_qty = provider_qty.filter(|_| !new_fill.is_zero());
             self.net_position_change(order, provider_qty.unwrap_or(before + signed_fill))
         };
@@ -613,21 +621,26 @@ impl EventRouter {
         Some(change)
     }
 
-    /// The signed size of a symbol's position, for a provider with one per symbol.
-    fn net_position(&self, symbol: &str) -> Decimal {
-        self.state_manager
-            .get_position_by_symbol(symbol)
-            .map_or(Decimal::ZERO, |p| match p.side {
-                PositionSide::Long => p.quantity,
-                PositionSide::Short => -p.quantity,
-            })
+    /// The id and signed size of a symbol's position, for a provider with one per
+    /// symbol.
+    fn net_position(&self, symbol: &str) -> (String, Decimal) {
+        let tracked = self.state_manager.get_position_by_symbol(symbol);
+        tracked.map_or_else(
+            || (format!("{symbol}_position"), Decimal::ZERO),
+            |p| match p.side {
+                PositionSide::Long => (p.position_id, p.quantity),
+                PositionSide::Short => (p.position_id, -p.quantity),
+            },
+        )
     }
 
     fn net_position_change(&self, order: &Order, after: Decimal) -> PositionChange {
+        // The id the broker gave it, if it did, or closing it would not remove it.
+        let (id, before) = self.net_position(&order.symbol);
         PositionChange {
-            id: format!("{}_position", order.symbol),
+            id,
             symbol: order.symbol.clone(),
-            before: self.net_position(&order.symbol),
+            before,
             after,
         }
     }
@@ -1417,6 +1430,141 @@ impl EventRouter {
         let _ = self.broadcaster.send(message);
     }
 
+    /// Load what the account already holds, when the provider's stream first connects.
+    ///
+    /// A position the gateway does not know of counts as none, and selling part of it
+    /// would then look like closing it. A simulation starts with nothing and reports
+    /// every fill of its run, so it is not asked.
+    ///
+    /// Returns the events that came in meanwhile, still to be handled.
+    pub(crate) async fn load_after_first_connect(
+        &self,
+        stream: &mut EventStream,
+    ) -> VecDeque<ProviderEvent> {
+        let mut waiting = VecDeque::new();
+        let Some(adapter) = self.adapter.get() else {
+            return waiting;
+        };
+        if adapter.market_waits_for_strategy() {
+            return waiting;
+        }
+        let _applying = self.fill_lock.lock().await;
+        let read = tokio::time::timeout(
+            FIRST_LOAD_LIMIT,
+            self.read_account(adapter, stream, &mut waiting),
+        )
+        .await
+        .unwrap_or_else(|_| Err(GatewayError::internal("the broker took too long to answer")));
+        match read {
+            Ok((orders, positions)) => {
+                info!(
+                    orders = orders.len(),
+                    positions = positions.len(),
+                    platform = ?self.platform,
+                    "Loaded open orders and positions from provider"
+                );
+                self.load_account(orders, positions, &waiting);
+            }
+            Err(e) => error!(
+                error = %e,
+                platform = ?self.platform,
+                "Could not load the positions the account already holds — selling part of \
+                 one can cancel the exits of the rest. Restart the gateway to load them"
+            ),
+        }
+        waiting
+    }
+
+    /// Read the open orders and positions, moving the events that come in to `waiting`.
+    ///
+    /// Read again if a fill came in meanwhile: only of one from before the request is it
+    /// known that the answer includes it.
+    async fn read_account(
+        &self,
+        adapter: &Arc<dyn TradingAdapter>,
+        stream: &mut EventStream,
+        waiting: &mut VecDeque<ProviderEvent>,
+    ) -> GatewayResult<(Vec<Order>, Vec<Position>)> {
+        let mut take_events = || {
+            waiting.extend(std::iter::from_fn(|| stream.try_recv().ok()));
+            Self::fills_in(waiting).count()
+        };
+        let mut attempt = 1;
+        loop {
+            let fills = take_events();
+            if fills > 0 {
+                tokio::time::sleep(adapter.position_settle_delay()).await;
+            }
+            let read = async {
+                let orders = Self::open_orders(adapter).await?;
+                Ok((orders, adapter.get_positions(None).await?))
+            }
+            .await;
+            let more_fills = take_events() != fills;
+            if attempt == FIRST_LOAD_ATTEMPTS || (read.is_ok() && !more_fills) {
+                return read;
+            }
+            attempt += 1;
+            if let Err(e) = read {
+                warn!(error = %e, platform = ?self.platform, "First load failed, trying again");
+                tokio::time::sleep(FIRST_LOAD_RETRY_DELAY).await;
+            }
+        }
+    }
+
+    /// Store what the account held before the fills in `waiting`, which are included in
+    /// `positions` and are counted when their events are handled.
+    fn load_account(
+        &self,
+        mut orders: Vec<Order>,
+        positions: Vec<Position>,
+        waiting: &VecDeque<ProviderEvent>,
+    ) {
+        // Fill events carry the order's running total, so its largest is all of it.
+        let mut to_count: HashMap<&str, Order> = HashMap::new();
+        for order in Self::fills_in(waiting) {
+            let latest = to_count.entry(&order.id).or_insert_with(|| order.clone());
+            latest.filled_quantity = latest.filled_quantity.max(order.filled_quantity);
+        }
+        for order in &mut orders {
+            if let Some(latest) = to_count.get_mut(order.id.as_str()) {
+                latest.filled_quantity = latest.filled_quantity.max(order.filled_quantity);
+                order.filled_quantity = Decimal::ZERO;
+            }
+        }
+        self.state_manager.load_from_provider(orders, positions);
+
+        for order in to_count.values() {
+            let after = self.net_position(&order.symbol).1;
+            let before = match order.side {
+                Side::Buy => after - order.filled_quantity,
+                Side::Sell => after + order.filled_quantity,
+            };
+            // Undoes the fill, so the event this makes is not one to announce.
+            let undone = self.net_position_change(order, before);
+            let _ = self.synthesize_position(order, &undone);
+        }
+    }
+
+    fn fills_in(events: &VecDeque<ProviderEvent>) -> impl Iterator<Item = &Order> {
+        events.iter().filter_map(|event| match &event.msg {
+            WsMessage::Order { event, order, .. } if Self::is_fill_event(*event) => Some(order),
+            _ => None,
+        })
+    }
+
+    async fn open_orders(adapter: &Arc<dyn TradingAdapter>) -> GatewayResult<Vec<Order>> {
+        let params = OrderQueryParams {
+            status: Some(vec![
+                OrderStatus::Open,
+                OrderStatus::PartiallyFilled,
+                OrderStatus::Pending,
+            ]),
+            ..Default::default()
+        };
+        adapter.get_orders(&params.largest_page()).await
+    }
+
     /// Reconcile state after a WebSocket reconnection.
     ///
     /// During a disconnect, fills and cancellations may have occurred that the
@@ -1627,17 +1775,7 @@ impl EventRouter {
         }
 
         // Only broadcast Connected if both the orders and positions queries succeed.
-        let open_orders = match adapter
-            .get_orders(&OrderQueryParams {
-                status: Some(vec![
-                    OrderStatus::Open,
-                    OrderStatus::PartiallyFilled,
-                    OrderStatus::Pending,
-                ]),
-                ..Default::default()
-            })
-            .await
-        {
+        let open_orders = match Self::open_orders(adapter).await {
             Ok(orders) => orders,
             Err(e) => {
                 error!(
@@ -1886,7 +2024,7 @@ impl EventRouter {
 
     /// Sync State Manager from provider data.
     ///
-    /// Called on initial connect or reconnect to ensure state is accurate.
+    /// Called on reconnect to ensure state is accurate.
     /// This replaces all cached state with fresh data from the provider.
     pub fn sync_state_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
         info!(

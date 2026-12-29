@@ -30,7 +30,7 @@
 //! let order = state.get_order("order-1");
 //! ```
 
-use crate::models::{Order, OrderStatus, Position, PositionSide, Side};
+use crate::models::{Order, OrderStatus, Position, PositionSide, Side, same_symbol, symbol_key};
 use dashmap::{DashMap, DashSet};
 use rust_decimal::Decimal;
 use std::collections::{HashSet, VecDeque};
@@ -91,7 +91,7 @@ struct CountedFill {
 pub struct StateManager {
     orders: DashMap<String, CachedOrder>,
     positions: DashMap<String, CachedPosition>,
-    /// For netting mode - one position per symbol
+    /// For netting mode - one position per symbol, by its [`symbol_key`]
     position_by_symbol: DashMap<String, String>,
     oco_groups: DashMap<String, HashSet<String>>,
     /// The group each order was submitted with, kept once the order has ended.
@@ -127,7 +127,7 @@ impl StateManager {
         }
     }
 
-    /// Clear and repopulate from provider data (on connect/reconnect).
+    /// Clear and repopulate from provider data (on reconnect).
     ///
     /// This performs a full sync, replacing all cached state with fresh data
     /// from the provider. Exit order tracking is NOT preserved - that's handled
@@ -141,7 +141,14 @@ impl StateManager {
         self.oco_fills.clear();
         self.ended_oco_orders.clear();
         self.filled_positions.clear();
+        self.load_from_provider(orders, positions);
+    }
 
+    /// Add provider data to what is cached (on the first connection).
+    ///
+    /// Nothing is cleared: a strategy can place orders before the gateway connects,
+    /// and their OCO groups are only known here.
+    pub fn load_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
         for order in orders {
             self.upsert_order(&order);
             // The provider's positions already include these fills. What one not
@@ -192,7 +199,7 @@ impl StateManager {
     pub fn filled_positions(&self, symbol: &str) -> Vec<(String, Decimal)> {
         self.filled_positions
             .iter()
-            .filter(|position| position.symbol == symbol)
+            .filter(|position| same_symbol(&position.symbol, symbol))
             .map(|position| (position.key().clone(), position.size))
             .collect()
     }
@@ -384,18 +391,18 @@ impl StateManager {
         let old_cached = self.positions.insert(position.id.clone(), cached);
 
         // Clean up the old symbol index only when the symbol changed (rare but possible).
-        if let Some(ref old) = old_cached
-            && old.symbol != position.symbol
-            && let Some(entry) = self.position_by_symbol.get(&old.symbol)
+        let key = symbol_key(&position.symbol);
+        if let Some(old_key) = old_cached.map(|old| symbol_key(&old.symbol))
+            && old_key != key
+            && let Some(entry) = self.position_by_symbol.get(&old_key)
             && entry.value() == &position.id
         {
             drop(entry);
-            self.position_by_symbol.remove(&old.symbol);
+            self.position_by_symbol.remove(&old_key);
         }
 
         // Update symbol index (for netting mode lookups)
-        self.position_by_symbol
-            .insert(position.symbol.clone(), position.id.clone());
+        self.position_by_symbol.insert(key, position.id.clone());
     }
 
     /// Remove position (closed).
@@ -404,11 +411,12 @@ impl StateManager {
         if let Some((_, position)) = self.positions.remove(position_id) {
             // Remove the symbol index only if this position still owns it (guards a race
             // where a newer position already took over the symbol).
-            if let Some(entry) = self.position_by_symbol.get(&position.symbol)
+            let key = symbol_key(&position.symbol);
+            if let Some(entry) = self.position_by_symbol.get(&key)
                 && entry.value() == position_id
             {
                 drop(entry); // release read lock before removing
-                self.position_by_symbol.remove(&position.symbol);
+                self.position_by_symbol.remove(&key);
             }
 
             true
@@ -426,7 +434,7 @@ impl StateManager {
     #[must_use]
     pub fn get_position_by_symbol(&self, symbol: &str) -> Option<CachedPosition> {
         self.position_by_symbol
-            .get(symbol)
+            .get(&symbol_key(symbol))
             .and_then(|pos_id| self.get_position(&pos_id))
     }
 
@@ -738,6 +746,33 @@ mod tests {
         assert_eq!(
             state.add_to_filled_position("pos-1", "AAPL", dec!(1)),
             (dec!(-2), dec!(-1))
+        );
+    }
+
+    #[test]
+    fn test_load_from_provider_keeps_an_oco_group_made_before_it() {
+        let state = StateManager::new();
+        state.add_to_oco_group("order-1", "group");
+        state.add_to_oco_group("order-2", "group");
+
+        let order = create_test_order("order-1", "AAPL", Side::Sell, dec!(1));
+        state.load_from_provider(vec![order], vec![]);
+
+        assert_eq!(state.get_oco_siblings("group", "order-2"), ["order-1"]);
+    }
+
+    #[test]
+    fn test_a_pair_is_one_symbol_with_or_without_its_slash() {
+        let state = StateManager::new();
+        let position = create_test_position("pos-1", "BTCUSD", PositionSide::Long, dec!(1));
+        state.load_from_provider(vec![], vec![position]);
+
+        let held = state.get_position_by_symbol("BTC/USD").expect("held");
+        assert_eq!(held.position_id, "pos-1");
+        let sell = create_test_order("order-1", "BTC/USD", Side::Sell, dec!(1));
+        assert_eq!(
+            state.position_of_unnamed_fill(&sell).as_deref(),
+            Some("pos-1")
         );
     }
 

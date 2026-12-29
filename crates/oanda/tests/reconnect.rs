@@ -3,15 +3,23 @@
 mod helpers;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use helpers::{oanda_order_json, test_adapter};
+use helpers::{oanda_order_json, oanda_position_json, test_adapter};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tektii_gateway_core::adapter::TradingAdapter;
+use tektii_gateway_core::config::ReconnectionConfig;
+use tektii_gateway_core::correlation::CorrelationStore;
 use tektii_gateway_core::models::{Order, OrderStatus, Side};
+use tektii_gateway_core::subscription::filter::SubscriptionFilter;
+use tektii_gateway_core::websocket::connection::WsConnectionManager;
 use tektii_gateway_core::websocket::messages::{OrderEventType, WsErrorCode, WsMessage};
+use tektii_gateway_core::websocket::registry::ProviderRegistry;
+use tektii_gateway_test_support::mock_provider::MockWebSocketProvider;
 use tektii_gateway_test_support::models::test_order;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use tokio_util::sync::CancellationToken;
 
 const ACCOUNT: &str = "/v3/accounts/test-account-123";
 
@@ -157,4 +165,49 @@ async fn a_replaced_order_is_not_reported_as_cancelled() {
     let received = missed(order, fill(json!({}))).await;
 
     assert!(received.is_empty(), "{received:?}");
+}
+
+/// An order of a type the gateway does not know must not keep it from learning what the
+/// account holds. OANDA reconnects its own streams, so nothing would load it later.
+#[tokio::test]
+async fn the_first_connection_loads_positions_despite_an_order_of_an_unknown_type() {
+    let (server, url) = start_mock_server().await;
+    let unknown = oanda_order_json(&json!({"type": "FIXED_PRICE"}));
+    let long = oanda_position_json("EUR_USD", "1000", "0");
+    for (path, body) in [
+        ("orders", json!({"orders": [unknown]})),
+        ("openPositions", json!({"positions": [long]})),
+        ("openTrades", json!({"trades": []})),
+    ] {
+        mount_json(&server, "GET", &format!("{ACCOUNT}/{path}"), 200, body).await;
+    }
+    let adapter = Arc::new(test_adapter(&url));
+    let router = adapter.event_router();
+    let platform = adapter.platform();
+    let registry = ProviderRegistry::new(
+        Arc::new(WsConnectionManager::new()),
+        SubscriptionFilter::new(&[]),
+        CancellationToken::new(),
+        ReconnectionConfig::default(),
+        Arc::new(CorrelationStore::new()),
+    );
+    registry
+        .register_event_router(platform, Arc::clone(&router), adapter)
+        .await
+        .unwrap();
+    let (_events, stream) = MockWebSocketProvider::make_event_stream();
+    let provider = Box::new(MockWebSocketProvider::new(true));
+    registry
+        .register_provider(platform, provider, stream, vec![], vec![])
+        .await
+        .unwrap();
+
+    let held = || router.state_manager().get_position_by_symbol("EUR_USD");
+    let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        while held().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(loaded.await.is_ok(), "the position was not loaded");
+    assert_eq!(held().unwrap().quantity, dec!(1000));
 }
