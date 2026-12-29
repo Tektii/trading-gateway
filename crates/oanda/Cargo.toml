@@ -30,6 +30,7 @@ bytes = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+axum = { workspace = true }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tektii-gateway-test-support = { path = "../test-support" }

@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::{RwLock, broadcast, watch};
@@ -32,8 +33,10 @@ use crate::subscription::filter::SubscriptionFilter;
 use crate::websocket::ack::AckBridge;
 use crate::websocket::connection::WsConnectionManager;
 use crate::websocket::error::WebSocketError;
-use crate::websocket::messages::{InternalTradingEvent, OrderEventType, WsMessage};
-use crate::websocket::provider::{EventStream, ProviderEvent, WebSocketProvider};
+use crate::websocket::messages::{
+    ConnectionEventType, InternalTradingEvent, OrderEventType, WsMessage,
+};
+use crate::websocket::provider::{EventStream, ProviderEvent, ProviderStream, WebSocketProvider};
 use crate::websocket::reconnection::ReconnectionHandler;
 use crate::websocket::staleness::StalenessTracker;
 
@@ -66,6 +69,17 @@ struct SharedProvider {
     /// loop. When `true`, the registry skips its own subscription filter for
     /// everything but order events.
     filters_events_upstream: bool,
+}
+
+/// The streams a provider has reported lost and is reconnecting by itself.
+///
+/// Strategies see one outage, from the first stream lost to the last one back.
+#[derive(Default)]
+struct StreamOutage {
+    down: Vec<ProviderStream>,
+    since: Option<Instant>,
+    /// Strategies were told that a stream has stopped for good.
+    failed: bool,
 }
 
 /// Registry for managing WebSocket providers.
@@ -521,7 +535,7 @@ impl ProviderRegistry {
                                 if matches!(
                                     &internal_event.message,
                                     WsMessage::Connection {
-                                        event: crate::websocket::messages::ConnectionEventType::Connected,
+                                        event: ConnectionEventType::Connected,
                                         ..
                                     }
                                 ) {
@@ -645,6 +659,8 @@ impl ProviderRegistry {
             // closing the stream (older engine, or an aborted run).
             let mut backtest_terminal_relayed = false;
 
+            let mut outage = StreamOutage::default();
+
             'outer: loop {
                 loop {
                     tokio::select! {
@@ -654,7 +670,25 @@ impl ProviderRegistry {
                         }
                         msg = stream.recv() => {
                             if let Some(envelope) = msg {
-                                let ProviderEvent { msg: event, engine_event_id } = envelope;
+                                let ProviderEvent { msg: event, engine_event_id, stream: changed } = envelope;
+
+                                if let (Some(changed), WsMessage::Connection { event, .. }) =
+                                    (changed, &event)
+                                {
+                                    Self::apply_stream_change(
+                                        changed,
+                                        *event,
+                                        platform,
+                                        &mut outage,
+                                        &staleness,
+                                        &shared_providers_clone,
+                                        &connection_manager,
+                                        &event_routers,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+
                                 debug!(platform = %platform, "Broadcasting event: {:?}", event);
 
                                 // Record that the provider relayed a real
@@ -665,8 +699,11 @@ impl ProviderRegistry {
                                     backtest_terminal_relayed = true;
                                 }
 
-                                if let Some((symbol, stale_since)) =
-                                    Self::maybe_clear_staleness(&event, &staleness)
+                                // Polled candles and our own fills still arrive while
+                                // the price stream is down; they do not make it live.
+                                if !outage.down.contains(&ProviderStream::Prices)
+                                    && let Some((symbol, stale_since)) =
+                                        Self::maybe_clear_staleness(&event, &staleness)
                                 {
                                     connection_manager
                                         .broadcast(WsMessage::data_fresh(
@@ -908,13 +945,7 @@ impl ProviderRegistry {
                 )
                 .increment(1);
 
-                let symbols = {
-                    let shared_guard = shared_providers_clone.read().await;
-                    shared_guard
-                        .get(&platform)
-                        .map(|p| p.symbols.clone())
-                        .unwrap_or_default()
-                };
+                let symbols = Self::subscribed_symbols(platform, &shared_providers_clone).await;
                 staleness.mark_all_stale(&symbols);
 
                 if !symbols.is_empty() {
@@ -986,16 +1017,10 @@ impl ProviderRegistry {
                             );
 
                             stream = new_stream;
+                            outage = StreamOutage::default();
 
                             // Trigger reconciliation (catches fills during gap)
-                            let router = {
-                                let routers = event_routers.read().await;
-                                routers.get(&platform).cloned()
-                            };
-                            if let Some(router) = router {
-                                info!(platform = %platform, "Starting post-reconnect reconciliation");
-                                router.reconcile_after_reconnect().await;
-                            }
+                            Self::reconcile(platform, &event_routers).await;
 
                             let msg = WsMessage::broker_reconnected(platform, gap);
                             connection_manager.broadcast(msg).await;
@@ -1044,6 +1069,114 @@ impl ProviderRegistry {
                 "Platform removed before task handle could be stored, aborting task"
             );
             task.abort();
+        }
+    }
+
+    /// Act on a provider's report that one of the streams it reconnects by itself was
+    /// lost, came back or stopped for good.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_stream_change(
+        stream: ProviderStream,
+        event: ConnectionEventType,
+        platform: TradingPlatform,
+        outage: &mut StreamOutage,
+        staleness: &StalenessTracker,
+        shared_providers: &RwLock<HashMap<TradingPlatform, SharedProvider>>,
+        connection_manager: &WsConnectionManager,
+        event_routers: &RwLock<HashMap<TradingPlatform, Arc<EventRouter>>>,
+    ) {
+        if event == ConnectionEventType::BrokerReconnected {
+            if !outage.down.contains(&stream) {
+                return;
+            }
+            outage.down.retain(|down| *down != stream);
+            info!(platform = %platform, ?stream, "Broker stream reconnected");
+
+            if stream == ProviderStream::Transactions {
+                // Catches the fills it missed.
+                Self::reconcile(platform, event_routers).await;
+            }
+            if outage.down.is_empty() {
+                let gap = outage
+                    .since
+                    .map(|since| since.elapsed())
+                    .unwrap_or_default();
+                *outage = StreamOutage::default();
+                metrics::counter!(
+                    "gateway_broker_reconnections_total",
+                    "platform" => platform.header_value(),
+                )
+                .increment(1);
+                connection_manager
+                    .broadcast(WsMessage::broker_reconnected(platform, gap))
+                    .await;
+            }
+            return;
+        }
+
+        if outage.down.is_empty() {
+            outage.since = Some(Instant::now());
+            metrics::counter!(
+                "gateway_broker_disconnections_total",
+                "platform" => platform.header_value(),
+            )
+            .increment(1);
+            connection_manager
+                .broadcast(WsMessage::broker_disconnected(platform))
+                .await;
+        }
+        if !outage.down.contains(&stream) {
+            outage.down.push(stream);
+        }
+
+        if stream == ProviderStream::Prices {
+            // Checked at every report: a symbol may have been added since the last.
+            let mut symbols = Self::subscribed_symbols(platform, shared_providers).await;
+            symbols.retain(|symbol| !staleness.is_stale(symbol));
+            if !symbols.is_empty() {
+                staleness.mark_all_stale(&symbols);
+                connection_manager
+                    .broadcast(WsMessage::data_stale(platform, symbols))
+                    .await;
+            }
+        }
+
+        if event == ConnectionEventType::BrokerConnectionFailed {
+            if !outage.failed {
+                outage.failed = true;
+                connection_manager
+                    .broadcast(WsMessage::broker_connection_failed(platform))
+                    .await;
+            }
+        } else {
+            metrics::counter!(
+                "gateway_broker_reconnect_attempts_total",
+                "platform" => platform.header_value(),
+            )
+            .increment(1);
+        }
+    }
+
+    async fn subscribed_symbols(
+        platform: TradingPlatform,
+        shared_providers: &RwLock<HashMap<TradingPlatform, SharedProvider>>,
+    ) -> Vec<String> {
+        let shared = shared_providers.read().await;
+        shared
+            .get(&platform)
+            .map(|p| p.symbols.clone())
+            .unwrap_or_default()
+    }
+
+    /// Bring orders and positions up to date with the broker after a gap.
+    async fn reconcile(
+        platform: TradingPlatform,
+        event_routers: &RwLock<HashMap<TradingPlatform, Arc<EventRouter>>>,
+    ) {
+        let router = event_routers.read().await.get(&platform).cloned();
+        if let Some(router) = router {
+            info!(platform = %platform, "Starting post-reconnect reconciliation");
+            router.reconcile_after_reconnect().await;
         }
     }
 

@@ -10,11 +10,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use secrecy::{ExposeSecret, SecretBox};
 use tokio::sync::mpsc;
 
 use super::error::WebSocketError;
-use super::messages::{EventAckMessage, WsMessage};
+use super::messages::{ConnectionEventType, EventAckMessage, WsMessage};
 use crate::models::TradingPlatform;
 
 /// Configuration for WebSocket provider connection
@@ -113,6 +114,18 @@ pub fn arc_secret_from_string(value: String) -> Arc<SecretBox<String>> {
     Arc::new(SecretBox::new(Box::new(value)))
 }
 
+/// A stream that a provider reconnects by itself.
+///
+/// Losing one leaves the provider's event channel open, so the provider reports it
+/// with [`ProviderEvent::stream_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderStream {
+    /// Live prices. While it is down, every instrument's data is stale.
+    Prices,
+    /// Order fills and cancellations.
+    Transactions,
+}
+
 /// A `WsMessage` plus optional metadata used internally by the gateway.
 ///
 /// `engine_event_id` is set ONLY by the Tektii engine provider when the
@@ -130,6 +143,10 @@ pub struct ProviderEvent {
     /// providers; `Some` only for Tektii engine events that produce a
     /// downstream broadcast.
     pub engine_event_id: Option<String>,
+
+    /// Set when `msg` says that this one stream was lost, came back or stopped.
+    /// The registry decides from it what to tell strategies.
+    pub stream: Option<ProviderStream>,
 }
 
 impl ProviderEvent {
@@ -140,6 +157,30 @@ impl ProviderEvent {
         Self {
             msg,
             engine_event_id: None,
+            stream: None,
+        }
+    }
+
+    /// Report a change to a stream the provider reconnects by itself:
+    /// `BrokerDisconnected` when an attempt fails or the stream drops,
+    /// `BrokerReconnected` whenever it connects, and `BrokerConnectionFailed` when
+    /// the provider stops trying. Repeating one is harmless.
+    #[must_use]
+    pub fn stream_change(
+        platform: TradingPlatform,
+        stream: ProviderStream,
+        event: ConnectionEventType,
+    ) -> Self {
+        Self {
+            msg: WsMessage::Connection {
+                event,
+                error: None,
+                broker: Some(platform.to_string()),
+                gap_duration_ms: None,
+                timestamp: Utc::now(),
+            },
+            engine_event_id: None,
+            stream: Some(stream),
         }
     }
 
@@ -151,6 +192,7 @@ impl ProviderEvent {
         Self {
             msg,
             engine_event_id: Some(engine_event_id),
+            stream: None,
         }
     }
 }
