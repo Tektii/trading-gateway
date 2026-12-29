@@ -23,7 +23,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, RwLock, broadcast, mpsc};
-use tracing::{debug, instrument, warn};
+use tracing::{debug, error, instrument, warn};
 
 use tektii_gateway_core::circuit_breaker::{
     AdapterCircuitBreaker, CircuitBreakerSnapshot, is_outage_error,
@@ -1242,7 +1242,8 @@ impl OandaAdapter {
 
     /// List the orders in one state, or in every state for `ALL`.
     ///
-    /// One the gateway cannot read must not hide the rest, so it is left out.
+    /// One the gateway cannot read must not hide the rest, so it is left out. Asked for
+    /// by its client order id it is an error: an empty list would read as "never placed".
     async fn list_orders(
         &self,
         params: &OrderQueryParams,
@@ -1268,7 +1269,27 @@ impl OandaAdapter {
                     attached_exits.extend(attached);
                 }
                 Err(error) => {
-                    warn!(order_id = raw["id"].as_str(), %error, "Failed to read order, skipping");
+                    let order_id = raw["id"].as_str();
+                    let client_order_id = raw["clientExtensions"]["id"].as_str();
+                    if client_order_id.is_some()
+                        && client_order_id == params.client_order_id.as_deref()
+                    {
+                        return Err(GatewayError::ProviderError {
+                            message: format!("Cannot read the order asked for: {error}"),
+                            provider: Some("oanda".to_string()),
+                            source: None,
+                        });
+                    }
+                    if state == "PENDING" && is_limit_close_id(client_order_id) {
+                        error!(
+                            order_id,
+                            %error,
+                            "Failed to read a live limit close, skipping. The gateway will not \
+                             cancel it when its position closes — cancel it at the broker then"
+                        );
+                    } else {
+                        warn!(order_id, %error, "Failed to read order, skipping");
+                    }
                 }
             }
         }
@@ -1859,6 +1880,13 @@ impl TradingAdapter for OandaAdapter {
 
         // Oanda modify is a full replacement via PUT.
         let raw = self.get_raw_order(order_id).await?;
+        // The replacement below would be a plain stop that names no trade.
+        if raw["type"] == "GUARANTEED_STOP_LOSS" {
+            return Err(GatewayError::unsupported(
+                "modify_order for a guaranteed stop",
+                "oanda",
+            ));
+        }
         let current = Self::translate_raw_order(&raw)?;
 
         let oanda_type = Self::to_oanda_order_type(current.order_type)?;
@@ -2009,8 +2037,10 @@ impl TradingAdapter for OandaAdapter {
         })
     }
 
-    /// An order that cannot be read counts as failed. Left out, it would still be live
-    /// while the caller is told that everything was cancelled.
+    /// A listed order that cannot be read is not sent a cancel and counts as failed.
+    ///
+    /// Only the first 50 open orders are listed. Any beyond those stay live, and the
+    /// result does not count them.
     #[instrument(skip(self), name = "oanda_cancel_all_orders")]
     async fn cancel_all_orders(&self, symbol: Option<&str>) -> GatewayResult<CancelAllResult> {
         let params = OrderQueryParams {

@@ -143,6 +143,30 @@ async fn an_order_that_cannot_be_read_does_not_fail_the_list() {
     }
 }
 
+/// A strategy that looks up its own order takes an empty list to mean that the order
+/// was never placed, and may place it again.
+#[tokio::test]
+async fn looking_up_an_order_that_cannot_be_read_by_its_client_id_fails() {
+    let (server, base_url) = start_mock_server().await;
+    let orders = json!({"orders": [
+        oanda_order_json(&json!({"id": "1", "clientExtensions": {"id": "mine"}})),
+        oanda_order_json(&json!({
+            "id": "4", "type": "FIXED_PRICE", "clientExtensions": {"id": "unreadable"}
+        })),
+    ]});
+    mount_json(&server, "GET", ORDERS, 200, orders).await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    for route in ["/orders", "/orders/history"] {
+        let path = format!("{route}?client_order_id=unreadable");
+        let (status, body) = get(&gateway, &path).await;
+        assert_eq!(status, 502, "{path}: {body}");
+        assert!(body.to_string().contains("FIXED_PRICE"), "{path}: {body}");
+
+        assert_eq!(ids(&gateway, route).await, ["1"], "{route}");
+    }
+}
+
 /// The gateway asks for its own lists with a limit of its choosing, or none.
 #[tokio::test]
 async fn an_order_that_cannot_be_read_is_skipped_whatever_the_limit() {

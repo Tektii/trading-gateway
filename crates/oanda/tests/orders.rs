@@ -1784,6 +1784,27 @@ async fn a_modify_can_add_an_exit_the_entry_did_not_have() {
     assert!(order.get("takeProfitOnFill").is_none());
 }
 
+/// The replacement would be a plain stop that names no trade.
+#[tokio::test]
+async fn a_guaranteed_stop_cannot_be_modified() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let stop = oanda_order_json(&json!({"id": "100", "type": "GUARANTEED_STOP_LOSS"}));
+    mount_modify_exchange(&server, stop).await;
+
+    let err = adapter
+        .modify_order("100", &move_trigger_to(dec!(1.11000)))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, GatewayError::UnsupportedOperation { .. }),
+        "got: {err:?}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| r.method.as_str() != "PUT"));
+}
+
 /// OANDA refuses a stop-loss that has both a price and a distance.
 #[tokio::test]
 async fn a_new_stop_loss_price_replaces_a_distance() {
