@@ -51,6 +51,9 @@ pub struct AlpacaOrder {
     /// Leg orders for bracket/OTO orders (stop-loss, take-profit)
     #[serde(default)]
     pub legs: Option<Vec<AlpacaOrder>>,
+    /// Id of the order that took this one's place when it was modified
+    #[serde(default)]
+    pub replaced_by: Option<String>,
 }
 
 /// What Alpaca did with one position when asked to close them all
@@ -156,8 +159,8 @@ pub struct AlpacaTakeProfit {
 
 /// Alpaca order modification request (PATCH /`v2/orders/{order_id`})
 ///
-/// All fields are optional - only include fields that should be modified.
-#[derive(Debug, Serialize, Default)]
+/// Only include fields that should be modified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AlpacaModifyOrderRequest {
     /// New quantity (must be >= filled quantity)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,8 +171,8 @@ pub struct AlpacaModifyOrderRequest {
     pub limit_price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_order_id: Option<String>,
+    /// Id for the new order that carries the change
+    pub client_order_id: String,
 }
 
 /// Alpaca quote response structure (stocks - v2 API)

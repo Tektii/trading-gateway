@@ -55,6 +55,10 @@ use tektii_gateway_core::models::{
 /// The most orders Alpaca lists in one response.
 const MAX_ORDERS_LISTED: u32 = 500;
 
+/// How long to look for the order that a modify may have led to. A modify can hold up
+/// the exits of other orders' fills while it runs.
+const REPLACEMENT_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+
 const ALPACA_DATA_URL: &str = "https://data.alpaca.markets";
 
 /// Alpaca adapter implementation
@@ -96,6 +100,10 @@ pub struct AlpacaAdapter {
     /// Submits that failed without Alpaca saying whether it placed the order,
     /// by client order id. Repeating the same submit looks the order up first.
     unresolved_submits: RwLock<HashMap<String, AlpacaOrderRequest>>,
+
+    /// Modifies that failed without Alpaca saying whether it applied them, by the id of
+    /// the order to modify. Repeating the same modify looks for the new order.
+    unresolved_modifies: RwLock<HashMap<String, AlpacaModifyOrderRequest>>,
 
     /// Ids of the open limit closes seen in Alpaca's responses.
     limit_closes: Mutex<HashSet<String>>,
@@ -181,6 +189,7 @@ impl AlpacaAdapter {
             feed,
             bracket_links: Arc::new(BracketLinks::new()),
             unresolved_submits: RwLock::new(HashMap::new()),
+            unresolved_modifies: RwLock::new(HashMap::new()),
             limit_closes: Mutex::new(HashSet::new()),
         })
     }
@@ -868,55 +877,7 @@ impl TradingAdapter for AlpacaAdapter {
 
         self.check_circuit_breaker().await?;
 
-        let (api_key, api_secret) = self.credentials();
-
-        let downstream_start = Instant::now();
-        let result: GatewayResult<_> = async {
-            let response = self
-                .client
-                .get(format!("{}/v2/orders/{}", self.base_url, order_id))
-                .header("APCA-API-KEY-ID", api_key)
-                .header("APCA-API-SECRET-KEY", api_secret)
-                .send()
-                .await
-                .map_err(|e| GatewayError::ProviderError {
-                    message: format!("Request failed: {e}"),
-                    provider: Some("alpaca".to_string()),
-                    source: None,
-                })?;
-            let downstream_time = downstream_start.elapsed();
-            debug!(
-                downstream_ms = downstream_time.as_secs_f64() * 1000.0,
-                "Downstream API call completed"
-            );
-
-            let status = response.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(GatewayError::OrderNotFound {
-                    id: order_id.to_string(),
-                });
-            }
-            if !status.is_success() {
-                let retry_after_header = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-
-                let body = response
-                    .json::<serde_json::Value>()
-                    .await
-                    .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
-
-                return Err(Self::map_http_error(status, &body, retry_after_header));
-            }
-
-            response
-                .json::<AlpacaOrder>()
-                .await
-                .map_err(|e| GatewayError::internal(format!("Failed to parse response: {e}")))
-        }
-        .await;
+        let result = self.fetch_order(order_id).await;
 
         if let Err(ref error) = result {
             self.record_if_outage(error).await;
@@ -1778,6 +1739,55 @@ impl AlpacaAdapter {
         Ok(self.translate_alpaca_orders(alpaca_orders))
     }
 
+    async fn fetch_order(&self, order_id: &str) -> GatewayResult<AlpacaOrder> {
+        let (api_key, api_secret) = self.credentials();
+
+        let downstream_start = Instant::now();
+        let response = self
+            .client
+            .get(format!("{}/v2/orders/{}", self.base_url, order_id))
+            .header("APCA-API-KEY-ID", api_key)
+            .header("APCA-API-SECRET-KEY", api_secret)
+            .send()
+            .await
+            .map_err(|e| GatewayError::ProviderError {
+                message: format!("Request failed: {e}"),
+                provider: Some("alpaca".to_string()),
+                source: None,
+            })?;
+        let downstream_time = downstream_start.elapsed();
+        debug!(
+            downstream_ms = downstream_time.as_secs_f64() * 1000.0,
+            "Downstream API call completed"
+        );
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(GatewayError::OrderNotFound {
+                id: order_id.to_string(),
+            });
+        }
+        if !status.is_success() {
+            let retry_after_header = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
+
+            return Err(Self::map_http_error(status, &body, retry_after_header));
+        }
+
+        response
+            .json::<AlpacaOrder>()
+            .await
+            .map_err(|e| GatewayError::internal(format!("Failed to parse response: {e}")))
+    }
+
     async fn cancel_order_internal(&self, order_id: &str) -> GatewayResult<()> {
         if !is_valid_uuid(order_id) {
             return Err(GatewayError::OrderNotFound {
@@ -1837,24 +1847,69 @@ impl AlpacaAdapter {
             });
         }
 
-        let (api_key, api_secret) = self.credentials();
+        // Alpaca puts the change on a new order with its own client order id. It is
+        // chosen here so that the new order can be told from one that an earlier modify
+        // led to, and so that a limit close stays recognisable as one.
+        let client_order_id = if self.limit_closes().contains(order_id) {
+            limit_close::new_client_order_id()
+        } else {
+            Uuid::new_v4().to_string()
+        };
 
-        // Alpaca puts the change on a new order with its own client order id, so
-        // a limit close needs a new marker to stay recognisable as one.
-        let client_order_id = self
-            .limit_closes()
-            .contains(order_id)
-            .then(limit_close::new_client_order_id);
-
-        let alpaca_request = AlpacaModifyOrderRequest {
+        let mut alpaca_request = AlpacaModifyOrderRequest {
             qty: request.quantity.map(|q| q.to_string()),
             time_in_force: None,
             limit_price: request.limit_price.map(|p| p.to_string()),
             stop_price: request.stop_price.map(|p| p.to_string()),
             client_order_id,
         };
+        let unresolved = self.unresolved_modifies.read().await.get(order_id).cloned();
+        let repeated = unresolved.filter(|earlier| {
+            let same_id = AlpacaModifyOrderRequest {
+                client_order_id: earlier.client_order_id.clone(),
+                ..alpaca_request.clone()
+            };
+            same_id == *earlier
+        });
+        let repeats_unresolved = repeated.is_some();
+        if let Some(earlier) = repeated {
+            alpaca_request = earlier;
+        }
 
         debug!(?alpaca_request, "Sending PATCH request to modify order");
+
+        let alpaca_order = match self.send_modify(order_id, &alpaca_request).await {
+            Err(e) if repeats_unresolved || is_outage_error(&e) => {
+                let found = self
+                    .find_replacement(order_id, &alpaca_request.client_order_id, e)
+                    .await;
+                let mut unresolved = self.unresolved_modifies.write().await;
+                if found.as_ref().is_err_and(is_outage_error) {
+                    unresolved.insert(order_id.to_string(), alpaca_request);
+                } else {
+                    unresolved.remove(order_id);
+                }
+                found?
+            }
+            result => result?,
+        };
+
+        let order = self
+            .translate_alpaca_order(alpaca_order)
+            .map_err(|e| GatewayError::internal(format!("Failed to translate order: {e}")))?;
+
+        Ok(ModifyOrderResult {
+            order,
+            previous_order_id: Some(order_id.to_string()),
+        })
+    }
+
+    async fn send_modify(
+        &self,
+        order_id: &str,
+        request: &AlpacaModifyOrderRequest,
+    ) -> GatewayResult<AlpacaOrder> {
+        let (api_key, api_secret) = self.credentials();
 
         let downstream_start = Instant::now();
         let response = self
@@ -1862,7 +1917,7 @@ impl AlpacaAdapter {
             .patch(format!("{}/v2/orders/{}", self.base_url, order_id))
             .header("APCA-API-KEY-ID", api_key)
             .header("APCA-API-SECRET-KEY", api_secret)
-            .json(&alpaca_request)
+            .json(request)
             .send()
             .await
             .map_err(|e| GatewayError::ProviderError {
@@ -1897,19 +1952,76 @@ impl AlpacaAdapter {
             return Err(Self::map_http_error(status, &body, retry_after_header));
         }
 
-        let alpaca_order: AlpacaOrder = response
+        response
             .json()
             .await
-            .map_err(|e| GatewayError::internal(format!("Failed to parse response: {e}")))?;
+            .map_err(|e| Self::unknown_modify(&format!("unreadable response: {}", e.without_url())))
+    }
 
-        let order = self
-            .translate_alpaca_order(alpaca_order)
-            .map_err(|e| GatewayError::internal(format!("Failed to translate order: {e}")))?;
+    /// Find the order a modify led to, when it failed without Alpaca saying whether
+    /// it applied it.
+    ///
+    /// Reported as failed, a modify that went through would leave an order the caller
+    /// does not know of, and without the exits of the one it replaced. Returns
+    /// `failure` when Alpaca still shows the original as not replaced.
+    async fn find_replacement(
+        &self,
+        order_id: &str,
+        client_order_id: &str,
+        failure: GatewayError,
+    ) -> GatewayResult<AlpacaOrder> {
+        let not_replaced = AtomicBool::new(false);
+        let lookups = retry_with_backoff(&self.retry_config, || async {
+            let lookup = |id: String| async move {
+                self.fetch_order(&id)
+                    .await
+                    .map_err(|e| Self::unknown_modify(&format!("lookup of order {id} failed: {e}")))
+            };
+            not_replaced.store(false, Ordering::Relaxed);
+            let original = lookup(order_id.to_string()).await?;
+            let Some(replacement_id) = original.replaced_by else {
+                not_replaced.store(original.status != "pending_replace", Ordering::Relaxed);
+                return Err(Self::unknown_modify("not replaced yet"));
+            };
+            lookup(replacement_id).await
+        });
+        let found = tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, lookups)
+            .await
+            .unwrap_or_else(|_| Err(Self::unknown_modify("lookup took too long")));
+        let replacement = match found {
+            Err(_) if not_replaced.load(Ordering::Relaxed) => return Err(failure),
+            found => found.map_err(|e| Self::name_generated_order_id(e, client_order_id))?,
+        };
 
-        Ok(ModifyOrderResult {
-            order,
-            previous_order_id: Some(order_id.to_string()),
-        })
+        // An order replaced before this modify was sent still names that replacement.
+        if replacement.client_order_id.as_deref() != Some(client_order_id) {
+            return Err(GatewayError::OrderNotModifiable {
+                order_id: order_id.to_string(),
+                reason: format!("Already replaced by order {}", replacement.id),
+            });
+        }
+        if replacement.status == "rejected" {
+            return Err(GatewayError::OrderRejected {
+                reason: format!("Alpaca rejected the replacement order {}", replacement.id),
+                reject_code: None,
+                details: None,
+            });
+        }
+        warn!(
+            order_id,
+            replacement_id = %replacement.id,
+            error = %failure,
+            "Order was replaced although its modify failed"
+        );
+        Ok(replacement)
+    }
+
+    fn unknown_modify(reason: &str) -> GatewayError {
+        GatewayError::ProviderError {
+            message: format!("Order may have been modified: {reason}"),
+            provider: Some("alpaca".to_string()),
+            source: None,
+        }
     }
 
     async fn get_quote_internal(&self, symbol: &str) -> GatewayResult<Quote> {

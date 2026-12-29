@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::Client;
+use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -504,7 +505,31 @@ impl TradingAdapter for TektiiAdapter {
             }
         };
 
-        let new_order = self.get_order(&handle.id).await?;
+        // The replacement is live: an error here would hide its id from the caller, and
+        // leave it without the exits that waited on the original.
+        let new_order = match self.get_order(&handle.id).await {
+            Ok(order) => order,
+            Err(e) => {
+                warn!(order_id = handle.id, error = %e, "Order replaced, but reading it back failed");
+                let filled_quantity = if handle.status == OrderStatus::Filled {
+                    new_request.quantity
+                } else {
+                    Decimal::ZERO
+                };
+                Order {
+                    id: handle.id,
+                    client_order_id: handle.client_order_id,
+                    status: handle.status,
+                    quantity: new_request.quantity,
+                    filled_quantity,
+                    remaining_quantity: new_request.quantity - filled_quantity,
+                    average_fill_price: None,
+                    limit_price: new_request.limit_price,
+                    stop_price: new_request.stop_price,
+                    ..original_order
+                }
+            }
+        };
         Ok(ModifyOrderResult {
             order: new_order,
             previous_order_id: Some(order_id.to_string()),
@@ -821,7 +846,7 @@ impl TradingAdapter for TektiiAdapter {
                     high: engine_bar.high,
                     low: engine_bar.low,
                     close: engine_bar.close,
-                    volume: rust_decimal::Decimal::from_f64(engine_bar.volume).unwrap_or_default(),
+                    volume: Decimal::from_f64(engine_bar.volume).unwrap_or_default(),
                 })
             })
             .collect();

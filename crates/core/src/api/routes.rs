@@ -15,7 +15,7 @@ use axum::{
     response::IntoResponse,
 };
 use rust_decimal::Decimal;
-use tracing::{debug, error, info, instrument};
+use tracing::{Instrument, debug, error, info, instrument};
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -381,12 +381,19 @@ pub async fn modify_order(
         .map(|exits| exits.waiting_exits(&order_id))
         .unwrap_or_default();
 
-    let adapter = state.adapter();
-    let result = adapter.modify_order(&order_id, &request).await?;
-    if result.order.id != order_id {
-        move_exits_to_replacement(&state, &order_id, &waiting_exits, &request, &result.order).await;
-    }
-    Ok(Json(result))
+    // In its own task: a caller that stops waiting ends this handler, and the broker may
+    // already have replaced the order.
+    let modify = async move {
+        let result = state.adapter().modify_order(&order_id, &request).await?;
+        if result.order.id != order_id {
+            move_exits_to_replacement(&state, &order_id, &waiting_exits, &request, &result.order)
+                .await;
+        }
+        Ok(Json(result))
+    };
+    tokio::spawn(modify.in_current_span())
+        .await
+        .map_err(|e| GatewayError::internal(format!("Modify did not finish: {e}")))?
 }
 
 /// Move the exits waiting on a modified order to the new order that replaced it,
