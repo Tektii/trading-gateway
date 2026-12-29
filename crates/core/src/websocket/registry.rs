@@ -141,6 +141,16 @@ impl StreamOutage {
     }
 }
 
+/// What the `EventRouter` knows of an order event that is about to be broadcast.
+#[derive(Default)]
+struct Routed {
+    /// The entry order this one exits, whether the exit handler synthesized the leg or
+    /// the adapter read the link off a native bracket.
+    tracked_parent: Option<String>,
+    /// Strategies were told of it by the reconciliation after a reconnect.
+    already_reported: bool,
+}
+
 /// Registry for managing WebSocket providers.
 ///
 /// Supports multiple providers simultaneously (e.g., Alpaca and Binance).
@@ -358,8 +368,8 @@ impl ProviderRegistry {
     ///
     /// When events arrive from this platform, they will be routed through the
     /// `EventRouter` before broadcasting to strategies. The `EventRouter` updates
-    /// `StateManager` and routes fills to `ExitHandler`. The router sends its alerts
-    /// to the strategies connected here.
+    /// `StateManager` and routes fills to `ExitHandler`. The router sends its alerts,
+    /// and what it finds after a reconnect, to the strategies connected here.
     ///
     /// # Arguments
     ///
@@ -382,7 +392,11 @@ impl ProviderRegistry {
             )));
         }
 
-        router.set_strategy_connections(Arc::clone(&self.connection_manager));
+        router.set_strategy_delivery(
+            Arc::clone(&self.connection_manager),
+            Arc::clone(&self.subscription_filter),
+            Arc::clone(&self.correlation_store),
+        );
 
         // A position may have closed while the gateway was down.
         limit_close::cancel_orphans_in_background(&adapter);
@@ -698,7 +712,6 @@ impl ProviderRegistry {
         let internal_tx = self.internal_broadcast_sender.clone();
         let cancel = self.cancellation_token.clone();
         let event_routers = self.event_routers.clone();
-        let trading_adapters = self.trading_adapters.clone();
         let subscription_filter = self.subscription_filter.clone();
         let reconnection_config = self.reconnection_config.clone();
         let correlation_store = self.correlation_store.clone();
@@ -824,30 +837,21 @@ impl ProviderRegistry {
                                     .increment(1);
                                 }
 
-                                let tracked_parent = Self::route_event_through_router(
-                                    &event,
-                                    platform,
-                                    &event_routers,
-                                    &trading_adapters,
-                                ).await;
+                                let Routed { tracked_parent, already_reported } =
+                                    Self::route_event_through_router(
+                                        &event,
+                                        platform,
+                                        &event_routers,
+                                    ).await;
 
                                 let event = match event {
                                     WsMessage::Order { event: evt, mut order, parent_order_id, timestamp } => {
-                                        order.correlation_id = correlation_store.get(&order.id);
+                                        order.correlation_id = correlation_store.for_event(evt, &order.id);
 
                                         // Providers that report the link themselves win; otherwise
                                         // expose the exits this gateway synthesized and tracks.
                                         let parent_order_id = parent_order_id.or(tracked_parent);
                                         order.parent_order_id.clone_from(&parent_order_id);
-
-                                        if matches!(evt,
-                                            OrderEventType::OrderFilled
-                                            | OrderEventType::OrderRejected
-                                            | OrderEventType::OrderCancelled
-                                            | OrderEventType::OrderExpired
-                                        ) {
-                                            correlation_store.remove(&order.id);
-                                        }
 
                                         WsMessage::Order { event: evt, order, parent_order_id, timestamp }
                                     }
@@ -862,7 +866,9 @@ impl ProviderRegistry {
                                 // class of bug this guards against. Order events are
                                 // the exception: the gateway needs them to place exits,
                                 // so they may arrive when the strategy asked for none.
-                                let should_broadcast = if filters_events_upstream {
+                                let should_broadcast = if already_reported {
+                                    false
+                                } else if filters_events_upstream {
                                     !matches!(event, WsMessage::Order { .. })
                                         || subscription_filter.wants_order_events(platform)
                                 } else {
@@ -912,7 +918,8 @@ impl ProviderRegistry {
                                     // waits for this one to be acknowledged.
                                     debug!(
                                         platform = %platform,
-                                        "Event filtered out by subscription"
+                                        already_reported,
+                                        "Event not sent to strategies"
                                     );
                                     true
                                 };
@@ -1230,21 +1237,20 @@ impl ProviderRegistry {
 
     /// Route an event through the `EventRouter` for state management.
     ///
-    /// Returns the entry order id for order events on an exit leg, so the
-    /// broadcast can expose the link — whether the exit handler synthesized the
-    /// leg or the adapter read the link off a native bracket.
+    /// For an order event, returns what the broadcast needs to know about it.
     async fn route_event_through_router(
         event: &WsMessage,
         platform: TradingPlatform,
         event_routers: &Arc<RwLock<HashMap<TradingPlatform, Arc<EventRouter>>>>,
-        trading_adapters: &Arc<RwLock<HashMap<TradingPlatform, Arc<dyn TradingAdapter>>>>,
-    ) -> Option<String> {
+    ) -> Routed {
         let router = {
             let routers = event_routers.read().await;
             routers.get(&platform).cloned()
         };
 
-        let router = router?;
+        let Some(router) = router else {
+            return Routed::default();
+        };
 
         match event {
             WsMessage::Order {
@@ -1260,30 +1266,16 @@ impl ProviderRegistry {
                     "Routing order event through EventRouter"
                 );
 
-                // Resolved before routing: a terminal event on an exit leg drops
-                // its entry from tracking, and that fill is exactly when a
-                // strategy needs to know which entry the leg closed.
-                let mut tracked_parent = router.parent_order_id_for(&order.id);
-
-                if tracked_parent.is_none() {
-                    // Native brackets: the broker reports the link on the entry
-                    // only, so the adapter is the one component that saw it.
-                    // Passing the status lets the adapter reclaim the link once
-                    // the leg resolves — events, not REST reads, are where a
-                    // leg is normally seen reaching a terminal state.
-                    let adapter = {
-                        let adapters = trading_adapters.read().await;
-                        adapters.get(&platform).cloned()
-                    };
-                    tracked_parent = adapter
-                        .and_then(|adapter| adapter.parent_order_id_for(&order.id, order.status));
-                }
+                let routed = Routed {
+                    tracked_parent: router.parent_order_id_for(&order.id, order.status),
+                    already_reported: router.is_already_reported(*event_type, order),
+                };
 
                 router
                     .handle_order_event(*event_type, order, parent_order_id.as_deref())
                     .await;
 
-                return tracked_parent;
+                return routed;
             }
             WsMessage::Position {
                 event: event_type,
@@ -1302,7 +1294,7 @@ impl ProviderRegistry {
             _ => {}
         }
 
-        None
+        Routed::default()
     }
 
     /// Clear staleness for an instrument when a market data event arrives.

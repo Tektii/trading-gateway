@@ -16,6 +16,8 @@
 //! 2. Exit orders placed, and those of a closed position cancelled, BEFORE primary
 //!    fill broadcast
 //! 3. Bracket events broadcast AFTER primary fill
+//! 4. After a reconnect, missed order events sent once all of the above is done for
+//!    every order, and before `BROKER_RECONNECTED`
 //!
 //! This prevents race conditions where a strategy sees a fill and calls
 //! `close_position` before Exit Handler has placed SL/TP.
@@ -41,6 +43,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::Utc;
+use dashmap::DashMap;
 use futures_util::stream::StreamExt;
 use std::sync::OnceLock;
 
@@ -50,13 +53,15 @@ use tracing::{debug, error, info, warn};
 use rust_decimal::Decimal;
 
 use crate::adapter::TradingAdapter;
+use crate::correlation::CorrelationStore;
 use crate::error::GatewayError;
 use crate::exit_management::{ExitHandling, FailedExitInfo, PlacementOutcome, PlacementResult};
 use crate::limit_close;
 use crate::models::{
     Order, OrderQueryParams, OrderStatus, Position, PositionSide, Side, TradingPlatform,
 };
-use crate::state::StateManager;
+use crate::state::{CachedOrder, StateManager};
+use crate::subscription::filter::SubscriptionFilter;
 use crate::trailing_stop::TrailingStopHandler;
 use crate::websocket::connection::WsConnectionManager;
 use crate::websocket::messages::{
@@ -110,11 +115,15 @@ pub struct EventRouter {
     /// read-lock overhead on every fill/position event.
     adapter: OnceLock<Arc<dyn TradingAdapter>>,
 
-    /// Connections of the strategies that alerts are sent to.
+    /// How to reach the connected strategies.
     ///
-    /// Only alerts go this way: the `ProviderRegistry` forwards order and position
-    /// events itself, so sending those here too would deliver them twice.
-    strategy_connections: OnceLock<Arc<WsConnectionManager>>,
+    /// Only alerts and what a reconnect finds go this way: the `ProviderRegistry`
+    /// forwards the events of the provider's stream itself, so sending those here too
+    /// would deliver them twice.
+    strategies: OnceLock<StrategyDelivery>,
+
+    /// What the last reconciliation told the strategies about each order.
+    reported_orders: DashMap<String, ReportedOrder>,
 
     /// Count of order events processed.
     order_events_processed: AtomicU64,
@@ -168,6 +177,20 @@ impl std::fmt::Debug for EventRouter {
             .finish_non_exhaustive()
     }
 }
+
+/// Where strategies are connected, and what their events are filtered and labelled by.
+struct StrategyDelivery {
+    connections: Arc<WsConnectionManager>,
+    filter: Arc<SubscriptionFilter>,
+    correlation: Arc<CorrelationStore>,
+}
+
+struct ReportedOrder {
+    filled: Decimal,
+    ended: bool,
+}
+
+const LOOKUP_FAILED: &str = "could not be looked up after the broker reconnected";
 
 /// What a fill did to a position. Sizes are negative when short.
 struct PositionChange {
@@ -247,7 +270,8 @@ impl EventRouter {
             platform,
             config: EventRouterConfig::default(),
             adapter: OnceLock::new(),
-            strategy_connections: OnceLock::new(),
+            strategies: OnceLock::new(),
+            reported_orders: DashMap::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -275,7 +299,8 @@ impl EventRouter {
             platform,
             config,
             adapter: OnceLock::new(),
-            strategy_connections: OnceLock::new(),
+            strategies: OnceLock::new(),
+            reported_orders: DashMap::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -303,9 +328,18 @@ impl EventRouter {
         self.adapter.set(adapter)
     }
 
-    /// Set the strategy connections that alerts are sent to. Later calls do nothing.
-    pub(crate) fn set_strategy_connections(&self, connections: Arc<WsConnectionManager>) {
-        let _ = self.strategy_connections.set(connections);
+    /// Set how the connected strategies are reached. Later calls do nothing.
+    pub(crate) fn set_strategy_delivery(
+        &self,
+        connections: Arc<WsConnectionManager>,
+        filter: Arc<SubscriptionFilter>,
+        correlation: Arc<CorrelationStore>,
+    ) {
+        let _ = self.strategies.set(StrategyDelivery {
+            connections,
+            filter,
+            correlation,
+        });
     }
 
     /// Set the trailing stop handler for activating tracking on fills.
@@ -927,8 +961,8 @@ impl EventRouter {
     /// has only its channel to deliver to.
     async fn send_alert(&self, message: WsMessage) -> bool {
         let on_channel = self.broadcaster.send(message.clone()).is_ok();
-        let delivered = match self.strategy_connections.get() {
-            Some(connections) => connections.broadcast(message).await > 0,
+        let delivered = match self.strategies.get() {
+            Some(strategies) => strategies.connections.broadcast(message).await > 0,
             None => on_channel,
         };
 
@@ -1115,9 +1149,19 @@ impl EventRouter {
     }
 
     /// Find the entry order that `order_id` exits, if it is a tracked exit leg.
+    ///
+    /// Call this before handling an event of the order: one that ends an exit leg
+    /// drops its entry from tracking, and that fill is exactly when a strategy needs
+    /// to know which entry the leg closed.
     #[must_use]
-    pub fn parent_order_id_for(&self, order_id: &str) -> Option<String> {
-        self.exit_handler.parent_order_id_for(order_id)
+    pub fn parent_order_id_for(&self, order_id: &str, status: OrderStatus) -> Option<String> {
+        // Native brackets: the broker reports the link on the entry only, so the
+        // adapter is the one component that saw it. Passing the status lets it reclaim
+        // the link once the leg resolves: events, not REST reads, are where a leg is
+        // normally seen reaching a terminal state.
+        self.exit_handler
+            .parent_order_id_for(order_id)
+            .or_else(|| self.adapter.get()?.parent_order_id_for(order_id, status))
     }
 
     /// Broadcast an order event to strategies.
@@ -1263,17 +1307,19 @@ impl EventRouter {
     /// 1. Snapshots all order IDs currently in `StateManager`
     /// 2. Queries the provider for each order's fresh status (with per-query timeout)
     /// 3. Detects status changes (fills, cancellations, partial fills)
-    /// 4. Routes detected changes through internal event pipeline (state update,
-    ///    exit handler routing, broadcast to strategies)
+    /// 4. Applies them (state update, exit handler routing)
     /// 5. Syncs state with fresh provider data (open orders + positions)
-    /// 6. Broadcasts `ConnectionEventType::Connected` only if state sync succeeded
+    /// 6. Sends the missed order events to strategies, also if the sync failed
+    /// 7. Broadcasts `ConnectionEventType::Connected` only if state sync succeeded
     ///
-    /// Fill events are broadcast BEFORE the Connected event so strategies
+    /// The missed events are sent BEFORE the Connected event so strategies
     /// can process missed fills before resuming normal operation.
+    ///
+    /// Not called when a stream the provider reconnects by itself comes back (see
+    /// `ProviderStream`), so OANDA orders are not looked up then.
     ///
     /// Only one reconciliation runs at a time — concurrent reconnect signals
     /// are skipped with a warning.
-    #[allow(clippy::too_many_lines)]
     pub async fn reconcile_after_reconnect(&self) {
         if self
             .reconciling
@@ -1295,6 +1341,25 @@ impl EventRouter {
             return;
         };
 
+        self.reported_orders.clear();
+        let mut missed = Vec::new();
+        let synced = self.reconcile(adapter, &mut missed).await;
+        for message in missed {
+            self.send_missed(message).await;
+        }
+        if synced {
+            self.handle_connection_event(ConnectionEventType::Connected, None);
+        }
+    }
+
+    /// Bring the gateway's state up to date with the broker, adding what the strategies
+    /// must be told to `missed`. Returns whether it got to the end.
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile(
+        &self,
+        adapter: &Arc<dyn TradingAdapter>,
+        missed: &mut Vec<WsMessage>,
+    ) -> bool {
         // A position may have closed during the disconnect. Started first, as the
         // steps below give up when the broker does not answer.
         limit_close::cancel_orphans_in_background(adapter);
@@ -1310,7 +1375,7 @@ impl EventRouter {
             "Starting post-reconnect reconciliation"
         );
 
-        let mut changes_detected: u32 = 0;
+        let mut changes_detected: usize = 0;
         let mut errors: u32 = 0;
         // Positions that seem to have closed. The fills are not in the order they
         // happened and some may be missing, so the broker's positions decide.
@@ -1320,9 +1385,6 @@ impl EventRouter {
         let fetch_results: Vec<_> =
             futures_util::stream::iter(order_ids.into_iter().map(|order_id| {
                 let cached = self.state_manager.get_order(&order_id);
-                let cached_status = cached.as_ref().map(|c| c.status);
-                let cached_filled_qty =
-                    cached.as_ref().map_or(Decimal::ZERO, |c| c.filled_quantity);
                 let adapter = adapter.clone();
                 async move {
                     let query_result = tokio::time::timeout(
@@ -1330,7 +1392,7 @@ impl EventRouter {
                         adapter.get_order(&order_id),
                     )
                     .await;
-                    (order_id, cached_status, cached_filled_qty, query_result)
+                    (order_id, cached, query_result)
                 }
             }))
             .buffer_unordered(10)
@@ -1338,51 +1400,84 @@ impl EventRouter {
             .await;
 
         // Process sequentially to maintain the state/exit/broadcast ordering invariants.
-        for (order_id, cached_status, cached_filled_qty, query_result) in fetch_results {
+        for (order_id, cached, query_result) in fetch_results {
             let Ok(query_result) = query_result else {
                 warn!(
                     order_id = %order_id,
                     "Timed out querying order during reconciliation (5s)"
                 );
                 errors += 1;
+                missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 continue;
             };
 
             match query_result {
-                Ok(provider_order) => {
-                    let event = Self::detect_status_change(
-                        cached_status,
-                        cached_filled_qty,
-                        &provider_order,
+                // Not every provider can say how much of an order it filled. An empty
+                // fill would tell the strategy, and the exits, that nothing happened.
+                Ok(provider_order)
+                    if provider_order.status == OrderStatus::Filled
+                        && provider_order.filled_quantity.is_zero() =>
+                {
+                    changes_detected += 1;
+                    warn!(
+                        order_id = %order_id,
+                        "Order filled during disconnect, by an amount the provider did not give"
                     );
+                    let _ = self.state_manager.remove_order(&order_id);
+                    missed.extend(cached.map(|c| {
+                        self.unknown_order(&c, "filled, but the broker did not say how much")
+                    }));
+                }
+                Ok(provider_order) => {
+                    // Noted by the lookup, so it is not in the copy from before it.
+                    let replaced = self
+                        .state_manager
+                        .get_order(&order_id)
+                        .is_some_and(|c| c.replaced);
+                    let changes = Self::missed_changes(cached.as_ref(), &provider_order);
+                    if changes.is_empty() {
+                        continue;
+                    }
+                    changes_detected += changes.len();
+                    let parent_order_id = provider_order
+                        .parent_order_id
+                        .clone()
+                        .or_else(|| self.parent_order_id_for(&order_id, provider_order.status));
 
-                    if let Some(event_type) = event {
-                        changes_detected += 1;
+                    for (event_type, order) in changes {
                         info!(
                             order_id = %order_id,
-                            cached_status = ?cached_status,
+                            cached_status = ?cached.as_ref().map(|c| c.status),
                             provider_status = ?provider_order.status,
                             event = ?event_type,
                             "Detected order change during disconnect"
                         );
-                        self.update_state_for_order_event(event_type, &provider_order);
+                        self.update_state_for_order_event(event_type, &order);
 
                         if Self::is_fill_event(event_type) {
                             let _applying = self.fill_lock.lock().await;
                             let change = self
-                                .route_fill_to_exit_handler(&provider_order, adapter.as_ref())
+                                .route_fill_to_exit_handler(&order, adapter.as_ref())
                                 .await;
                             if let Some(change) = change {
                                 // The sync below replaces the positions, so none is announced.
-                                let _ = self.synthesize_position(&provider_order, &change);
+                                let _ = self.synthesize_position(&order, &change);
                                 closed.extend(change.closed_side().map(|side| (change, side)));
                             }
                         }
-                        self.release_exits_of_ended_order(event_type, &provider_order)
-                            .await;
+                        self.release_exits_of_ended_order(event_type, &order).await;
 
-                        self.broadcast_order_event(event_type, &provider_order, None);
                         self.order_events_processed.fetch_add(1, Ordering::Relaxed);
+                        // Its replacement is still working. A strategy told of a
+                        // cancellation could place the order a second time.
+                        if replaced && event_type.ends_order() {
+                            continue;
+                        }
+                        missed.push(self.missed_order_event(
+                            event_type,
+                            order,
+                            parent_order_id.clone(),
+                        ));
                     }
                 }
                 Err(GatewayError::OrderNotFound { .. }) => {
@@ -1392,6 +1487,14 @@ impl EventRouter {
                         "Order not found at provider during reconciliation — removing from cache"
                     );
                     let _ = self.state_manager.remove_order(&order_id);
+                    // Not a cancellation: some brokers drop an order from their list when
+                    // it fills, and a strategy told otherwise could place it again.
+                    missed.extend(cached.map(|c| {
+                        self.unknown_order(
+                            &c,
+                            "is no longer at the broker, and how it ended is unknown",
+                        )
+                    }));
                 }
                 Err(e) => {
                     errors += 1;
@@ -1400,6 +1503,7 @@ impl EventRouter {
                         error = %e,
                         "Failed to query order during reconciliation"
                     );
+                    missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 }
             }
         }
@@ -1423,7 +1527,7 @@ impl EventRouter {
                     platform = ?self.platform,
                     "Failed to fetch open orders during reconciliation — skipping Connected broadcast"
                 );
-                return;
+                return false;
             }
         };
 
@@ -1436,7 +1540,7 @@ impl EventRouter {
                     platform = ?self.platform,
                     "Failed to fetch positions during reconciliation — skipping Connected broadcast"
                 );
-                return;
+                return false;
             }
         };
 
@@ -1475,7 +1579,6 @@ impl EventRouter {
         let cleared = self.exit_handler.clear_failed_entries();
         debug!(cleared, "Cleared failed exit entries after rebroadcast");
 
-        // Broadcast Connected AFTER all reconciliation events and successful sync.
         info!(
             platform = ?self.platform,
             orders_checked = order_count,
@@ -1483,7 +1586,84 @@ impl EventRouter {
             errors,
             "Post-reconnect reconciliation complete"
         );
-        self.handle_connection_event(ConnectionEventType::Connected, None);
+        true
+    }
+
+    /// The message for an order event that the provider's stream never brought.
+    fn missed_order_event(
+        &self,
+        event: OrderEventType,
+        mut order: Order,
+        parent_order_id: Option<String>,
+    ) -> WsMessage {
+        self.reported_orders.insert(
+            order.id.clone(),
+            ReportedOrder {
+                filled: order.filled_quantity,
+                ended: event.ends_order(),
+            },
+        );
+        order.correlation_id = self
+            .strategies
+            .get()
+            .and_then(|strategies| strategies.correlation.for_event(event, &order.id));
+        order.parent_order_id.clone_from(&parent_order_id);
+        WsMessage::Order {
+            event,
+            order,
+            parent_order_id,
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// The message for an order that the gateway cannot tell the fate of.
+    fn unknown_order(&self, order: &CachedOrder, what: &str) -> WsMessage {
+        // Kept: the new stream may still bring the event that settles it.
+        let correlation_id = self
+            .strategies
+            .get()
+            .and_then(|strategies| strategies.correlation.get(&order.order_id));
+        WsMessage::error_with_details(
+            WsErrorCode::InternalError,
+            format!(
+                "Order {} {what} — check orders and positions",
+                order.order_id
+            ),
+            serde_json::json!({
+                "order_id": order.order_id,
+                "symbol": order.symbol,
+                "correlation_id": correlation_id,
+                "parent_order_id": self.parent_order_id_for(&order.order_id, order.status),
+                "last_known_filled_quantity": order.filled_quantity,
+            }),
+        )
+    }
+
+    /// Send strategies a message that the provider's stream never brought.
+    async fn send_missed(&self, message: WsMessage) {
+        if !self.config.broadcast_enabled {
+            return;
+        }
+        let _ = self.broadcaster.send(message.clone());
+        if let Some(strategies) = self.strategies.get()
+            && strategies.filter.matches(&message, self.platform)
+        {
+            strategies.connections.broadcast(message).await;
+        }
+    }
+
+    /// Whether the last reconciliation already told strategies of this event.
+    ///
+    /// The new stream is open before the orders are looked up, so a change in between
+    /// is found by the lookup and then arrives on the stream as well.
+    pub(crate) fn is_already_reported(&self, event: OrderEventType, order: &Order) -> bool {
+        self.reported_orders.get(&order.id).is_some_and(|reported| {
+            if event == OrderEventType::OrderPartiallyFilled {
+                order.filled_quantity <= reported.filled
+            } else {
+                event.ends_order() && reported.ended
+            }
+        })
     }
 
     /// Re-broadcast `PositionUnprotected` errors for failed exit entries.
@@ -1555,34 +1735,35 @@ impl EventRouter {
         }
     }
 
-    /// Detect what event type represents the status change between cached and provider state.
+    /// What happened to an order since it was cached, oldest first.
     ///
-    /// Returns `None` if no meaningful change is detected.
-    fn detect_status_change(
-        cached_status: Option<OrderStatus>,
-        cached_filled_qty: Decimal,
-        provider_order: &Order,
-    ) -> Option<OrderEventType> {
-        let provider_status = provider_order.status;
+    /// An order can fill in part and then end, or wait to be cancelled. The fill comes
+    /// first, because its exits must be placed whatever happened next.
+    fn missed_changes(cached: Option<&CachedOrder>, order: &Order) -> Vec<(OrderEventType, Order)> {
+        let mut changes = Vec::new();
 
-        match provider_status {
-            OrderStatus::Filled if cached_status != Some(OrderStatus::Filled) => {
-                Some(OrderEventType::OrderFilled)
+        let filled_before = cached.map_or(Decimal::ZERO, |c| c.filled_quantity);
+        if order.filled_quantity > filled_before && order.status != OrderStatus::Filled {
+            let mut filled = order.clone();
+            if order.status.is_terminal() {
+                filled.status = OrderStatus::PartiallyFilled;
             }
-            OrderStatus::Cancelled if cached_status != Some(OrderStatus::Cancelled) => {
-                Some(OrderEventType::OrderCancelled)
-            }
-            OrderStatus::Rejected if cached_status != Some(OrderStatus::Rejected) => {
-                Some(OrderEventType::OrderRejected)
-            }
-            OrderStatus::Expired if cached_status != Some(OrderStatus::Expired) => {
-                Some(OrderEventType::OrderExpired)
-            }
-            OrderStatus::PartiallyFilled if provider_order.filled_quantity > cached_filled_qty => {
-                Some(OrderEventType::OrderPartiallyFilled)
-            }
-            _ => None,
+            changes.push((OrderEventType::OrderPartiallyFilled, filled));
         }
+
+        let ending = match order.status {
+            OrderStatus::Filled => Some(OrderEventType::OrderFilled),
+            OrderStatus::Cancelled => Some(OrderEventType::OrderCancelled),
+            OrderStatus::Rejected => Some(OrderEventType::OrderRejected),
+            OrderStatus::Expired => Some(OrderEventType::OrderExpired),
+            _ => None,
+        };
+        if let Some(event) = ending
+            && cached.is_none_or(|c| c.status != order.status)
+        {
+            changes.push((event, order.clone()));
+        }
+        changes
     }
 
     /// Sync State Manager from provider data.

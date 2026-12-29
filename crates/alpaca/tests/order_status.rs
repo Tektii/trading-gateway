@@ -14,7 +14,7 @@ use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::limit_close::{cancel_orphans, new_client_order_id};
 use tektii_gateway_core::models::{OrderQueryParams, OrderStatus};
-use tektii_gateway_core::websocket::messages::OrderEventType;
+use tektii_gateway_core::websocket::messages::{OrderEventType, WsMessage};
 use tektii_gateway_test_support::models::{test_order, test_order_request};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 use wiremock::matchers::{method, path};
@@ -134,6 +134,54 @@ async fn a_reconnect_keeps_the_waiting_exits_of_an_entry_that_can_still_fill() {
             waiting,
             "{alpaca_status}"
         );
+    }
+}
+
+/// The replacement is still working, so a strategy told that the order was cancelled
+/// could place it a second time. What the order filled before that still counts.
+#[tokio::test]
+async fn a_reconnect_does_not_report_a_replaced_order_as_cancelled() {
+    use OrderEventType::{OrderCancelled, OrderPartiallyFilled};
+    for (alpaca_status, filled, expected) in [
+        ("replaced", "0", vec![]),
+        ("replaced", "4", vec![OrderPartiallyFilled]),
+        ("canceled", "4", vec![OrderPartiallyFilled, OrderCancelled]),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let order = alpaca_order_json(&json!({
+            "id": ORDER_ID,
+            "status": alpaca_status,
+            "filled_qty": filled,
+        }));
+        let by_id = format!("/v2/orders/{ORDER_ID}");
+        mount_json(&server, "GET", &by_id, 200, order).await;
+        mount_json(&server, "GET", "/v2/orders", 200, json!([])).await;
+        mount_json(&server, "GET", "/v2/positions", 200, json!([])).await;
+        let adapter = Arc::new(test_adapter(&base_url));
+        let router = adapter.event_router();
+        let as_trait = Arc::clone(&adapter) as Arc<dyn TradingAdapter>;
+        assert!(router.set_adapter(as_trait).is_ok());
+        let mut order = test_order();
+        order.id = ORDER_ID.to_string();
+        // Alpaca's stream reports the replace before the disconnect.
+        for (event, status) in [
+            (OrderEventType::OrderCreated, OrderStatus::Open),
+            (OrderEventType::OrderModified, OrderStatus::Pending),
+        ] {
+            order.status = status;
+            router.handle_order_event(event, &order, None).await;
+        }
+        let mut messages = router.broadcaster().subscribe();
+
+        router.reconcile_after_reconnect().await;
+
+        let mut events = Vec::new();
+        while let Ok(message) = messages.try_recv() {
+            if let WsMessage::Order { event, .. } = message {
+                events.push(event);
+            }
+        }
+        assert_eq!(events, expected, "{alpaca_status}, filled {filled}");
     }
 }
 

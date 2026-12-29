@@ -6,6 +6,8 @@
 
 use dashmap::DashMap;
 
+use crate::websocket::messages::OrderEventType;
+
 /// Maps provider order IDs to gateway-assigned correlation IDs.
 #[derive(Debug, Default)]
 pub struct CorrelationStore {
@@ -32,6 +34,17 @@ impl CorrelationStore {
     #[must_use]
     pub fn get(&self, order_id: &str) -> Option<String> {
         self.mappings.get(order_id).map(|v| v.value().clone())
+    }
+
+    /// The correlation ID to send with an order event. One that ends the order is the
+    /// last to need it, so the mapping is then removed.
+    #[must_use]
+    pub fn for_event(&self, event: OrderEventType, order_id: &str) -> Option<String> {
+        if event.ends_order() {
+            self.remove(order_id)
+        } else {
+            self.get(order_id)
+        }
     }
 
     /// Remove the correlation mapping for an order (e.g., on terminal state).

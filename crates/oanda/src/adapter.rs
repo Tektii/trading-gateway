@@ -612,6 +612,56 @@ impl OandaAdapter {
         Ok(result?.order)
     }
 
+    /// Add to a filled order what the transaction that filled it says.
+    ///
+    /// The order is left with nothing filled if OANDA does not answer.
+    async fn add_fill(&self, order: &mut Order, transaction_id: &str) {
+        #[derive(Deserialize)]
+        struct SingleTransactionResponse {
+            transaction: OandaTransaction,
+        }
+
+        let url = self.account_url(&format!("/transactions/{transaction_id}"));
+        let fill = match self.get_json::<SingleTransactionResponse>(&url).await {
+            Ok(response) => response.transaction,
+            Err(error) => {
+                self.record_if_outage(&error).await;
+                warn!(
+                    order_id = %order.id,
+                    transaction_id,
+                    error = %error,
+                    "Could not read the fill of an order"
+                );
+                return;
+            }
+        };
+        let Some((side, filled)) = fill
+            .units
+            .as_deref()
+            .and_then(|units| Self::from_oanda_units(units).ok())
+        else {
+            warn!(order_id = %order.id, transaction_id, "Fill of an order has no units");
+            return;
+        };
+
+        // An exit leg names neither its instrument nor its units, only its trade.
+        if let Some(instrument) = fill.instrument {
+            order.symbol = instrument;
+        }
+        order.side = side;
+        order.quantity = order.quantity.max(filled);
+        order.filled_quantity = filled;
+        order.remaining_quantity = order.quantity - filled;
+        order.average_fill_price = parse_price(fill.price.as_deref());
+        order.position_id = Self::fill_position_id(
+            &order.symbol,
+            side,
+            fill.trade_opened.as_ref(),
+            &fill.trades_closed,
+            fill.trade_reduced.as_ref(),
+        );
+    }
+
     /// Translate an order as OANDA sends it to a gateway `Order`.
     fn translate_raw_order(raw: &serde_json::Value) -> GatewayResult<Order> {
         let order = OandaOrder::deserialize(raw)
@@ -1651,7 +1701,17 @@ impl TradingAdapter for OandaAdapter {
     async fn get_order(&self, order_id: &str) -> GatewayResult<Order> {
         self.check_circuit_breaker().await?;
 
-        Self::translate_raw_order(&self.get_raw_order(order_id).await?)
+        let raw = self.get_raw_order(order_id).await?;
+        let mut order = Self::translate_raw_order(&raw)?;
+        if raw["replacedByOrderID"].is_string() {
+            self.state_manager.mark_replaced(&order.id);
+        }
+        if order.status == OrderStatus::Filled
+            && let Some(transaction_id) = raw["fillingTransactionID"].as_str()
+        {
+            self.add_fill(&mut order, transaction_id).await;
+        }
+        Ok(order)
     }
 
     #[instrument(skip(self, params), name = "oanda_get_orders")]

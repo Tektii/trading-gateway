@@ -17,7 +17,7 @@ use tektii_gateway_core::models::TradingPlatform;
 use tektii_gateway_core::subscription::filter::SubscriptionFilter;
 use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
 use tektii_gateway_core::websocket::error::WebSocketError;
-use tektii_gateway_core::websocket::messages::{ConnectionEventType, WsMessage};
+use tektii_gateway_core::websocket::messages::{ConnectionEventType, OrderEventType, WsMessage};
 use tektii_gateway_core::websocket::provider::{ProviderEvent, ProviderStream};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
 use tektii_gateway_test_support::mock_provider::MockWebSocketProvider;
@@ -551,10 +551,17 @@ async fn reconnect_triggers_reconciliation() {
 
     drop(tx);
 
-    // Reconciliation events go through the broadcast channel, not the strategy WS.
-    // But BrokerReconnected after reconciliation confirms reconciliation ran.
     let (event, _, _) = recv_connection_event(&mut rx).await;
     assert_eq!(event, ConnectionEventType::BrokerDisconnected);
+
+    let (missed, _) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timeout")
+        .expect("closed");
+    assert!(
+        matches!(&missed, WsMessage::Order { event: OrderEventType::OrderFilled, order, .. } if order.id == "order-1"),
+        "expected the missed fill, got {missed:?}"
+    );
 
     let (event, _, _) = recv_connection_event(&mut rx).await;
     assert_eq!(event, ConnectionEventType::BrokerReconnected);
