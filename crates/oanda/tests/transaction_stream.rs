@@ -20,6 +20,7 @@ use helpers::{oanda_account_json, oanda_ioc_cancel_json, oanda_market_fill_json,
 use rust_decimal_macros::dec;
 use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
+use tektii_gateway_core::correlation::CorrelationStore;
 use tektii_gateway_core::models::{
     Order, OrderRequest, OrderStatus, OrderType, TimeInForce, TradingPlatform,
 };
@@ -1014,4 +1015,13 @@ async fn a_replaced_order_is_reported_as_modified() {
         .await;
     let tracked = router.state_manager().get_order("6369");
     assert!(tracked.is_none(), "{tracked:?}");
+
+    // No more events come for the old order, so this one takes its correlation ID with it.
+    let correlation = CorrelationStore::new();
+    correlation.store("6369", "corr-abc");
+    for order in [&original, old] {
+        let sent = correlation.for_event(OrderEventType::OrderModified, order);
+        assert_eq!(sent.as_deref(), Some("corr-abc"));
+    }
+    assert_eq!(correlation.get("6369"), None);
 }

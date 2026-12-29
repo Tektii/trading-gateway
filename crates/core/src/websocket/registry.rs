@@ -858,7 +858,7 @@ impl ProviderRegistry {
 
                                 let event = match event {
                                     WsMessage::Order { event: evt, mut order, parent_order_id, timestamp } => {
-                                        order.correlation_id = correlation_store.for_event(evt, &order.id);
+                                        order.correlation_id = correlation_store.for_event(evt, &order);
 
                                         // Providers that report the link themselves win; otherwise
                                         // expose the exits this gateway synthesized and tracks.

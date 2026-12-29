@@ -530,7 +530,7 @@ All messages are JSON with `"type"` as the discriminator field.
 
 Order event types: `ORDER_CREATED`, `ORDER_MODIFIED`, `ORDER_CANCELLED`, `ORDER_REJECTED`, `ORDER_FILLED`, `ORDER_PARTIALLY_FILLED`, `ORDER_EXPIRED`, `BRACKET_ORDER_CREATED`, `BRACKET_ORDER_MODIFIED`.
 
-Alpaca and OANDA modify an order by replacing it with a new one, which has its own ID. The old order then gets `ORDER_MODIFIED`, not `ORDER_CANCELLED`, because the new one is still working. OANDA then sends only the IDs of the old order, so ignore the other fields of that event, such as `symbol` and `quantity`.
+On Alpaca and OANDA, a modify replaces the order with a new one, which has its own ID. The old order then gets `ORDER_MODIFIED`, not `ORDER_CANCELLED`, because the new one is still working. OANDA sends only the IDs of the old order, so ignore the other fields of that event, such as `symbol` and `quantity`. It has no symbol, so a strategy whose `SUBSCRIPTIONS` name OANDA instruments instead of `*` does not get it. With the Tektii provider, a modify cancels the order and places a new one, so the old order does get `ORDER_CANCELLED`.
 
 ```json
 {"type": "position", "event": "POSITION_OPENED", "position": {...}, "timestamp": "..."}
