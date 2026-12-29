@@ -22,6 +22,7 @@ use tektii_gateway_core::correlation::CorrelationStore;
 use tektii_gateway_core::models::TradingPlatform;
 use tektii_gateway_core::subscription::filter::SubscriptionFilter;
 use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
+use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{ConnectionEventType, WsMessage};
 use tektii_gateway_core::websocket::provider::{Credentials, ProviderConfig, WebSocketProvider};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
@@ -76,7 +77,13 @@ impl AlpacaServer {
     async fn accept_orders(&self) -> Socket {
         let mut orders = self.accept().await;
         assert_eq!(recv_json(&mut orders).await["action"], "authenticate");
+        send_binary_json(&mut orders, &authorization("authorized")).await;
         assert_eq!(recv_json(&mut orders).await["action"], "listen");
+        send_binary_json(
+            &mut orders,
+            &json!({"stream": "listening", "data": {"streams": ["trade_updates"]}}),
+        )
+        .await;
         orders
     }
 
@@ -104,7 +111,11 @@ impl AlpacaServer {
 }
 
 async fn recv_json(socket: &mut Socket) -> Value {
-    let message = socket.next().await.expect("socket open").expect("message");
+    let message = timeout(TIMEOUT, socket.next())
+        .await
+        .expect("the gateway sent nothing")
+        .expect("socket open")
+        .expect("message");
     serde_json::from_str(message.to_text().expect("text")).expect("json")
 }
 
@@ -115,11 +126,33 @@ async fn send_json(socket: &mut Socket, value: &Value) {
         .expect("send");
 }
 
+/// Alpaca's order socket sends its JSON in binary frames.
+async fn send_binary_json(socket: &mut Socket, value: &Value) {
+    socket
+        .send(Message::binary(value.to_string()))
+        .await
+        .expect("send");
+}
+
+fn authorization(status: &str) -> Value {
+    json!({"stream": "authorization", "data": {"status": status, "action": "authenticate"}})
+}
+
+/// The gateway let go of its end of this socket.
+async fn assert_closed(socket: &mut Socket) {
+    let ended = timeout(TIMEOUT, socket.next())
+        .await
+        .expect("the market data socket was left open");
+    assert!(!matches!(ended, Some(Ok(_))), "unexpected {ended:?}");
+}
+
 fn config() -> ProviderConfig {
     ProviderConfig {
         platform: PLATFORM,
         symbols: vec!["AAPL".to_string()],
-        event_types: vec!["quote".to_string(), "order_update".to_string()],
+        event_types: ["quote", "candle_1m", "order_update"]
+            .map(String::from)
+            .to_vec(),
         credentials: Some(Credentials::new("key", "secret")),
         tektii_params: None,
     }
@@ -262,20 +295,21 @@ async fn a_lost_market_data_stream_is_reconnected() {
     gateway.assert_live(&mut reconnected).await;
 }
 
-/// Alpaca limits how many market data sockets an account may hold, so the healthy
-/// one must be let go rather than left open beside its replacement.
+/// Many Alpaca plans allow one market data socket, so the healthy one must be gone
+/// by the time a reconnect starts, or its replacement may be refused.
 #[tokio::test]
-async fn the_surviving_stream_is_dropped_on_reconnect() {
+async fn the_surviving_stream_is_dropped_before_a_reconnect() {
     let server = AlpacaServer::start().await;
-    let (_gateway, mut streams) = Gateway::connect(&server).await;
+    let provider = server.provider();
+    let (stream, mut streams) = tokio::join!(provider.connect(config()), server.accept_both());
 
     drop(streams.orders);
-    let _reconnected = accept_reconnect(&server).await;
 
-    let ended = timeout(TIMEOUT, streams.market.next())
+    let mut stream = stream.expect("connect");
+    timeout(TIMEOUT, async { while stream.recv().await.is_some() {} })
         .await
-        .expect("the old market data socket was left open");
-    assert!(!matches!(ended, Some(Ok(_))), "unexpected {ended:?}");
+        .expect("the event stream never ended");
+    assert_closed(&mut streams.market).await;
 }
 
 /// The gateway subscribes to a symbol while running to track a trailing stop, and
@@ -284,22 +318,47 @@ async fn the_surviving_stream_is_dropped_on_reconnect() {
 async fn a_symbol_added_while_running_is_subscribed_again() {
     let server = AlpacaServer::start().await;
     let (gateway, mut streams) = Gateway::connect(&server).await;
-    assert_eq!(streams.subscription["quotes"], json!(["AAPL"]));
+    let configured = streams.subscription.clone();
 
     gateway
         .registry
         .ensure_quote_subscription("MSFT")
         .await
         .expect("subscribe");
-    assert_eq!(
-        recv_json(&mut streams.market).await["quotes"],
-        json!(["MSFT"])
-    );
+    let added = recv_json(&mut streams.market).await;
+    assert_eq!(added, json!({"action": "subscribe", "quotes": ["MSFT"]}));
 
     drop(streams.orders);
 
-    let reconnected = accept_reconnect(&server).await;
-    assert_eq!(reconnected.subscription["quotes"], json!(["AAPL", "MSFT"]));
+    let mut reconnected = accept_reconnect(&server).await;
+    assert_eq!(reconnected.subscription, configured);
+    assert_eq!(
+        recv_json(&mut reconnected.market).await,
+        added,
+        "only what was asked for: more could pass the plan's symbol limit"
+    );
+}
+
+#[tokio::test]
+async fn a_symbol_added_while_disconnected_is_subscribed_on_reconnect() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
+    drop(streams);
+    let mut stream = stream.expect("connect");
+    while stream.recv().await.is_some() {}
+
+    let subscribed = provider
+        .subscribe(vec!["MSFT".to_string()], vec!["quote".to_string()])
+        .await;
+    assert!(subscribed.is_err(), "there is no socket to subscribe on");
+
+    let (result, mut streams) = tokio::join!(provider.reconnect(), server.accept_both());
+    let _stream = result.expect("reconnect");
+    assert_eq!(
+        recv_json(&mut streams.market).await,
+        json!({"action": "subscribe", "quotes": ["MSFT"]})
+    );
 }
 
 /// A provider whose first `connect` fails is never retried, so it reports success
@@ -331,11 +390,55 @@ async fn a_reconnect_without_the_order_stream_fails() {
     let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
     drop((stream, streams));
 
-    let (result, _market) = tokio::join!(provider.reconnect(), async {
+    let (result, (mut market, _)) = tokio::join!(provider.reconnect(), async {
         let market = server.accept_market().await;
         server.refuse_orders().await;
         market
     });
 
     assert!(result.is_err(), "reconnected with no order stream");
+    assert_closed(&mut market).await;
+}
+
+/// A socket that opens and drops before Alpaca accepts the login is a failed
+/// attempt. Counted as a success, it would restart the backoff every time and the
+/// gateway would never give up.
+#[tokio::test]
+async fn a_reconnect_fails_when_the_order_stream_drops_before_login() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
+    drop((stream, streams));
+
+    let (result, _market) = tokio::join!(provider.reconnect(), async {
+        let market = server.accept_market().await;
+        drop(server.accept().await);
+        market
+    });
+
+    assert!(
+        result.is_err(),
+        "reconnected before the order stream was up"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_order_stream_login_is_permanent() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
+    drop((stream, streams));
+
+    let (result, _sockets) = tokio::join!(provider.reconnect(), async {
+        let market = server.accept_market().await;
+        let mut orders = server.accept().await;
+        recv_json(&mut orders).await;
+        send_binary_json(&mut orders, &authorization("unauthorized")).await;
+        (market, orders)
+    });
+
+    assert!(
+        matches!(result, Err(WebSocketError::PermanentAuthError(_))),
+        "retrying cannot fix rejected credentials"
+    );
 }
