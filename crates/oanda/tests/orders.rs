@@ -1676,3 +1676,109 @@ async fn moving_a_plain_order_leaves_position_fill_to_oanda() {
     let body = modified_order_body(&server).await;
     assert!(body["order"].get("positionFill").is_none());
 }
+
+/// An entry order holding every kind of exit OANDA can attach when it fills,
+/// with settings the gateway itself never sends.
+fn entry_with_exits() -> serde_json::Value {
+    oanda_order_json(&json!({
+        "id": "100",
+        "clientExtensions": {"id": "entry-1", "tag": "strategy-9", "comment": "breakout"},
+        "tradeClientExtensions": {"id": "trade-1"},
+        "stopLossOnFill": {
+            "price": "1.05000",
+            "timeInForce": "GTD",
+            "gtdTime": "2027-01-29T00:00:00.000000000Z",
+            "clientExtensions": {"id": "entry-1-sl"}
+        },
+        "takeProfitOnFill": {
+            "price": "1.20000",
+            "timeInForce": "GTC",
+            "clientExtensions": {"id": "entry-1-tp"}
+        },
+        "guaranteedStopLossOnFill": {"price": "1.04000", "timeInForce": "GTC"},
+        "trailingStopLossOnFill": {
+            "distance": "0.00500",
+            "timeInForce": "GTC",
+            "clientExtensions": {"id": "entry-1-trail"}
+        }
+    }))
+}
+
+#[tokio::test]
+async fn repricing_an_entry_keeps_its_exits_and_client_order_id() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let entry = entry_with_exits();
+    mount_modify_exchange(&server, entry.clone()).await;
+
+    adapter
+        .modify_order("100", &move_trigger_to(dec!(1.11000)))
+        .await
+        .unwrap();
+
+    let order = &modified_order_body(&server).await["order"];
+    assert_eq!(order["price"], "1.11000");
+    for field in [
+        "stopLossOnFill",
+        "takeProfitOnFill",
+        "guaranteedStopLossOnFill",
+        "trailingStopLossOnFill",
+        "clientExtensions",
+        "tradeClientExtensions",
+    ] {
+        assert_eq!(order[field], entry[field], "{field}");
+    }
+}
+
+#[tokio::test]
+async fn new_exit_prices_in_a_modify_replace_only_the_prices() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let entry = entry_with_exits();
+    mount_modify_exchange(&server, entry.clone()).await;
+
+    let request = ModifyOrderRequest {
+        stop_loss: Some(dec!(1.06)),
+        take_profit: Some(dec!(1.25)),
+        ..ModifyOrderRequest::default()
+    };
+    adapter.modify_order("100", &request).await.unwrap();
+
+    let order = &modified_order_body(&server).await["order"];
+    let mut stop_loss = entry["stopLossOnFill"].clone();
+    stop_loss["price"] = json!("1.06");
+    let mut take_profit = entry["takeProfitOnFill"].clone();
+    take_profit["price"] = json!("1.25");
+    assert_eq!(order["stopLossOnFill"], stop_loss);
+    assert_eq!(order["takeProfitOnFill"], take_profit);
+    assert_eq!(
+        order["trailingStopLossOnFill"],
+        entry["trailingStopLossOnFill"]
+    );
+}
+
+/// An exit first named in a modify is the same exit that a submit would attach.
+#[tokio::test]
+async fn a_modify_can_add_an_exit_the_entry_did_not_have() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let entry = oanda_order_json(&json!({"id": "100", "clientExtensions": {"id": "entry-1"}}));
+    mount_modify_exchange(&server, entry).await;
+
+    let request = ModifyOrderRequest {
+        stop_loss: Some(dec!(1.06)),
+        ..ModifyOrderRequest::default()
+    };
+    adapter.modify_order("100", &request).await.unwrap();
+
+    let order = &modified_order_body(&server).await["order"];
+    assert_eq!(
+        order["stopLossOnFill"],
+        json!({
+            "price": "1.06",
+            "timeInForce": "GTC",
+            "clientExtensions": {"id": "entry-1-sl"}
+        })
+    );
+    assert!(order.get("takeProfitOnFill").is_none());
+}
