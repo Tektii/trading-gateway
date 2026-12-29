@@ -11,7 +11,10 @@ use tracing::{error, info, warn};
 
 use super::coverage::calculate_active_coverage;
 use super::handler::ExitHandler;
-use super::types::{ActualOrder, ActualOrderStatus, ExitEntry, ExitEntryStatus, ExitLegType};
+use super::types::{
+    ActualOrder, ActualOrderStatus, CancellationReason, ExitEntry, ExitEntryStatus, ExitLegType,
+    PlacementResult,
+};
 use crate::adapter::TradingAdapter;
 use crate::error::GatewayError;
 use crate::models::{ExitLegPlacement, ModifyOrderRequest};
@@ -137,6 +140,82 @@ impl ExitHandler {
             order_ids,
             trigger_price: new_trigger_price,
         })
+    }
+
+    /// See [`ExitHandling::trim_exits`](super::ExitHandling::trim_exits).
+    pub(super) async fn trim_exits_internal(
+        &self,
+        primary_order_id: &str,
+        position_id: &str,
+        closed_qty: Decimal,
+        position_qty: Decimal,
+        adapter: &dyn TradingAdapter,
+    ) -> Vec<PlacementResult> {
+        let _fill_guard = self.fill_processing_lock.lock().await;
+        let mut lost = Vec::new();
+        for placeholder_id in self.get_placeholders_for_primary(primary_order_id) {
+            let Some(entry) = self
+                .get_entry(&placeholder_id)
+                .filter(|entry| entry.position_id.as_deref() == Some(position_id))
+            else {
+                continue;
+            };
+            // Not worked out from what all exits of the position cover: another order may
+            // have none, or have lost a lot that is still to be handled.
+            let orders = entry.status.actual_orders();
+            let covered = calculate_active_coverage(orders, entry.order_type);
+            let mut surplus = closed_qty.max(covered - position_qty);
+            for order in orders {
+                if surplus <= Decimal::ZERO {
+                    break;
+                }
+                let quantity = order.remaining_qty();
+                let keep = (quantity - surplus).max(Decimal::ZERO);
+                surplus -= quantity - keep;
+                let trimmed = if quantity.is_zero() {
+                    continue;
+                } else if keep.is_zero() {
+                    self.cancel_surplus(&placeholder_id, order, adapter).await
+                } else {
+                    let price = entry.trigger_price;
+                    self.cancel_and_replace(&placeholder_id, &entry, order, keep, price, adapter)
+                        .await
+                        .map(|_| ())
+                };
+                match trimmed {
+                    Ok(()) => {}
+                    Err(ReplaceExitLegError::StillProtected(e)) => error!(
+                        placeholder_id,
+                        order_id = %order.order_id,
+                        error = %e,
+                        "Exit order may still cover a part of the position that closed"
+                    ),
+                    Err(ReplaceExitLegError::Unprotected { source, .. }) => {
+                        lost.push(PlacementResult::failed(
+                            placeholder_id.clone(),
+                            entry.order_type,
+                            source.to_string(),
+                            0,
+                        ));
+                    }
+                }
+            }
+            self.finish_if_all_cancelled(&placeholder_id);
+        }
+        lost
+    }
+
+    /// Mark a placed exit as cancelled once it has no order left, so it is forgotten.
+    fn finish_if_all_cancelled(&self, placeholder_id: &str) {
+        if let Some(mut entry) = self.pending_by_placeholder.get_mut(placeholder_id)
+            && let ExitEntryStatus::Placed { actual_orders } = &entry.status
+            && actual_orders.iter().all(ActualOrder::is_terminal)
+        {
+            entry.set_status(ExitEntryStatus::Cancelled {
+                cancelled_at: chrono::Utc::now(),
+                reason: CancellationReason::PositionClosed,
+            });
+        }
     }
 
     /// Move one resting order, returning the order id now holding it.

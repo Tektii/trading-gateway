@@ -112,6 +112,17 @@ impl ExitHandling for MockExitHandler {
         vec![]
     }
 
+    async fn trim_exits(
+        &self,
+        _primary_order_id: &str,
+        _position_id: &str,
+        _closed_qty: Decimal,
+        _position_qty: Decimal,
+        _adapter: &dyn TradingAdapter,
+    ) -> Vec<PlacementResult> {
+        Vec::new()
+    }
+
     async fn is_circuit_breaker_open(&self) -> bool {
         self.circuit_breaker_open.load(Ordering::Relaxed)
     }
