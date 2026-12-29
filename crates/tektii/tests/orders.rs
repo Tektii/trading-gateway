@@ -667,6 +667,49 @@ async fn modify_order_happy_path() {
     assert_eq!(result.order.limit_price, Some(dec!(160)));
 }
 
+/// The replacement is live, so the caller must learn its id: its exits wait on it.
+#[tokio::test]
+async fn modify_order_succeeds_when_only_reading_the_replacement_back_fails() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+
+    let original =
+        json!({"order_type": "limit", "price": "150", "quantity": "10", "filled_quantity": "4"});
+    let get = "/api/v1/orders/order-abc-123";
+    mount_json(&server, "GET", get, 200, engine_order_json(&original)).await;
+    mount_empty(&server, "DELETE", get, 204).await;
+    let handle = engine_order_handle_json(&json!({"id": "new-order-456"}));
+    mount_json(&server, "POST", "/api/v1/orders", 200, handle).await;
+    mount_json(
+        &server,
+        "GET",
+        "/api/v1/orders/new-order-456",
+        500,
+        json!({"error": "internal server error"}),
+    )
+    .await;
+
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(160)),
+        quantity: Some(dec!(12)),
+        ..Default::default()
+    };
+    let result = adapter
+        .modify_order("order-abc-123", &request)
+        .await
+        .unwrap();
+
+    assert_eq!(result.previous_order_id.as_deref(), Some("order-abc-123"));
+    let order = result.order;
+    assert_eq!(order.id, "new-order-456");
+    assert_eq!(order.symbol, "AAPL");
+    assert_eq!(order.limit_price, Some(dec!(160)));
+    assert_eq!(order.quantity, dec!(12));
+    assert_eq!(order.filled_quantity, dec!(0));
+    assert_eq!(order.remaining_quantity, dec!(12));
+    assert_eq!(order.status, OrderStatus::Open);
+}
+
 #[tokio::test]
 async fn modify_order_preserves_ioc_time_in_force() {
     let (server, base_url) = start_mock_server().await;

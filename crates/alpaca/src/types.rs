@@ -51,6 +51,9 @@ pub struct AlpacaOrder {
     /// Leg orders for bracket/OTO orders (stop-loss, take-profit)
     #[serde(default)]
     pub legs: Option<Vec<AlpacaOrder>>,
+    /// Id of the order that took this one's place when it was modified
+    #[serde(default)]
+    pub replaced_by: Option<String>,
 }
 
 /// What Alpaca did with one position when asked to close them all

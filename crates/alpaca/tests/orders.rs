@@ -2,7 +2,7 @@ mod helpers;
 
 use helpers::{alpaca_order_json, test_adapter};
 use rust_decimal_macros::dec;
-use serde_json::json;
+use serde_json::{Value, json};
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
 use tektii_gateway_core::exit_management::{ExitEntryStatus, ExitHandler, ExitHandlerConfig};
@@ -11,7 +11,7 @@ use tektii_gateway_core::models::{
     TradingPlatform,
 };
 use tektii_gateway_test_support::models::test_order_request;
-use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use tektii_gateway_test_support::wiremock_helpers::{merge_json, mount_json, start_mock_server};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -810,6 +810,219 @@ async fn modify_order_not_found() {
         matches!(err, GatewayError::OrderNotFound { .. }),
         "Expected OrderNotFound, got: {err:?}"
     );
+}
+
+const MODIFIED_ID: &str = "55555555-5555-5555-5555-555555555555";
+const REPLACEMENT_ID: &str = "66666666-6666-6666-6666-666666666666";
+
+/// Answer the modify with `response`, and the lookup of the replacement with `replacement`.
+async fn mount_modify(server: &MockServer, response: ResponseTemplate, replacement: Value) {
+    Mock::given(method("PATCH"))
+        .and(path(format!("/v2/orders/{MODIFIED_ID}")))
+        .respond_with(response)
+        .expect(1)
+        .mount(server)
+        .await;
+    mount_json(
+        server,
+        "GET",
+        &format!("/v2/orders/{REPLACEMENT_ID}"),
+        200,
+        replacement,
+    )
+    .await;
+}
+
+/// Answer the next `times` lookups of the modified order with `response`.
+async fn mount_original(server: &MockServer, times: u64, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/orders/{MODIFIED_ID}")))
+        .respond_with(response)
+        .up_to_n_times(times)
+        .mount(server)
+        .await;
+}
+
+fn original_json(overrides: &Value) -> ResponseTemplate {
+    let mut order = alpaca_order_json(&json!({
+        "id": MODIFIED_ID, "type": "limit", "limit_price": "150.00"
+    }));
+    merge_json(&mut order, overrides);
+    ResponseTemplate::new(200).set_body_json(order)
+}
+
+fn replaced_json() -> ResponseTemplate {
+    original_json(&json!({ "status": "replaced", "replaced_by": REPLACEMENT_ID }))
+}
+
+/// The order that a modify to `reprice()` leads to.
+fn replacement_json(overrides: &Value) -> Value {
+    let mut order = alpaca_order_json(&json!({
+        "id": REPLACEMENT_ID, "type": "limit", "limit_price": "160.00"
+    }));
+    merge_json(&mut order, overrides);
+    order
+}
+
+fn reprice() -> ModifyOrderRequest {
+    ModifyOrderRequest {
+        limit_price: Some(dec!(160)),
+        ..Default::default()
+    }
+}
+
+/// Alpaca applied the modify, but its response was lost or cannot be read.
+#[tokio::test]
+async fn modify_that_fails_after_alpaca_applied_it_returns_the_replacement() {
+    for response in [
+        ResponseTemplate::new(504),
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_string("{\"id\": \"6666"),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        mount_modify(&server, response, replacement_json(&json!({}))).await;
+        mount_original(&server, u64::MAX, replaced_json()).await;
+
+        let result = adapter.modify_order(MODIFIED_ID, &reprice()).await.unwrap();
+
+        assert_eq!(result.order.id, REPLACEMENT_ID);
+        assert_eq!(result.order.limit_price, Some(dec!(160)));
+        assert_eq!(result.previous_order_id.as_deref(), Some(MODIFIED_ID));
+    }
+}
+
+#[tokio::test]
+async fn modify_applied_only_after_the_first_lookup_returns_the_replacement() {
+    for early in [
+        original_json(&json!({})),
+        original_json(&json!({ "status": "pending_replace" })),
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(429),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        let replacement = replacement_json(&json!({}));
+        mount_modify(&server, ResponseTemplate::new(504), replacement).await;
+        mount_original(&server, 1, early).await;
+        mount_original(&server, u64::MAX, replaced_json()).await;
+
+        let result = adapter.modify_order(MODIFIED_ID, &reprice()).await.unwrap();
+
+        assert_eq!(result.order.id, REPLACEMENT_ID);
+    }
+}
+
+#[tokio::test]
+async fn modify_that_alpaca_did_not_apply_reports_its_own_failure() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let down = ResponseTemplate::new(503).set_body_json(json!({ "message": "down" }));
+    mount_modify(&server, down, json!({})).await;
+    mount_original(&server, u64::MAX, original_json(&json!({}))).await;
+
+    let err = adapter
+        .modify_order(MODIFIED_ID, &reprice())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, GatewayError::ProviderUnavailable { message } if message == "down"),
+        "got: {err:?}"
+    );
+}
+
+/// The caller must not take it that the original is still in place.
+#[tokio::test]
+async fn modify_that_cannot_be_looked_up_says_it_may_have_gone_through() {
+    for original in [
+        ResponseTemplate::new(429),
+        original_json(&json!({ "status": "pending_replace" })),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        mount_modify(&server, ResponseTemplate::new(503), json!({})).await;
+        mount_original(&server, u64::MAX, original).await;
+
+        let err = adapter
+            .modify_order(MODIFIED_ID, &reprice())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, GatewayError::ProviderError { message, .. }
+                if message.contains("may have been modified")),
+            "got: {err:?}"
+        );
+    }
+}
+
+/// An earlier modify replaced the order, so this one had no effect.
+#[tokio::test]
+async fn an_earlier_replacement_is_not_taken_for_the_result_of_this_modify() {
+    for other_terms in [
+        json!({ "limit_price": "155.00" }),
+        json!({ "limit_price": null }),
+        json!({ "qty": "9" }),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        let earlier = replacement_json(&other_terms);
+        mount_modify(&server, ResponseTemplate::new(504), earlier).await;
+        mount_original(&server, u64::MAX, replaced_json()).await;
+
+        let mut request = reprice();
+        request.quantity = Some(dec!(10));
+        let err = adapter
+            .modify_order(MODIFIED_ID, &request)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, GatewayError::OrderNotModifiable { reason, .. }
+                if reason.contains(REPLACEMENT_ID)),
+            "got: {err:?}"
+        );
+    }
+}
+
+/// The original filled first, or still rests: either way it keeps its exits.
+#[tokio::test]
+async fn modify_whose_replacement_was_rejected_fails() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let rejected = replacement_json(&json!({ "status": "rejected" }));
+    mount_modify(&server, ResponseTemplate::new(504), rejected).await;
+    mount_original(&server, u64::MAX, replaced_json()).await;
+
+    let err = adapter
+        .modify_order(MODIFIED_ID, &reprice())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, GatewayError::OrderRejected { .. }),
+        "got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn modify_that_alpaca_refuses_is_not_looked_up() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let refused = ResponseTemplate::new(422).set_body_json(json!({ "message": "no" }));
+    mount_modify(&server, refused, json!({})).await;
+
+    let err = adapter
+        .modify_order(MODIFIED_ID, &reprice())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, GatewayError::OrderRejected { .. }),
+        "got: {err:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
