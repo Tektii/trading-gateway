@@ -84,6 +84,13 @@ impl OrderEventType {
         )
     }
 
+    /// Whether this is the last event of the order's ID: it ended, or OANDA replaced it
+    /// with another. OANDA then names only the order, so the event has no symbol.
+    #[must_use]
+    pub fn retires_order_id(self, order: &Order) -> bool {
+        self.ends_order() || (self == Self::OrderModified && order.symbol.is_empty())
+    }
+
     /// Stable snake_case label for Prometheus metrics.
     #[must_use]
     pub const fn metric_label(&self) -> &'static str {

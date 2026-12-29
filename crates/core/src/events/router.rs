@@ -827,6 +827,10 @@ impl EventRouter {
     /// Update State Manager based on order event type.
     fn update_state_for_order_event(&self, event: OrderEventType, order: &Order) {
         match event {
+            // Storing a replaced order would put blanks over what is known of it.
+            OrderEventType::OrderModified if event.retires_order_id(order) => {
+                let _ = self.state_manager.remove_order(&order.id);
+            }
             OrderEventType::OrderCreated
             | OrderEventType::OrderModified
             | OrderEventType::BracketOrderCreated
@@ -1883,7 +1887,7 @@ impl EventRouter {
         order.correlation_id = self
             .strategies
             .get()
-            .and_then(|strategies| strategies.correlation.for_event(event, &order.id));
+            .and_then(|strategies| strategies.correlation.for_event(event, &order));
         order.parent_order_id.clone_from(&parent_order_id);
         WsMessage::Order {
             event,

@@ -1683,7 +1683,10 @@ pub(crate) fn parse_transaction_time(time: Option<&str>) -> DateTime<Utc> {
         .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc))
 }
 
-/// ORDER_CANCEL -> Cancelled order event.
+/// ORDER_CANCEL -> Cancelled order event, or Modified if another order replaced it.
+///
+/// The replacement is still working, so a strategy told of a cancellation could place
+/// the order a second time.
 fn transaction_cancel_to_messages(
     tx: &OandaTransactionStreamLine,
     _platform: TradingPlatform,
@@ -1699,6 +1702,12 @@ fn transaction_cancel_to_messages(
         .as_deref()
         .or(tx.id.as_deref())
         .unwrap_or("unknown");
+
+    let (event, status) = if tx.replaced_by_order_id.is_some() {
+        (OrderEventType::OrderModified, OrderStatus::Pending)
+    } else {
+        (OrderEventType::OrderCancelled, OrderStatus::Cancelled)
+    };
 
     let order = Order {
         id: order_id.to_string(),
@@ -1716,7 +1725,7 @@ fn transaction_cancel_to_messages(
         trailing_distance: None,
         trailing_type: None,
         average_fill_price: None,
-        status: OrderStatus::Cancelled,
+        status,
         reject_reason: None,
         position_id: None,
         parent_order_id: None,
@@ -1732,7 +1741,7 @@ fn transaction_cancel_to_messages(
     };
 
     vec![WsMessage::Order {
-        event: OrderEventType::OrderCancelled,
+        event,
         order,
         parent_order_id: None,
         timestamp: Utc::now(),
@@ -1891,6 +1900,7 @@ mod tests {
             time: None,
             order_id: None,
             client_order_id: None,
+            replaced_by_order_id: None,
             reason: None,
             reject_reason: None,
             commission: None,
