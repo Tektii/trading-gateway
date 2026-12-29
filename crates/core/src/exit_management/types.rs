@@ -751,7 +751,8 @@ pub enum PlacementOutcome {
         /// Number of retry attempts made.
         retry_count: u32,
     },
-    /// Entry was already processed (double-fill prevention).
+    /// Nothing to place: the fill was already processed (double-fill prevention), or
+    /// the exit's live orders already cover it.
     AlreadyProcessed,
     /// No order was sent to the broker for this fill.
     Deferred {
@@ -906,8 +907,8 @@ pub enum PlaceOrderError {
         message: String,
         /// The quantity we tried to place.
         requested_quantity: Decimal,
-        /// The quantity actually available in the position.
-        available_quantity: Decimal,
+        /// The quantity actually available in the position, if the provider said.
+        available_quantity: Option<Decimal>,
     },
 }
 
