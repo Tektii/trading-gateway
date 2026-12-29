@@ -817,3 +817,50 @@ async fn an_oco_order_that_fills_after_the_other_filled_in_the_gap_is_a_double_e
         .await;
     assert_eq!(double_exits(&mut rx), [["stop", "target"]]);
 }
+
+/// A strategy can name every pair the same. The fill of one that is over must not count
+/// against the next.
+#[tokio::test]
+async fn an_oco_group_id_can_be_used_again_once_its_pair_is_over() {
+    for in_gap in [true, false] {
+        let filled = pair_order("stop", OrderStatus::Filled);
+        // After the cancel the broker no longer lists the other order as open.
+        let (router, mut rx, adapter) = setup_pair(
+            MockTradingAdapter::new(PLATFORM)
+                .with_order(filled.clone())
+                .with_order(pair_order("target", OrderStatus::Open))
+                .with_empty_order_listing_first(),
+        )
+        .await;
+        if in_gap {
+            router.reconcile_after_reconnect().await;
+        } else {
+            router
+                .handle_order_event(OrderEventType::OrderFilled, &filled, None)
+                .await;
+        }
+        let cancelled = pair_order("target", OrderStatus::Cancelled);
+        router
+            .handle_order_event(OrderEventType::OrderCancelled, &cancelled, None)
+            .await;
+
+        for id in ["stop-2", "target-2"] {
+            router.state_manager().add_to_oco_group(id, "pair");
+            let open = pair_order(id, OrderStatus::Open);
+            router
+                .handle_order_event(OrderEventType::OrderCreated, &open, None)
+                .await;
+        }
+        let filled = pair_order("stop-2", OrderStatus::Filled);
+        router
+            .handle_order_event(OrderEventType::OrderFilled, &filled, None)
+            .await;
+
+        assert_eq!(double_exits(&mut rx), [[""; 2]; 0], "in gap: {in_gap}");
+        assert_eq!(
+            adapter.cancelled_orders(),
+            ["target", "target-2"],
+            "in gap: {in_gap}"
+        );
+    }
+}

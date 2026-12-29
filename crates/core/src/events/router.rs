@@ -850,6 +850,7 @@ impl EventRouter {
             | OrderEventType::OrderExpired => {
                 // Remove from active orders (terminal state)
                 let _ = self.state_manager.remove_order(&order.id);
+                self.state_manager.settle_oco_group(&order.id);
             }
         }
     }

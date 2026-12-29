@@ -345,20 +345,23 @@ impl StateManager {
     pub fn remove_order(&self, order_id: &str) -> bool {
         self.retire_counted_fill(order_id);
 
-        if let Some((_, order)) = self.orders.remove(order_id) {
-            if let Some(ref group_id) = order.oco_group_id
-                && let Some(mut orders) = self.oco_groups.get_mut(group_id)
-            {
-                orders.remove(order_id);
-                if orders.is_empty() {
-                    drop(orders); // release lock before removing the group entry
-                    self.oco_groups.remove(group_id);
-                }
+        let removed = self.orders.remove(order_id).map(|(_, order)| order);
+        let was_cached = removed.is_some();
+
+        // A sync drops an order that the provider no longer lists, but not its group.
+        let group_id = removed
+            .and_then(|order| order.oco_group_id)
+            .or_else(|| self.submitted_oco_group_id(order_id));
+        if let Some(group_id) = group_id
+            && let Some(mut orders) = self.oco_groups.get_mut(&group_id)
+        {
+            orders.remove(order_id);
+            if orders.is_empty() {
+                drop(orders); // release lock before removing the group entry
+                self.oco_groups.remove(&group_id);
             }
-            true
-        } else {
-            false
         }
+        was_cached
     }
 
     #[must_use]
@@ -547,6 +550,18 @@ impl StateManager {
                 vacant.insert(new_record);
                 None
             }
+        }
+    }
+
+    /// Forget the fill of a group that has no order left, now that one ended unfilled.
+    ///
+    /// The strategy can use the group's ID again, and that fill is not one of the new
+    /// group.
+    pub fn settle_oco_group(&self, ended_order_id: &str) {
+        if let Some(group_id) = self.submitted_oco_group_id(ended_order_id)
+            && self.get_oco_siblings(&group_id, ended_order_id).is_empty()
+        {
+            self.clear_oco_fill(&group_id);
         }
     }
 
