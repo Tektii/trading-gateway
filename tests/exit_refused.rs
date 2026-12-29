@@ -224,6 +224,60 @@ async fn exit_covers_what_the_fee_left_of_a_fill_in_parts() {
     );
 }
 
+/// An order can finish at the broker while the exit for its first part is being placed.
+/// The coins are then all covered before its last fill is handled, and what that fill
+/// still asks for is the fee.
+#[tokio::test]
+async fn exits_that_already_cover_everything_are_not_reported_when_the_last_part_is_refused() {
+    let mut f = Fixture::new(
+        MockTradingAdapter::new(PLATFORM)
+            .with_submit_order_response(accepted("sl-1"))
+            .with_submit_order_response(refused(
+                "insufficient balance for BTC (requested: 0.998, available: 0.995)",
+            ))
+            .with_submit_order_response(accepted("sl-2"))
+            .with_submit_order_response(refused(
+                "insufficient balance for BTC (requested: 0.005, available: 0)",
+            )),
+    );
+
+    f.fill_parent(OrderEventType::OrderPartiallyFilled, dec!(1))
+        .await;
+    f.fill_parent(OrderEventType::OrderPartiallyFilled, dec!(1.998))
+        .await;
+    f.fill_parent(OrderEventType::OrderFilled, dec!(2)).await;
+    f.position_after_fill(dec!(2)).await;
+    f.router.reconcile_after_reconnect().await;
+
+    assert!(f.alerts().is_empty());
+    let status = f.exits.get_status(SL_ID);
+    assert!(
+        matches!(status, Some(ExitEntryStatus::Placed { .. })),
+        "{status:?}"
+    );
+    assert_eq!(
+        f.placed(),
+        [
+            ("sl-1".to_string(), dec!(1)),
+            ("sl-2".to_string(), dec!(0.995)),
+        ]
+    );
+}
+
+/// With both exits, the stop reserves every coin and the take-profit is refused with
+/// none available. It has no order live, so the strategy must still hear.
+#[tokio::test]
+async fn an_exit_with_no_order_live_is_reported_when_nothing_is_available() {
+    let mut f = Fixture::new(refusing(
+        "insufficient balance for BTC (requested: 2, available: 0)",
+    ));
+
+    f.fill_parent(OrderEventType::OrderFilled, dec!(2)).await;
+
+    assert_eq!(f.alerts().len(), 1);
+    assert!(f.placed().is_empty());
+}
+
 /// Closing the position settles the exit: a reconnect must not then report the
 /// closed position as unprotected. While the position is open it must.
 #[tokio::test]

@@ -35,7 +35,8 @@ const MAX_UNMATCHED_FILLS: usize = 256;
 /// bought. More than that is missing for another reason, and the strategy must hear.
 const MAX_FEE_SHARE: Decimal = Decimal::from_parts(5, 0, 0, false, 3);
 
-/// Parse available quantity from an insufficient balance error message.
+/// Parse available quantity from an insufficient balance error message. `None` if the
+/// message does not state one, which is not the same as stating zero.
 ///
 /// Alpaca format: "insufficient balance for X (requested: Y, available: Z)"
 fn parse_available_quantity(error_msg: &str) -> Option<Decimal> {
@@ -44,7 +45,6 @@ fn parse_available_quantity(error_msg: &str) -> Option<Decimal> {
         .nth(1)
         .and_then(|s| s.split(')').next())
         .and_then(|s| s.trim().parse::<Decimal>().ok())
-        .filter(|qty| *qty > Decimal::ZERO)
 }
 
 /// Classify an error for circuit breaker behavior.
@@ -643,26 +643,45 @@ impl ExitHandler {
 
         if let Err((
             PlaceOrderError::InsufficientBalance {
-                requested_quantity,
-                available_quantity,
+                requested_quantity: requested,
+                available_quantity: Some(available),
                 ..
             },
             _,
         )) = &placement_result
-            && *available_quantity > Decimal::ZERO
-            && available_quantity < requested_quantity
-            && *requested_quantity - *available_quantity <= filled_qty * MAX_FEE_SHARE
+            && available < requested
+            && *requested - *available <= filled_qty * MAX_FEE_SHARE
         {
-            info!(
-                placeholder_id,
-                requested = %requested_quantity,
-                available = %available_quantity,
-                "Fee left less than was filled — placing the exit for what is available"
-            );
-            order_request.quantity = *available_quantity;
-            placement_result = self
-                .place_order_with_retry(&order_request, adapter, placeholder_id, &entry)
-                .await;
+            if *available > Decimal::ZERO {
+                info!(
+                    placeholder_id,
+                    %requested,
+                    %available,
+                    "Fee left less than was filled — placing the exit for what is available"
+                );
+                order_request.quantity = *available;
+                placement_result = self
+                    .place_order_with_retry(&order_request, adapter, placeholder_id, &entry)
+                    .await;
+            } else if entry
+                .status
+                .actual_orders()
+                .iter()
+                .any(ActualOrder::is_active)
+            {
+                info!(
+                    placeholder_id,
+                    %requested,
+                    "Only the fee is left to cover — the exit's live orders cover the rest"
+                );
+                if !is_partial_fill {
+                    self.update_entry_to_placed(placeholder_id, None);
+                }
+                return PlacementResult::already_processed(
+                    placeholder_id.to_string(),
+                    entry.order_type,
+                );
+            }
         }
 
         match placement_result {
@@ -723,7 +742,7 @@ impl ExitHandler {
         if let Some((filled_qty, total_qty)) = partial_fill {
             self.update_entry_partial_fill(placeholder_id, new_order, filled_qty, total_qty);
         } else {
-            self.update_entry_to_placed(placeholder_id, new_order);
+            self.update_entry_to_placed(placeholder_id, Some(new_order));
         }
 
         PlacementResult::success(placeholder_id.to_string(), entry.order_type, placed_order)
@@ -932,7 +951,7 @@ impl ExitHandler {
             || error_str_lower.contains("balance")
             || error_str_lower.contains("not enough")
         {
-            let available_quantity = parse_available_quantity(&error_str).unwrap_or(Decimal::ZERO);
+            let available_quantity = parse_available_quantity(&error_str);
 
             return Some((
                 PlaceOrderError::InsufficientBalance {
@@ -1095,8 +1114,9 @@ impl ExitHandler {
         }
     }
 
-    /// Update entry state to Placed (full fill complete).
-    pub(super) fn update_entry_to_placed(&self, placeholder_id: &str, new_order: ActualOrder) {
+    /// Update entry state to Placed (full fill complete). `new_order` is `None` when the
+    /// orders already live cover the last fill.
+    fn update_entry_to_placed(&self, placeholder_id: &str, new_order: Option<ActualOrder>) {
         if let Some(mut entry) = self.pending_by_placeholder.get_mut(placeholder_id) {
             let entry = entry.value_mut();
 
@@ -1104,7 +1124,7 @@ impl ExitHandler {
                 ExitEntryStatus::PartiallyTriggered { actual_orders, .. } => actual_orders.clone(),
                 _ => smallvec![],
             };
-            all_orders.push(new_order);
+            all_orders.extend(new_order);
 
             entry.status = ExitEntryStatus::Placed {
                 actual_orders: all_orders,
