@@ -335,34 +335,63 @@ async fn missed_events_follow_the_subscriptions() {
     }
 }
 
-/// The broker does not say how the order ended, so neither can the gateway.
+/// The gateway does not guess what happened to the order. If the broker's stream then
+/// tells, the strategy gets that event as it would any other.
 #[tokio::test]
-async fn an_order_the_broker_no_longer_has_is_reported_as_unknown() {
-    let mut f = Fixture::new(MockTradingAdapter::new(PLATFORM), &[]).await;
-    f.track(ENTRY).await;
-
-    let received = f.reconnect().await;
-
-    let [
-        WsMessage::Error {
-            code: WsErrorCode::InternalError,
-            details: Some(details),
-            ..
-        },
-    ] = received.as_slice()
-    else {
-        panic!("expected one error, got {received:?}");
+async fn an_order_whose_fate_is_unknown_is_reported_as_unknown() {
+    let broker = || MockTradingAdapter::new(PLATFORM);
+    let unavailable = GatewayError::ProviderUnavailable {
+        message: "connection reset".to_string(),
     };
-    assert_eq!(
-        *details,
-        serde_json::json!({
-            "order_id": ENTRY,
-            "symbol": SYMBOL,
-            "correlation_id": format!("correlation-{ENTRY}"),
-            "parent_order_id": null,
-            "last_known_filled_quantity": "0",
-        })
-    );
+    for (case, broker) in [
+        ("gone", broker()),
+        ("lookup failed", broker().with_get_order_error(unavailable)),
+        (
+            "filled by an unknown amount",
+            broker().with_order(order(ENTRY, OrderStatus::Filled, dec!(0))),
+        ),
+    ] {
+        let mut f = Fixture::new(broker, &[]).await;
+        f.track(ENTRY).await;
+
+        let received = f.reconnect().await;
+
+        let [
+            WsMessage::Error {
+                code: WsErrorCode::InternalError,
+                details: Some(details),
+                ..
+            },
+        ] = received.as_slice()
+        else {
+            panic!("{case}: expected one error, got {received:?}");
+        };
+        assert_eq!(
+            *details,
+            serde_json::json!({
+                "order_id": ENTRY,
+                "symbol": SYMBOL,
+                "correlation_id": format!("correlation-{ENTRY}"),
+                "parent_order_id": null,
+                "last_known_filled_quantity": "0",
+            }),
+            "{case}"
+        );
+
+        let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+        let received = f
+            .after_reconnect(vec![(OrderEventType::OrderFilled, filled)])
+            .await;
+        let [WsMessage::Order { order, .. }] = received.as_slice() else {
+            panic!("{case}: expected the fill, got {received:?}");
+        };
+        assert_eq!(order.filled_quantity, dec!(10), "{case}");
+        assert_eq!(
+            order.correlation_id,
+            Some(format!("correlation-{ENTRY}")),
+            "{case}"
+        );
+    }
 }
 
 /// The gateway gives up on the rest of its checks, but it did see the fill.

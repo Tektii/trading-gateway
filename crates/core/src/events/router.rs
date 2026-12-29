@@ -190,6 +190,8 @@ struct ReportedOrder {
     ended: bool,
 }
 
+const LOOKUP_FAILED: &str = "could not be looked up after the broker reconnected";
+
 /// What a fill did to a position. Sizes are negative when short.
 struct PositionChange {
     id: String,
@@ -1402,11 +1404,33 @@ impl EventRouter {
                     "Timed out querying order during reconciliation (5s)"
                 );
                 errors += 1;
+                missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 continue;
             };
 
             match query_result {
+                // Not every provider can say how much of an order it filled. An empty
+                // fill would tell the strategy, and the exits, that nothing happened.
+                Ok(provider_order)
+                    if provider_order.status == OrderStatus::Filled
+                        && provider_order.filled_quantity.is_zero() =>
+                {
+                    changes_detected += 1;
+                    warn!(
+                        order_id = %order_id,
+                        "Order filled during disconnect, by an amount the provider did not give"
+                    );
+                    let _ = self.state_manager.remove_order(&order_id);
+                    missed.extend(cached.map(|c| {
+                        self.unknown_order(&c, "filled, but the broker did not say how much")
+                    }));
+                }
                 Ok(provider_order) => {
+                    // Noted by the lookup, so it is not in the copy from before it.
+                    let replaced = self
+                        .state_manager
+                        .get_order(&order_id)
+                        .is_some_and(|c| c.replaced);
                     let changes = Self::missed_changes(cached.as_ref(), &provider_order);
                     if changes.is_empty() {
                         continue;
@@ -1440,12 +1464,17 @@ impl EventRouter {
                         }
                         self.release_exits_of_ended_order(event_type, &order).await;
 
+                        self.order_events_processed.fetch_add(1, Ordering::Relaxed);
+                        // Its replacement is still working. A strategy told of a
+                        // cancellation could place the order a second time.
+                        if replaced && event_type.ends_order() {
+                            continue;
+                        }
                         missed.push(self.missed_order_event(
                             event_type,
                             order,
                             parent_order_id.clone(),
                         ));
-                        self.order_events_processed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(GatewayError::OrderNotFound { .. }) => {
@@ -1455,7 +1484,14 @@ impl EventRouter {
                         "Order not found at provider during reconciliation — removing from cache"
                     );
                     let _ = self.state_manager.remove_order(&order_id);
-                    missed.extend(cached.map(|cached| self.unknown_ending(&cached)));
+                    // Not a cancellation: some brokers drop an order from their list when
+                    // it fills, and a strategy told otherwise could place it again.
+                    missed.extend(cached.map(|c| {
+                        self.unknown_order(
+                            &c,
+                            "is no longer at the broker, and how it ended is unknown",
+                        )
+                    }));
                 }
                 Err(e) => {
                     errors += 1;
@@ -1464,6 +1500,7 @@ impl EventRouter {
                         error = %e,
                         "Failed to query order during reconciliation"
                     );
+                    missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 }
             }
         }
@@ -1576,19 +1613,17 @@ impl EventRouter {
         }
     }
 
-    /// The message for an order that ended without a trace.
-    ///
-    /// Not a cancellation: some brokers drop an order from their list when it fills,
-    /// and a strategy told that it was cancelled could place it again.
-    fn unknown_ending(&self, order: &CachedOrder) -> WsMessage {
+    /// The message for an order that the gateway cannot tell the fate of.
+    fn unknown_order(&self, order: &CachedOrder, what: &str) -> WsMessage {
+        // Kept: the new stream may still bring the event that settles it.
         let correlation_id = self
             .strategies
             .get()
-            .and_then(|strategies| strategies.correlation.remove(&order.order_id));
+            .and_then(|strategies| strategies.correlation.get(&order.order_id));
         WsMessage::error_with_details(
             WsErrorCode::InternalError,
             format!(
-                "Order {} is no longer at the broker and how it ended is unknown — check orders and positions",
+                "Order {} {what} — check orders and positions",
                 order.order_id
             ),
             serde_json::json!({

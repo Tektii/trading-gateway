@@ -920,6 +920,9 @@ impl TradingAdapter for AlpacaAdapter {
         }
 
         let alpaca_order = result?;
+        if alpaca_order.status == "replaced" {
+            self.state_manager.mark_replaced(&alpaca_order.id);
+        }
 
         let mut order = self.translate_alpaca_order(alpaca_order)?;
 

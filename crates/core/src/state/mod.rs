@@ -51,6 +51,8 @@ pub struct CachedOrder {
     pub status: OrderStatus,
     pub position_id: Option<String>,
     pub oco_group_id: Option<String>,
+    /// Another order took its place when it was modified.
+    pub replaced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +265,7 @@ impl StateManager {
             status: order.status,
             position_id: order.position_id.clone(),
             oco_group_id: order.oco_group_id.clone(),
+            replaced: false,
         };
 
         // Atomic insert-and-return-old eliminates the TOCTOU race with a get-then-insert.
@@ -285,6 +288,15 @@ impl StateManager {
                 .entry(group_id.clone())
                 .or_default()
                 .insert(order.id.clone());
+        }
+    }
+
+    /// Note that the provider reports a tracked order as replaced by another.
+    ///
+    /// Its status then reads as cancelled, although what was ordered is still working.
+    pub fn mark_replaced(&self, order_id: &str) {
+        if let Some(mut entry) = self.orders.get_mut(order_id) {
+            entry.replaced = true;
         }
     }
 
