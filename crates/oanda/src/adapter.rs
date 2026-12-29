@@ -45,10 +45,10 @@ use crate::streaming::{ACCOUNT_FETCH_TIMEOUT, AccountFetcher, parse_transaction_
 
 use tektii_gateway_core::adapter::{ProviderCapabilities, TradingAdapter};
 use tektii_gateway_core::models::{
-    Account, Bar, BarParams, CancelOrderResult, Capabilities, ClosePositionRequest,
-    ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order, OrderHandle, OrderQueryParams,
-    OrderRequest, OrderStatus, Position, PositionSide, Quote, Side, Timeframe, Trade,
-    TradeQueryParams, TradingPlatform, join_order_lists,
+    Account, Bar, BarParams, CancelAllResult, CancelOrderResult, Capabilities,
+    ClosePositionRequest, ConnectionStatus, ModifyOrderRequest, ModifyOrderResult, Order,
+    OrderHandle, OrderQueryParams, OrderRequest, OrderStatus, Position, PositionSide, Quote, Side,
+    Timeframe, Trade, TradeQueryParams, TradingPlatform, join_order_lists,
 };
 
 /// Base URL for Oanda practice (demo) accounts.
@@ -561,7 +561,9 @@ impl OandaAdapter {
         match oanda_type {
             "MARKET" => Ok(tektii_gateway_core::models::OrderType::Market),
             "LIMIT" | "TAKE_PROFIT" => Ok(tektii_gateway_core::models::OrderType::Limit),
-            "STOP" | "STOP_LOSS" => Ok(tektii_gateway_core::models::OrderType::Stop),
+            "STOP" | "STOP_LOSS" | "GUARANTEED_STOP_LOSS" => {
+                Ok(tektii_gateway_core::models::OrderType::Stop)
+            }
             "MARKET_IF_TOUCHED" => Ok(tektii_gateway_core::models::OrderType::StopLimit),
             "TRAILING_STOP_LOSS" => Ok(tektii_gateway_core::models::OrderType::TrailingStop),
             other => Err(GatewayError::InvalidValue {
@@ -665,9 +667,12 @@ impl OandaAdapter {
 
     /// Translate an order as OANDA sends it to a gateway `Order`.
     fn translate_raw_order(raw: &serde_json::Value) -> GatewayResult<Order> {
-        let order = OandaOrder::deserialize(raw)
-            .map_err(|e| GatewayError::internal(format!("Failed to parse Oanda response: {e}")))?;
-        Self::translate_oanda_order(order)
+        Self::translate_oanda_order(Self::parse_raw_order(raw)?)
+    }
+
+    fn parse_raw_order(raw: &serde_json::Value) -> GatewayResult<OandaOrder> {
+        OandaOrder::deserialize(raw)
+            .map_err(|e| GatewayError::internal(format!("Failed to parse Oanda response: {e}")))
     }
 
     /// Convert gateway `TimeInForce` to Oanda string.
@@ -777,7 +782,7 @@ impl OandaAdapter {
             stop_loss: oanda_order
                 .stop_loss_on_fill
                 .as_ref()
-                .and_then(|sl| Decimal::from_str(&sl.price).ok()),
+                .and_then(|sl| parse_price(sl.price.as_deref())),
             take_profit: oanda_order
                 .take_profit_on_fill
                 .as_ref()
@@ -1211,18 +1216,12 @@ impl OandaAdapter {
         self.unresolved_limit_closes().iter().find(repeats).cloned()
     }
 
-    /// List the orders in one state, or in every state for `ALL`.
-    async fn list_orders(
+    /// The orders in one state, or in every state for `ALL`, as OANDA sends them.
+    async fn list_raw_orders(
         &self,
         params: &OrderQueryParams,
         state: &str,
-    ) -> GatewayResult<Vec<Order>> {
-        if params.oco_group_id.is_some() {
-            return Err(GatewayError::InvalidRequest {
-                message: "Oanda orders have no OCO group to filter by".to_string(),
-                field: Some("oco_group_id".to_string()),
-            });
-        }
+    ) -> GatewayResult<Vec<serde_json::Value>> {
         self.check_circuit_breaker().await?;
 
         // Oanda lists 50 unless asked for more.
@@ -1238,42 +1237,63 @@ impl OandaAdapter {
             self.record_if_outage(error).await;
         }
 
-        let listed = result?.orders;
-        // Read only for a side filter, as it costs a request.
-        let exit_sides = match params.side {
-            Some(_) => self.sides_of_attached_exits(&listed).await?,
-            None => HashMap::new(),
-        };
-        // The largest page holds orders the caller never asked about. One the gateway
-        // cannot translate must not fail the list.
-        let largest_page = params.limit.is_some_and(|limit| limit > MAX_LISTED);
+        Ok(result?.orders)
+    }
 
-        let mut orders = Vec::with_capacity(listed.len());
-        for order in listed {
-            let id = order.id.clone();
-            match Self::translate_oanda_order(order) {
-                Ok(mut order) => {
-                    order.side = exit_sides.get(&id).copied().unwrap_or(order.side);
+    /// List the orders in one state, or in every state for `ALL`.
+    ///
+    /// One the gateway cannot read must not hide the rest, so it is left out.
+    async fn list_orders(
+        &self,
+        params: &OrderQueryParams,
+        state: &str,
+    ) -> GatewayResult<Vec<Order>> {
+        if params.oco_group_id.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: "Oanda orders have no OCO group to filter by".to_string(),
+                field: Some("oco_group_id".to_string()),
+            });
+        }
+
+        let mut orders = Vec::new();
+        let mut attached_exits = Vec::new();
+        for raw in self.list_raw_orders(params, state).await? {
+            let read = Self::parse_raw_order(&raw).and_then(|sent| {
+                let attached = sent.units.is_none().then(|| sent.clone());
+                Ok((Self::translate_oanda_order(sent)?, attached))
+            });
+            match read {
+                Ok((order, attached)) => {
                     orders.push(order);
+                    attached_exits.extend(attached);
                 }
-                Err(error) if largest_page => {
-                    warn!(order_id = %id, %error, "Failed to translate order, skipping");
+                Err(error) => {
+                    warn!(order_id = raw["id"].as_str(), %error, "Failed to read order, skipping");
                 }
-                Err(error) => return Err(error),
+            }
+        }
+
+        // Read only for a side filter, as it costs a request.
+        if params.side.is_some() {
+            let sides = self.sides_of_attached_exits(&attached_exits).await?;
+            for order in &mut orders {
+                order.side = sides.get(&order.id).copied().unwrap_or(order.side);
             }
         }
         Ok(orders)
     }
 
-    /// The side of each order that Oanda gives no units, by order id.
+    /// The side of each exit attached to a trade, by order id.
     ///
-    /// These are the exits attached to a trade: each closes the trade it names.
+    /// Oanda gives these no units: each closes the trade it names.
     async fn sides_of_attached_exits(
         &self,
-        orders: &[OandaOrder],
+        exits: &[OandaOrder],
     ) -> GatewayResult<HashMap<String, Side>> {
-        let exits = || orders.iter().filter(|order| order.units.is_none());
-        let mut trade_ids: Vec<&str> = exits().filter_map(|o| o.trade_id.as_deref()).collect();
+        let mut trade_ids: Vec<&str> = exits
+            .iter()
+            .filter_map(|exit| exit.trade_id.as_deref())
+            .collect();
         trade_ids.dedup();
         let trades = if trade_ids.is_empty() {
             Vec::new()
@@ -1304,13 +1324,13 @@ impl OandaAdapter {
             };
             Ok((exit.id.clone(), closing))
         };
-        exits().map(side).collect()
+        exits.iter().map(side).collect()
     }
 
     /// Look up a limit close by its client order id, in every state.
     ///
-    /// Only that order is translated: the listing can hold types the gateway
-    /// does not know, and one of those must not hide it.
+    /// Only that order is read: the listing can hold others that the gateway
+    /// cannot read, and one of those must not hide it.
     async fn find_limit_close(&self, order: &OrderRequest) -> GatewayResult<Option<Order>> {
         let url = self.account_url(&format!(
             "/orders?state=ALL&instrument={}&count={MAX_LISTED}",
@@ -1326,11 +1346,11 @@ impl OandaAdapter {
             .orders
             .into_iter()
             .find(|placed| {
-                let extensions = placed.client_extensions.as_ref();
-                extensions.and_then(|e| e.id.as_ref()) == order.client_order_id.as_ref()
+                placed["clientExtensions"]["id"].as_str() == order.client_order_id.as_deref()
             })
-            .map(Self::translate_oanda_order)
+            .map(|placed| Self::translate_raw_order(&placed))
             .transpose()
+            .map_err(|e| Self::name_order(e, order))
     }
 
     fn handle_for(order: Order) -> OrderHandle {
@@ -1587,7 +1607,7 @@ impl TradingAdapter for OandaAdapter {
             |leg| Self::leg_client_extensions(request.client_order_id.as_deref(), leg);
 
         let stop_loss_on_fill = request.stop_loss.map(|sl| OandaStopLossOnFill {
-            price: sl.to_string(),
+            price: Some(sl.to_string()),
             time_in_force: "GTC".to_string(),
             client_extensions: leg_client_extensions(ExitLegType::StopLoss),
         });
@@ -1986,6 +2006,39 @@ impl TradingAdapter for OandaAdapter {
         Ok(ModifyOrderResult {
             order,
             previous_order_id: Some(order_id.to_string()),
+        })
+    }
+
+    /// An order that cannot be read counts as failed. Left out, it would still be live
+    /// while the caller is told that everything was cancelled.
+    #[instrument(skip(self), name = "oanda_cancel_all_orders")]
+    async fn cancel_all_orders(&self, symbol: Option<&str>) -> GatewayResult<CancelAllResult> {
+        let params = OrderQueryParams {
+            symbol: symbol.map(String::from),
+            ..OrderQueryParams::default()
+        };
+
+        let mut cancelled_count = 0;
+        let mut failed_count = 0;
+        let mut failed_order_ids = Vec::new();
+        for raw in self.list_raw_orders(&params, "PENDING").await? {
+            let cancelled = match Self::translate_raw_order(&raw) {
+                Ok(order) => self.cancel_order(&order.id).await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = cancelled {
+                warn!(order_id = raw["id"].as_str(), %error, "Failed to cancel order");
+                failed_count += 1;
+                failed_order_ids.extend(raw["id"].as_str().map(String::from));
+            } else {
+                cancelled_count += 1;
+            }
+        }
+
+        Ok(CancelAllResult {
+            cancelled_count,
+            failed_count,
+            failed_order_ids: (!failed_order_ids.is_empty()).then_some(failed_order_ids),
         })
     }
 
@@ -2561,6 +2614,10 @@ mod tests {
         );
         assert_eq!(
             OandaAdapter::from_oanda_order_type("STOP_LOSS").unwrap(),
+            tektii_gateway_core::models::OrderType::Stop
+        );
+        assert_eq!(
+            OandaAdapter::from_oanda_order_type("GUARANTEED_STOP_LOSS").unwrap(),
             tektii_gateway_core::models::OrderType::Stop
         );
         assert_eq!(

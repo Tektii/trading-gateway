@@ -1784,6 +1784,30 @@ async fn a_modify_can_add_an_exit_the_entry_did_not_have() {
     assert!(order.get("takeProfitOnFill").is_none());
 }
 
+/// OANDA refuses a stop-loss that has both a price and a distance.
+#[tokio::test]
+async fn a_new_stop_loss_price_replaces_a_distance() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let entry = oanda_order_json(&json!({
+        "id": "100",
+        "stopLossOnFill": {"distance": "0.00500", "timeInForce": "GTC"}
+    }));
+    mount_modify_exchange(&server, entry).await;
+
+    let request = ModifyOrderRequest {
+        stop_loss: Some(dec!(1.06)),
+        ..ModifyOrderRequest::default()
+    };
+    adapter.modify_order("100", &request).await.unwrap();
+
+    let order = &modified_order_body(&server).await["order"];
+    assert_eq!(
+        order["stopLossOnFill"],
+        json!({"price": "1.06", "timeInForce": "GTC"})
+    );
+}
+
 /// A second stop beside a guaranteed one would leave that at its old price, and
 /// some OANDA accounts refuse the pair.
 #[tokio::test]

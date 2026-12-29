@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use helpers::{oanda_order_json, oanda_trade_json, oanda_trade_json_with_id, test_adapter};
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
+use tektii_gateway_core::adapter::TradingAdapter;
+use tektii_gateway_core::models::{OrderQueryParams, OrderType};
 use tektii_gateway_test_support::harness::{TestGateway, spawn_test_gateway_with_adapter};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 use wiremock::matchers::{path, query_param};
@@ -102,21 +105,93 @@ async fn oanda_is_asked_for_every_state_the_filters_can_match() {
     }
 }
 
-/// The page asked for is larger than the caller's limit, so it can hold orders of
-/// a type the gateway does not know that the caller never asked about.
-#[tokio::test]
-async fn an_order_of_an_unknown_type_does_not_fail_the_list() {
-    let (server, base_url) = start_mock_server().await;
-    let orders = json!({"orders": [
+/// Three orders the gateway can read, then two it cannot: one of a type it does not
+/// know, and one without the fields every order has.
+fn readable_and_unreadable_orders() -> Value {
+    let mut guaranteed_stop =
+        oanda_order_json(&json!({"id": "2", "type": "GUARANTEED_STOP_LOSS", "tradeID": "7"}));
+    let fields = guaranteed_stop.as_object_mut().unwrap();
+    fields.remove("instrument");
+    fields.remove("units");
+    let stop_by_distance = json!({"distance": "0.00500", "timeInForce": "GTC"});
+    json!({"orders": [
         oanda_order_json(&json!({"id": "1", "clientExtensions": {"id": "mine"}})),
-        oanda_order_json(&json!({"id": "2", "type": "FIXED_PRICE"})),
-    ]});
+        guaranteed_stop,
+        oanda_order_json(&json!({"id": "3", "stopLossOnFill": stop_by_distance})),
+        oanda_order_json(&json!({"id": "4", "type": "FIXED_PRICE"})),
+        {"id": "5"},
+    ]})
+}
+
+#[tokio::test]
+async fn an_order_that_cannot_be_read_does_not_fail_the_list() {
+    let (server, base_url) = start_mock_server().await;
+    let orders = readable_and_unreadable_orders();
     mount_json(&server, "GET", ORDERS, 200, orders).await;
+    let trades = json!({"trades": [oanda_trade_json_with_id("7", "EUR_USD", "-100")]});
+    mount_json(&server, "GET", TRADES, 200, trades).await;
     let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
 
-    for query in ["/orders?client_order_id=mine", "/orders/history?limit=1"] {
-        assert_eq!(ids(&gateway, query).await, ["1"], "{query}");
+    for (query, expected) in [
+        ("/orders", &["1", "2", "3"][..]),
+        ("/orders?side=BUY", &["1", "2", "3"]),
+        ("/orders?client_order_id=mine", &["1"]),
+        ("/orders/history", &["1", "2", "3"]),
+        ("/orders/history?limit=1", &["1"]),
+    ] {
+        assert_eq!(ids(&gateway, query).await, expected, "{query}");
     }
+}
+
+/// The gateway asks for its own lists with a limit of its choosing, or none.
+#[tokio::test]
+async fn an_order_that_cannot_be_read_is_skipped_whatever_the_limit() {
+    let (server, base_url) = start_mock_server().await;
+    let orders = readable_and_unreadable_orders();
+    mount_json(&server, "GET", ORDERS, 200, orders).await;
+    let adapter = test_adapter(&base_url);
+
+    for limit in [None, Some(500)] {
+        let params = OrderQueryParams {
+            limit,
+            ..OrderQueryParams::default()
+        };
+        let open = adapter.get_orders(&params).await.unwrap();
+        let history = adapter.get_order_history(&params).await.unwrap();
+        for orders in [open, history] {
+            let ids: Vec<&str> = orders.iter().map(|order| order.id.as_str()).collect();
+            assert_eq!(ids, ["1", "2", "3"], "{limit:?}");
+            assert_eq!(orders[1].order_type, OrderType::Stop);
+            assert_eq!(orders[1].stop_price, Some(dec!(1.1)));
+            assert_eq!(orders[2].stop_loss, None);
+        }
+    }
+}
+
+/// Leaving out an order that is still live would read as "all cancelled".
+#[tokio::test]
+async fn cancel_all_reports_an_order_that_cannot_be_read_as_failed() {
+    let (server, base_url) = start_mock_server().await;
+    let orders = readable_and_unreadable_orders();
+    mount_json(&server, "GET", ORDERS, 200, orders).await;
+    for (id, status) in [("1", 200), ("2", 200), ("3", 503)] {
+        let url = format!("{ORDERS}/{id}/cancel");
+        mount_json(&server, "PUT", &url, status, json!({})).await;
+    }
+
+    let result = test_adapter(&base_url)
+        .cancel_all_orders(Some("EUR_USD"))
+        .await
+        .unwrap();
+
+    assert_eq!(result.cancelled_count, 2);
+    assert_eq!(result.failed_count, 3);
+    let failed = result.failed_order_ids.unwrap();
+    assert_eq!(failed, ["3", "4", "5"]);
+    let requests = server.received_requests().await.unwrap();
+    let query: HashMap<_, _> = requests[0].url.query_pairs().into_owned().collect();
+    assert_eq!(query["state"], "PENDING");
+    assert_eq!(query["instrument"], "EUR_USD");
 }
 
 /// An exit attached to a trade names the trade and not its own side.

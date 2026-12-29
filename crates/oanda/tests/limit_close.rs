@@ -284,7 +284,8 @@ async fn a_waiting_limit_close_is_cancelled_once_the_trade_it_names_closes() {
     closed_trade["state"] = json!("CLOSED");
     let other_trade = oanda_position_json("EUR_USD", "10000", "0");
     for (verb, url, body) in [
-        ("GET", "orders", json!({"orders": [waiting]})),
+        // An order the gateway cannot read must not keep it from finding this one.
+        ("GET", "orders", json!({"orders": [{"id": "9"}, waiting]})),
         ("GET", "orders/1", json!({"order": waiting})),
         ("GET", "openPositions", json!({"positions": [other_trade]})),
         ("GET", "trades/222", json!({"trade": closed_trade})),
@@ -333,9 +334,10 @@ async fn close_with_unknown_outcome(listed: Option<(&str, i64)>) -> (MockServer,
         })
         .into_iter()
         // Order types the gateway cannot read must not hide the one it wants.
-        .chain(["GUARANTEED_STOP_LOSS", "FIXED_PRICE"].map(|unread| {
-            oanda_order_json(&json!({"id": unread, "type": unread, "state": "FILLED"}))
-        }))
+        .chain([
+            oanda_order_json(&json!({"id": "2", "type": "FIXED_PRICE", "state": "FILLED"})),
+            json!({"id": "3"}),
+        ])
         .collect();
     lists_every_order(&server, json!(listed), None).await;
     (server, adapter)
@@ -381,6 +383,17 @@ async fn retrying_a_limit_close_with_an_unknown_outcome_does_not_place_a_second(
         assert_eq!(handle.status, status);
         assert_eq!(orders_sent(&server).await.len(), 1);
     }
+}
+
+/// The earlier try is there, in a state the gateway does not know. Sending another
+/// could sell the same 4000 twice.
+#[tokio::test]
+async fn a_limit_close_whose_earlier_try_cannot_be_read_is_not_sent_again() {
+    let (server, adapter) = close_with_unknown_outcome(Some(("NEW_STATE", 1))).await;
+
+    close_4000(&adapter).await.unwrap_err();
+
+    assert_eq!(orders_sent(&server).await.len(), 1);
 }
 
 /// One that filled an hour ago is a different close at the same price. Answering
