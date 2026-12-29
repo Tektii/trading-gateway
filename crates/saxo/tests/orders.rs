@@ -106,6 +106,18 @@ async fn submit_stop_limit_order() {
     let handle = adapter.submit_order(&request).await.unwrap();
     assert_eq!(handle.id, "ORD-4");
     assert_eq!(handle.status, OrderStatus::Open);
+
+    let sent: serde_json::Value = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .find(|r| r.url.path() == "/trade/v2/orders")
+        .unwrap()
+        .body_json()
+        .unwrap();
+    assert_eq!(sent["OrderPrice"], json!(1.09), "the stop price triggers");
+    assert_eq!(sent["StopLimitPrice"], json!(1.085));
 }
 
 #[tokio::test]

@@ -206,7 +206,7 @@ pub struct SaxoOrderRequest {
     /// Limit/trigger price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_price: Option<f64>,
-    /// Stop price (for `StopLimit`).
+    /// The limit price of a `StopLimit` order, whose stop price is `order_price`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_limit_price: Option<f64>,
     /// Trailing stop distance.
