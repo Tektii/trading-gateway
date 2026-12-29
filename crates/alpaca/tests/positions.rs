@@ -429,7 +429,7 @@ async fn repricing_a_limit_close_keeps_it_marked_as_one() {
     let replacement = bodies[0]["client_order_id"].as_str().unwrap();
     assert!(is_marker(replacement), "sent: {replacement}");
     assert_ne!(replacement, marker, "Alpaca refuses a used id");
-    assert!(bodies[1].get("client_order_id").is_none());
+    assert!(!is_marker(bodies[1]["client_order_id"].as_str().unwrap()));
 }
 
 /// A broker that holds 10 AAPL, whose orders and lookups all fail with a 503.

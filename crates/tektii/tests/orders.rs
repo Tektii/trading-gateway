@@ -678,8 +678,16 @@ async fn modify_order_succeeds_when_only_reading_the_replacement_back_fails() {
     let get = "/api/v1/orders/order-abc-123";
     mount_json(&server, "GET", get, 200, engine_order_json(&original)).await;
     mount_empty(&server, "DELETE", get, 204).await;
-    let handle = engine_order_handle_json(&json!({"id": "new-order-456"}));
-    mount_json(&server, "POST", "/api/v1/orders", 200, handle).await;
+    let post = "/api/v1/orders";
+    for status in ["filled", "open"] {
+        let handle = engine_order_handle_json(&json!({"id": "new-order-456", "status": status}));
+        Mock::given(method("POST"))
+            .and(path(post))
+            .respond_with(ResponseTemplate::new(200).set_body_json(handle))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
     mount_json(
         &server,
         "GET",
@@ -694,11 +702,19 @@ async fn modify_order_succeeds_when_only_reading_the_replacement_back_fails() {
         quantity: Some(dec!(12)),
         ..Default::default()
     };
+    let filled = adapter
+        .modify_order("order-abc-123", &request)
+        .await
+        .unwrap()
+        .order;
+    assert_eq!(filled.status, OrderStatus::Filled);
+    assert_eq!(filled.filled_quantity, dec!(12));
+    assert_eq!(filled.remaining_quantity, dec!(0));
+
     let result = adapter
         .modify_order("order-abc-123", &request)
         .await
         .unwrap();
-
     assert_eq!(result.previous_order_id.as_deref(), Some("order-abc-123"));
     let order = result.order;
     assert_eq!(order.id, "new-order-456");

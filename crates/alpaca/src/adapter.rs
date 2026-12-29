@@ -55,6 +55,10 @@ use tektii_gateway_core::models::{
 /// The most orders Alpaca lists in one response.
 const MAX_ORDERS_LISTED: u32 = 500;
 
+/// How long to look for the order that a modify may have led to. A modify can hold up
+/// the exits of other orders' fills while it runs.
+const REPLACEMENT_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+
 const ALPACA_DATA_URL: &str = "https://data.alpaca.markets";
 
 /// Alpaca adapter implementation
@@ -96,6 +100,10 @@ pub struct AlpacaAdapter {
     /// Submits that failed without Alpaca saying whether it placed the order,
     /// by client order id. Repeating the same submit looks the order up first.
     unresolved_submits: RwLock<HashMap<String, AlpacaOrderRequest>>,
+
+    /// Modifies that failed without Alpaca saying whether it applied them, by the id of
+    /// the order to modify. Repeating the same modify looks for the new order.
+    unresolved_modifies: RwLock<HashMap<String, AlpacaModifyOrderRequest>>,
 
     /// Ids of the open limit closes seen in Alpaca's responses.
     limit_closes: Mutex<HashSet<String>>,
@@ -181,6 +189,7 @@ impl AlpacaAdapter {
             feed,
             bracket_links: Arc::new(BracketLinks::new()),
             unresolved_submits: RwLock::new(HashMap::new()),
+            unresolved_modifies: RwLock::new(HashMap::new()),
             limit_closes: Mutex::new(HashSet::new()),
         })
     }
@@ -1838,27 +1847,50 @@ impl AlpacaAdapter {
             });
         }
 
-        // Alpaca puts the change on a new order with its own client order id, so
-        // a limit close needs a new marker to stay recognisable as one.
-        let client_order_id = self
-            .limit_closes()
-            .contains(order_id)
-            .then(limit_close::new_client_order_id);
+        // Alpaca puts the change on a new order with its own client order id. It is
+        // chosen here so that the new order can be told from one that an earlier modify
+        // led to, and so that a limit close stays recognisable as one.
+        let client_order_id = if self.limit_closes().contains(order_id) {
+            limit_close::new_client_order_id()
+        } else {
+            Uuid::new_v4().to_string()
+        };
 
-        let alpaca_request = AlpacaModifyOrderRequest {
+        let mut alpaca_request = AlpacaModifyOrderRequest {
             qty: request.quantity.map(|q| q.to_string()),
             time_in_force: None,
             limit_price: request.limit_price.map(|p| p.to_string()),
             stop_price: request.stop_price.map(|p| p.to_string()),
             client_order_id,
         };
+        let unresolved = self.unresolved_modifies.read().await.get(order_id).cloned();
+        let repeated = unresolved.filter(|earlier| {
+            let same_id = AlpacaModifyOrderRequest {
+                client_order_id: earlier.client_order_id.clone(),
+                ..alpaca_request.clone()
+            };
+            same_id == *earlier
+        });
+        let repeats_unresolved = repeated.is_some();
+        if let Some(earlier) = repeated {
+            alpaca_request = earlier;
+        }
 
         debug!(?alpaca_request, "Sending PATCH request to modify order");
 
         let alpaca_order = match self.send_modify(order_id, &alpaca_request).await {
-            Err(
-                e @ (GatewayError::ProviderError { .. } | GatewayError::ProviderUnavailable { .. }),
-            ) => self.find_replacement(order_id, request, e).await?,
+            Err(e) if repeats_unresolved || is_outage_error(&e) => {
+                let found = self
+                    .find_replacement(order_id, &alpaca_request.client_order_id, e)
+                    .await;
+                let mut unresolved = self.unresolved_modifies.write().await;
+                if found.as_ref().is_err_and(is_outage_error) {
+                    unresolved.insert(order_id.to_string(), alpaca_request);
+                } else {
+                    unresolved.remove(order_id);
+                }
+                found?
+            }
             result => result?,
         };
 
@@ -1935,11 +1967,11 @@ impl AlpacaAdapter {
     async fn find_replacement(
         &self,
         order_id: &str,
-        request: &ModifyOrderRequest,
+        client_order_id: &str,
         failure: GatewayError,
     ) -> GatewayResult<AlpacaOrder> {
         let not_replaced = AtomicBool::new(false);
-        let found = retry_with_backoff(&self.retry_config, || async {
+        let lookups = retry_with_backoff(&self.retry_config, || async {
             let lookup = |id: String| async move {
                 self.fetch_order(&id)
                     .await
@@ -1952,27 +1984,20 @@ impl AlpacaAdapter {
                 return Err(Self::unknown_modify("not replaced yet"));
             };
             lookup(replacement_id).await
-        })
-        .await;
+        });
+        let found = tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, lookups)
+            .await
+            .unwrap_or_else(|_| Err(Self::unknown_modify("lookup took too long")));
         let replacement = match found {
             Err(_) if not_replaced.load(Ordering::Relaxed) => return Err(failure),
-            found => found?,
+            found => found.map_err(|e| Self::name_generated_order_id(e, client_order_id))?,
         };
 
         // An order replaced before this modify was sent still names that replacement.
-        let differs = |requested: Option<Decimal>, actual: Option<&str>| {
-            requested.is_some() && requested != actual.and_then(|value| value.parse().ok())
-        };
-        if differs(request.quantity, Some(&replacement.qty))
-            || differs(request.limit_price, replacement.limit_price.as_deref())
-            || differs(request.stop_price, replacement.stop_price.as_deref())
-        {
+        if replacement.client_order_id.as_deref() != Some(client_order_id) {
             return Err(GatewayError::OrderNotModifiable {
                 order_id: order_id.to_string(),
-                reason: format!(
-                    "Already replaced by order {}, with other terms",
-                    replacement.id
-                ),
+                reason: format!("Already replaced by order {}", replacement.id),
             });
         }
         if replacement.status == "rejected" {

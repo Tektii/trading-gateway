@@ -225,6 +225,31 @@ async fn original_ending_before_the_modify_returns_keeps_the_exits() {
     );
 }
 
+/// A broker can take longer to answer than the caller waits.
+#[tokio::test]
+async fn caller_giving_up_on_the_modify_does_not_cost_the_replacement_its_exits() {
+    let adapter = adapter(replaced()).with_modify_order_delay(Duration::from_millis(500));
+    let mut f = Fixture::new(adapter, both_exits()).await;
+
+    let gave_up = reqwest::Client::new()
+        .patch(format!("{}/orders/{ORIGINAL}", f.gw.base_url()))
+        .json(&json!({ "limit_price": "101" }))
+        .timeout(Duration::from_millis(200))
+        .send()
+        .await
+        .expect_err("no answer yet");
+    assert!(gave_up.is_timeout());
+    assert_eq!(f.adapter.modified_orders().len(), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.event(OrderEventType::OrderFilled, REPLACEMENT, dec!(3))
+        .await;
+
+    assert_eq!(
+        f.placed(),
+        (vec![(dec!(90), dec!(3))], vec![(dec!(120), dec!(3))])
+    );
+}
+
 #[tokio::test]
 async fn replacement_filling_before_the_modify_returns_gets_its_exits() {
     let mut f = Fixture::new(adapter(replaced()), both_exits()).await;

@@ -511,13 +511,18 @@ impl TradingAdapter for TektiiAdapter {
             Ok(order) => order,
             Err(e) => {
                 warn!(order_id = handle.id, error = %e, "Order replaced, but reading it back failed");
+                let filled_quantity = if handle.status == OrderStatus::Filled {
+                    new_request.quantity
+                } else {
+                    Decimal::ZERO
+                };
                 Order {
                     id: handle.id,
                     client_order_id: handle.client_order_id,
                     status: handle.status,
                     quantity: new_request.quantity,
-                    filled_quantity: Decimal::ZERO,
-                    remaining_quantity: new_request.quantity,
+                    filled_quantity,
+                    remaining_quantity: new_request.quantity - filled_quantity,
                     average_fill_price: None,
                     limit_price: new_request.limit_price,
                     stop_price: new_request.stop_price,
