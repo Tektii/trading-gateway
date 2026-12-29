@@ -550,6 +550,8 @@ Account event types: `BALANCE_UPDATED`, `MARGIN_WARNING`, `MARGIN_CALL`.
 
 Connection event types: `CONNECTED`, `DISCONNECTING`, `RECONNECTING`, `BROKER_DISCONNECTED`, `BROKER_RECONNECTED`, `BROKER_CONNECTION_FAILED`. May include `broker`, `error`, and `gap_duration_ms` fields.
 
+When the broker's stream comes back, the gateway looks up each order it was tracking and sends the order events the strategy missed, before `BROKER_RECONNECTED`. Each carries the order as it is now, so several fills in the gap arrive as one. If the broker no longer has an order, the gateway cannot tell how it ended: it sends an error with code `INTERNAL_ERROR` and the `order_id` in `details`. That order may have filled. Position events are not sent for the gap, so read positions over REST.
+
 If a strategy reads too slowly and 1024 messages queue up for it, the gateway drops what is queued and closes the connection with code `1013`. A strategy that is still behind 5 seconds later is cut off without a close frame, so treat any unexpected close the same way. Reconnect, then read orders and positions over REST: events sent in between are not replayed.
 
 What is dropped can include an alert such as `POSITION_UNPROTECTED`, and reconnecting does not send it again. The gateway logs an ERROR for each alert it drops from the queue and counts it in `gateway_critical_notifications_dropped_total`.

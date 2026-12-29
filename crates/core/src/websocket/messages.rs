@@ -75,6 +75,15 @@ pub enum OrderEventType {
 }
 
 impl OrderEventType {
+    /// Whether nothing more can happen to the order after this event.
+    #[must_use]
+    pub const fn ends_order(self) -> bool {
+        matches!(
+            self,
+            Self::OrderFilled | Self::OrderCancelled | Self::OrderRejected | Self::OrderExpired
+        )
+    }
+
     /// Stable snake_case label for Prometheus metrics.
     #[must_use]
     pub const fn metric_label(&self) -> &'static str {

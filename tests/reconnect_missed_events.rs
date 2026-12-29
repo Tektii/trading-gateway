@@ -1,0 +1,456 @@
+//! What a strategy is told, and what the gateway protects, when orders changed while
+//! the broker was disconnected.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use tektii_gateway_core::adapter::TradingAdapter;
+use tektii_gateway_core::config::ReconnectionConfig;
+use tektii_gateway_core::correlation::CorrelationStore;
+use tektii_gateway_core::error::{GatewayError, GatewayResult};
+use tektii_gateway_core::events::router::EventRouter;
+use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
+use tektii_gateway_core::models::{Order, OrderHandle, OrderStatus, Side, TradingPlatform};
+use tektii_gateway_core::state::StateManager;
+use tektii_gateway_core::subscription::filter::SubscriptionFilter;
+use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
+use tektii_gateway_core::websocket::messages::{
+    ConnectionEventType, InstrumentSubscription, OrderEventType, WsErrorCode, WsMessage,
+};
+use tektii_gateway_core::websocket::provider::ProviderEvent;
+use tektii_gateway_core::websocket::registry::ProviderRegistry;
+use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
+use tektii_gateway_test_support::mock_provider::MockWebSocketProvider;
+use tektii_gateway_test_support::models::{test_order, test_order_request};
+
+const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
+const SYMBOL: &str = "BTCUSD";
+const ENTRY: &str = "entry-1";
+
+/// How long the stream must stay silent before nothing more is expected.
+const QUIET: Duration = Duration::from_millis(200);
+
+fn order(id: &str, status: OrderStatus, filled: Decimal) -> Order {
+    Order {
+        id: id.to_string(),
+        symbol: SYMBOL.to_string(),
+        side: Side::Buy,
+        quantity: dec!(10),
+        filled_quantity: filled,
+        remaining_quantity: dec!(10) - filled,
+        status,
+        ..test_order()
+    }
+}
+
+fn accepted(id: &str) -> GatewayResult<OrderHandle> {
+    Ok(OrderHandle {
+        id: id.to_string(),
+        client_order_id: None,
+        correlation_id: None,
+        status: OrderStatus::Open,
+    })
+}
+
+fn subscription(event: &str) -> InstrumentSubscription {
+    InstrumentSubscription {
+        platform: PLATFORM,
+        instrument: SYMBOL.to_string(),
+        events: vec![event.to_string()],
+    }
+}
+
+/// A gateway with a strategy and a broker stream that reconnects when it drops.
+struct Fixture {
+    strategy: mpsc::Receiver<(WsMessage, Option<String>)>,
+    stream: Option<mpsc::UnboundedSender<ProviderEvent>>,
+    next_stream: mpsc::UnboundedSender<ProviderEvent>,
+    router: Arc<EventRouter>,
+    exits: Arc<ExitHandler>,
+    adapter: Arc<MockTradingAdapter>,
+    correlation: Arc<CorrelationStore>,
+    _registry: Arc<ProviderRegistry>,
+}
+
+impl Fixture {
+    /// `adapter` holds the orders as the broker reports them after the disconnect.
+    async fn new(adapter: MockTradingAdapter, subscriptions: &[InstrumentSubscription]) -> Self {
+        let adapter = Arc::new(adapter);
+        let exits = Arc::new(ExitHandler::with_defaults(PLATFORM));
+        let router = Arc::new(EventRouter::new(
+            Arc::new(StateManager::new()),
+            Arc::clone(&exits) as Arc<dyn ExitHandling>,
+            // As in production, nothing listens to the router's own channel.
+            broadcast::channel(64).0,
+            PLATFORM,
+        ));
+        let connections = Arc::new(WsConnectionManager::new());
+        let correlation = Arc::new(CorrelationStore::new());
+        let registry = Arc::new(ProviderRegistry::new(
+            Arc::clone(&connections),
+            SubscriptionFilter::new(subscriptions),
+            CancellationToken::new(),
+            ReconnectionConfig {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(10),
+                max_retry_duration: Duration::from_secs(1),
+            },
+            Arc::clone(&correlation),
+        ));
+        registry
+            .register_event_router(
+                PLATFORM,
+                Arc::clone(&router),
+                Arc::clone(&adapter) as Arc<dyn TradingAdapter>,
+            )
+            .await
+            .expect("register router");
+
+        let (tx, strategy) = mpsc::channel(1024);
+        let connection = WsConnection::new(tx, "127.0.0.1:9999".parse().unwrap());
+        let id = connection.id;
+        connections.add_connection(connection).await;
+        registry.register_strategy_connection(id).await;
+
+        let provider = MockWebSocketProvider::new(true);
+        let (next_stream, reconnected) = MockWebSocketProvider::make_event_stream();
+        provider.push_reconnect_result(Ok(reconnected));
+        let (stream, events) = MockWebSocketProvider::make_event_stream();
+        registry
+            .register_provider(PLATFORM, Box::new(provider), events, vec![], vec![])
+            .await
+            .expect("register provider");
+
+        Self {
+            strategy,
+            stream: Some(stream),
+            next_stream,
+            router,
+            exits,
+            adapter,
+            correlation,
+            _registry: registry,
+        }
+    }
+
+    /// An order the gateway saw open before the disconnect.
+    async fn track(&self, id: &str) {
+        let open = order(id, OrderStatus::Open, dec!(0));
+        self.router
+            .handle_order_event(OrderEventType::OrderCreated, &open, None)
+            .await;
+        self.correlation.store(id, &format!("correlation-{id}"));
+    }
+
+    fn register_stop(&self) {
+        let mut request = test_order_request();
+        request.symbol = SYMBOL.to_string();
+        request.quantity = dec!(10);
+        request.stop_loss = Some(dec!(40000));
+        self.exits.register(ENTRY, &request).expect("register stop");
+    }
+
+    /// Drop the broker stream, and return what the strategy was sent up to
+    /// `BROKER_RECONNECTED`.
+    async fn reconnect(&mut self) -> Vec<WsMessage> {
+        self.stream = None;
+        let mut received = Vec::new();
+        loop {
+            let (message, _) = timeout(Duration::from_secs(5), self.strategy.recv())
+                .await
+                .expect("timed out before BROKER_RECONNECTED")
+                .expect("strategy channel closed");
+            match message {
+                WsMessage::Connection {
+                    event: ConnectionEventType::BrokerDisconnected,
+                    ..
+                } => {}
+                WsMessage::Connection {
+                    event: ConnectionEventType::BrokerReconnected,
+                    ..
+                } => return received,
+                other => received.push(other),
+            }
+        }
+    }
+
+    /// Send an event on the new stream, and return what else the strategy gets.
+    async fn after_reconnect(&mut self, events: Vec<(OrderEventType, Order)>) -> Vec<WsMessage> {
+        for (event, order) in events {
+            let message = WsMessage::Order {
+                event,
+                order,
+                parent_order_id: None,
+                timestamp: Utc::now(),
+            };
+            self.next_stream.send(message.into()).expect("stream open");
+        }
+        let mut received = Vec::new();
+        while let Ok(Some((message, _))) = timeout(QUIET, self.strategy.recv()).await {
+            received.push(message);
+        }
+        received
+    }
+}
+
+/// The event, status and filled quantity of each order event.
+fn order_events(messages: &[WsMessage]) -> Vec<(OrderEventType, OrderStatus, Decimal)> {
+    messages
+        .iter()
+        .map(|message| match message {
+            WsMessage::Order { event, order, .. } => (*event, order.status, order.filled_quantity),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn part_of_an_entry_that_filled_while_disconnected_gets_its_stop() {
+    use OrderEventType::{
+        OrderCancelled, OrderExpired, OrderFilled, OrderPartiallyFilled, OrderRejected,
+    };
+    for (status, ending) in [
+        (OrderStatus::Cancelled, Some(OrderCancelled)),
+        (OrderStatus::Rejected, Some(OrderRejected)),
+        (OrderStatus::Expired, Some(OrderExpired)),
+        (OrderStatus::PendingCancel, None),
+        (OrderStatus::Pending, None),
+        (OrderStatus::PartiallyFilled, None),
+    ] {
+        let broker = MockTradingAdapter::new(PLATFORM)
+            .with_order(order(ENTRY, status, dec!(4)))
+            .with_submit_order_response(accepted("stop-1"));
+        let mut f = Fixture::new(broker, &[]).await;
+        f.register_stop();
+        f.track(ENTRY).await;
+
+        let received = f.reconnect().await;
+
+        let stops: Vec<_> = f
+            .adapter
+            .submitted_orders()
+            .iter()
+            .map(|stop| (stop.side, stop.quantity))
+            .collect();
+        assert_eq!(stops, [(Side::Sell, dec!(4))], "{status:?}");
+
+        // The fill came before the order ended, so it is reported as it was then.
+        let fill_status = if ending.is_some() {
+            OrderStatus::PartiallyFilled
+        } else {
+            status
+        };
+        let mut expected = vec![(OrderPartiallyFilled, fill_status, dec!(4))];
+        expected.extend(ending.map(|event| (event, status, dec!(4))));
+        assert_eq!(order_events(&received), expected, "{status:?}");
+        assert!(expected.iter().all(|(event, ..)| *event != OrderFilled));
+    }
+}
+
+/// A fill the strategy was told of before the disconnect is not reported again.
+#[tokio::test]
+async fn an_ending_without_a_new_fill_is_reported_alone() {
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Cancelled, dec!(4)))
+        .with_submit_order_response(accepted("stop-1"));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.register_stop();
+    f.track(ENTRY).await;
+    let partial = order(ENTRY, OrderStatus::PartiallyFilled, dec!(4));
+    f.router
+        .handle_order_event(OrderEventType::OrderPartiallyFilled, &partial, None)
+        .await;
+
+    let received = f.reconnect().await;
+
+    assert_eq!(
+        order_events(&received),
+        [(
+            OrderEventType::OrderCancelled,
+            OrderStatus::Cancelled,
+            dec!(4)
+        )]
+    );
+    assert_eq!(f.adapter.submitted_orders().len(), 1);
+}
+
+#[tokio::test]
+async fn missed_events_carry_the_ids_that_live_ones_do() {
+    let stop_filled = Order {
+        side: Side::Sell,
+        ..order("stop-1", OrderStatus::Filled, dec!(10))
+    };
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(stop_filled)
+        .with_submit_order_response(accepted("stop-1"));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.register_stop();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.router
+        .handle_order_event(OrderEventType::OrderFilled, &filled, None)
+        .await;
+    f.track("stop-1").await;
+
+    let received = f.reconnect().await;
+
+    let [
+        WsMessage::Order {
+            event: OrderEventType::OrderFilled,
+            order,
+            parent_order_id,
+            ..
+        },
+    ] = received.as_slice()
+    else {
+        panic!("expected one fill, got {received:?}");
+    };
+    assert_eq!(order.id, "stop-1");
+    assert_eq!(order.correlation_id.as_deref(), Some("correlation-stop-1"));
+    assert_eq!(order.parent_order_id.as_deref(), Some(ENTRY));
+    assert_eq!(parent_order_id.as_deref(), Some(ENTRY));
+    assert_eq!(f.correlation.get("stop-1"), None, "the order has ended");
+}
+
+#[tokio::test]
+async fn missed_events_follow_the_subscriptions() {
+    for (subscribed, expected) in [("order_update", 1), ("quote", 0)] {
+        let broker = MockTradingAdapter::new(PLATFORM).with_order(order(
+            ENTRY,
+            OrderStatus::Filled,
+            dec!(10),
+        ));
+        let mut f = Fixture::new(broker, &[subscription(subscribed)]).await;
+        f.track(ENTRY).await;
+
+        let received = f.reconnect().await;
+
+        assert_eq!(received.len(), expected, "{subscribed}: {received:?}");
+    }
+}
+
+/// The broker does not say how the order ended, so neither can the gateway.
+#[tokio::test]
+async fn an_order_the_broker_no_longer_has_is_reported_as_unknown() {
+    let mut f = Fixture::new(MockTradingAdapter::new(PLATFORM), &[]).await;
+    f.track(ENTRY).await;
+
+    let received = f.reconnect().await;
+
+    let [
+        WsMessage::Error {
+            code: WsErrorCode::InternalError,
+            details: Some(details),
+            ..
+        },
+    ] = received.as_slice()
+    else {
+        panic!("expected one error, got {received:?}");
+    };
+    assert_eq!(
+        *details,
+        serde_json::json!({
+            "order_id": ENTRY,
+            "symbol": SYMBOL,
+            "correlation_id": format!("correlation-{ENTRY}"),
+            "parent_order_id": null,
+            "last_known_filled_quantity": "0",
+        })
+    );
+}
+
+/// The gateway gives up on the rest of its checks, but it did see the fill.
+#[tokio::test]
+async fn missed_events_are_sent_when_the_state_sync_fails() {
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Filled, dec!(10)))
+        .with_get_orders_error(GatewayError::ProviderUnavailable {
+            message: "connection reset".to_string(),
+        });
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    let received = f.reconnect().await;
+
+    assert_eq!(
+        order_events(&received),
+        [(OrderEventType::OrderFilled, OrderStatus::Filled, dec!(10))]
+    );
+}
+
+/// The new stream is open before the orders are looked up, so it can bring a change
+/// that the lookup found as well.
+#[tokio::test]
+async fn an_event_found_by_the_lookup_is_not_repeated_from_the_new_stream() {
+    use OrderEventType::{OrderCancelled, OrderFilled, OrderPartiallyFilled};
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Cancelled, dec!(4)))
+        .with_order(order("other", OrderStatus::PartiallyFilled, dec!(4)));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    f.track("other").await;
+    assert_eq!(f.reconnect().await.len(), 3);
+
+    let partly = |id: &str, filled| order(id, OrderStatus::PartiallyFilled, filled);
+    let received = f
+        .after_reconnect(vec![
+            (OrderPartiallyFilled, partly(ENTRY, dec!(3))),
+            (OrderPartiallyFilled, partly(ENTRY, dec!(4))),
+            (
+                OrderCancelled,
+                order(ENTRY, OrderStatus::Cancelled, dec!(0)),
+            ),
+            (OrderPartiallyFilled, partly("other", dec!(4))),
+            (OrderPartiallyFilled, partly("other", dec!(7))),
+            (OrderFilled, order("other", OrderStatus::Filled, dec!(10))),
+        ])
+        .await;
+
+    assert_eq!(
+        order_events(&received),
+        [
+            (OrderPartiallyFilled, OrderStatus::PartiallyFilled, dec!(7)),
+            (OrderFilled, OrderStatus::Filled, dec!(10)),
+        ]
+    );
+}
+
+/// A strategy told of the fill can trade at once, and its new exits must not be taken
+/// for those of the position that closed.
+#[tokio::test]
+async fn exits_of_a_closed_position_are_cancelled_before_its_fill_is_reported() {
+    let closing = Order {
+        side: Side::Sell,
+        ..order("close-1", OrderStatus::Filled, dec!(10))
+    };
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(closing)
+        .with_submit_order_response(accepted("stop-1"))
+        .with_cancel_order_delay(QUIET);
+    let mut f = Fixture::new(broker, &[]).await;
+    f.register_stop();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.router
+        .handle_order_event(OrderEventType::OrderFilled, &filled, None)
+        .await;
+    f.track("close-1").await;
+    f.stream = None;
+
+    loop {
+        let (message, _) = timeout(Duration::from_secs(5), f.strategy.recv())
+            .await
+            .expect("timed out before the fill")
+            .expect("strategy channel closed");
+        if matches!(message, WsMessage::Order { .. }) {
+            break;
+        }
+    }
+
+    assert_eq!(f.adapter.cancelled_orders(), ["stop-1"]);
+}
