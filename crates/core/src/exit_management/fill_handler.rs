@@ -30,6 +30,11 @@ pub(super) const EARLY_EVENT_TTL: std::time::Duration = std::time::Duration::fro
 /// here briefly); the oldest entry is evicted when full.
 const MAX_UNMATCHED_FILLS: usize = 256;
 
+/// Largest share of a fill that a refused exit may be short of and still be placed for
+/// what is left: 0.5%, twice Alpaca's highest crypto fee, which it takes from the coins
+/// bought. More than that is missing for another reason, and the strategy must hear.
+const MAX_FEE_SHARE: Decimal = Decimal::from_parts(5, 0, 0, false, 3);
+
 /// Parse available quantity from an insufficient balance error message.
 ///
 /// Alpaca format: "insufficient balance for X (requested: Y, available: Z)"
@@ -626,15 +631,39 @@ impl ExitHandler {
             );
         }
 
-        let order_request = Self::build_exit_order_request(
+        let mut order_request = Self::build_exit_order_request(
             &entry,
             qty_to_place,
             entry.orders_placed(),
             position_id,
         );
-        let placement_result = self
+        let mut placement_result = self
             .place_order_with_retry(&order_request, adapter, placeholder_id, &entry)
             .await;
+
+        if let Err((
+            PlaceOrderError::InsufficientBalance {
+                requested_quantity,
+                available_quantity,
+                ..
+            },
+            _,
+        )) = &placement_result
+            && *available_quantity > Decimal::ZERO
+            && available_quantity < requested_quantity
+            && *requested_quantity - *available_quantity <= filled_qty * MAX_FEE_SHARE
+        {
+            info!(
+                placeholder_id,
+                requested = %requested_quantity,
+                available = %available_quantity,
+                "Fee left less than was filled — placing the exit for what is available"
+            );
+            order_request.quantity = *available_quantity;
+            placement_result = self
+                .place_order_with_retry(&order_request, adapter, placeholder_id, &entry)
+                .await;
+        }
 
         match placement_result {
             Ok((placed_order, _retry_count)) => {

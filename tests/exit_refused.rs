@@ -8,7 +8,7 @@ use rust_decimal_macros::dec;
 use tokio::sync::broadcast;
 
 use tektii_gateway_core::adapter::TradingAdapter;
-use tektii_gateway_core::error::GatewayError;
+use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::events::router::EventRouter;
 use tektii_gateway_core::exit_management::{
     ExitEntryStatus, ExitHandler, ExitHandlerConfig, ExitHandling,
@@ -29,12 +29,25 @@ const REFUSALS: [&str; 2] = [
     "potential wash trade detected",
 ];
 
-fn refusing(reason: &str) -> MockTradingAdapter {
-    MockTradingAdapter::new(PLATFORM).with_submit_order_response(Err(GatewayError::OrderRejected {
+fn refused(reason: &str) -> GatewayResult<OrderHandle> {
+    Err(GatewayError::OrderRejected {
         reason: reason.to_string(),
         reject_code: None,
         details: None,
-    }))
+    })
+}
+
+fn accepted(id: &str) -> GatewayResult<OrderHandle> {
+    Ok(OrderHandle {
+        id: id.to_string(),
+        client_order_id: None,
+        correlation_id: None,
+        status: OrderStatus::Open,
+    })
+}
+
+fn refusing(reason: &str) -> MockTradingAdapter {
+    MockTradingAdapter::new(PLATFORM).with_submit_order_response(refused(reason))
 }
 
 struct Fixture {
@@ -101,6 +114,16 @@ impl Fixture {
             .await;
     }
 
+    /// The stop-loss orders live at the broker: id and quantity.
+    fn placed(&self) -> Vec<(String, Decimal)> {
+        let status = self.exits.get_status(SL_ID).expect("exit is tracked");
+        status
+            .actual_orders()
+            .iter()
+            .map(|order| (order.order_id.clone(), order.quantity))
+            .collect()
+    }
+
     /// The failed exits of each `PositionUnprotected` sent since the last call.
     fn alerts(&mut self) -> Vec<serde_json::Value> {
         std::iter::from_fn(|| self.events.try_recv().ok())
@@ -142,12 +165,7 @@ async fn refusal_on_a_full_fill_alerts_the_strategy_and_fails_the_exit() {
 #[tokio::test]
 async fn refusal_on_a_partial_fill_alerts_the_strategy_and_is_retried_on_the_next_fill() {
     for reason in REFUSALS {
-        let mut f = Fixture::new(refusing(reason).with_submit_order_response(Ok(OrderHandle {
-            id: "sl-1".to_string(),
-            client_order_id: None,
-            correlation_id: None,
-            status: OrderStatus::Open,
-        })));
+        let mut f = Fixture::new(refusing(reason).with_submit_order_response(accepted("sl-1")));
 
         f.fill_parent(OrderEventType::OrderPartiallyFilled, dec!(1))
             .await;
@@ -162,6 +180,48 @@ async fn refusal_on_a_partial_fill_alerts_the_strategy_and_is_retried_on_the_nex
         assert_eq!(orders[0].order_id, "sl-1", "{reason}");
         assert_eq!(orders[0].quantity, dec!(2), "{reason}");
     }
+}
+
+/// Alpaca takes its crypto fee out of the coins bought, so the account holds slightly
+/// less than was filled and refuses an exit for all of it. The figures are those of a
+/// 0.25% fee, and the refusals are worded as Alpaca words them.
+#[tokio::test]
+async fn exit_covers_what_the_fee_left_of_a_fill() {
+    let mut f = Fixture::new(
+        refusing("insufficient balance for BTC (requested: 2, available: 1.995)")
+            .with_submit_order_response(accepted("sl-1")),
+    );
+
+    f.fill_parent(OrderEventType::OrderFilled, dec!(2)).await;
+
+    assert!(f.alerts().is_empty());
+    assert_eq!(f.placed(), [("sl-1".to_string(), dec!(1.995))]);
+}
+
+/// The last part can be small next to the fee on the whole fill.
+#[tokio::test]
+async fn exit_covers_what_the_fee_left_of_a_fill_in_parts() {
+    let mut f = Fixture::new(
+        refusing("insufficient balance for BTC (requested: 1.9, available: 1.89525)")
+            .with_submit_order_response(accepted("sl-1"))
+            .with_submit_order_response(refused(
+                "insufficient balance for BTC (requested: 0.10475, available: 0.09975)",
+            ))
+            .with_submit_order_response(accepted("sl-2")),
+    );
+
+    f.fill_parent(OrderEventType::OrderPartiallyFilled, dec!(1.9))
+        .await;
+    f.fill_parent(OrderEventType::OrderFilled, dec!(2)).await;
+
+    assert!(f.alerts().is_empty());
+    assert_eq!(
+        f.placed(),
+        [
+            ("sl-1".to_string(), dec!(1.89525)),
+            ("sl-2".to_string(), dec!(0.09975)),
+        ]
+    );
 }
 
 /// Closing the position settles the exit: a reconnect must not then report the
