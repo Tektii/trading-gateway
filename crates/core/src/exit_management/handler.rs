@@ -90,6 +90,18 @@ pub trait ExitHandling: Send + Sync {
         adapter: &dyn TradingAdapter,
     ) -> Vec<String>;
 
+    /// Take from an entry order's exits what the exits of its position cover beyond
+    /// `position_qty`, after a lot that the order opened closed without a fill.
+    ///
+    /// Returns a failed result for each exit that was lost instead of made smaller.
+    async fn trim_exits(
+        &self,
+        primary_order_id: &str,
+        position_id: &str,
+        position_qty: Decimal,
+        adapter: &dyn TradingAdapter,
+    ) -> Vec<PlacementResult>;
+
     /// Check if the circuit breaker is currently open.
     async fn is_circuit_breaker_open(&self) -> bool;
 
@@ -658,6 +670,17 @@ impl ExitHandling for ExitHandler {
             .iter()
             .map(|e| e.placeholder_id.clone())
             .collect()
+    }
+
+    async fn trim_exits(
+        &self,
+        primary_order_id: &str,
+        position_id: &str,
+        position_qty: Decimal,
+        adapter: &dyn TradingAdapter,
+    ) -> Vec<PlacementResult> {
+        self.trim_exits_internal(primary_order_id, position_id, position_qty, adapter)
+            .await
     }
 
     async fn is_circuit_breaker_open(&self) -> bool {

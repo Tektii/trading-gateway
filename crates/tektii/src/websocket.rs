@@ -26,6 +26,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
+use tektii_protocol::rest::Trade;
 use tektii_protocol::websocket::{ClientMessage, ServerMessage};
 use tokio::sync::{RwLock, mpsc};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -356,6 +357,7 @@ fn spawn_engine_message_processor(
     } = ctx;
 
     tokio::spawn(async move {
+        let mut last_trade = None;
         loop {
             tokio::select! {
                 () = cancel_token.cancelled() => {
@@ -387,6 +389,10 @@ fn spawn_engine_message_processor(
                                     }
 
                                     handle_server_message(&server_msg, &event_router);
+                                    note_liquidated_lot(&server_msg, last_trade.as_ref(), &event_router);
+                                    if let ServerMessage::Trade { trade, .. } = server_msg {
+                                        last_trade = Some(trade);
+                                    }
 
                                     // The envelope carries the engine event_id so the
                                     // registry can call `AckBridge::mark_sent` after
@@ -525,6 +531,25 @@ fn server_message_to_ws_message(
     }
 }
 
+/// Tell the router which order opened a liquidated lot of a netted position.
+///
+/// The engine sends the closed trade and then a position event that carries the trade's
+/// id, although the position goes by another.
+fn note_liquidated_lot(
+    msg: &ServerMessage,
+    last_trade: Option<&Trade>,
+    event_router: &EventRouter,
+) {
+    if let ServerMessage::Position { position, .. } = msg
+        && position.quantity.is_zero()
+        && let Some(trade) = last_trade
+        && trade.id == position.id
+        && trade.position_id.as_ref().is_some_and(|id| *id != trade.id)
+    {
+        event_router.note_closed_lot(&trade.id, &trade.order_id);
+    }
+}
+
 /// Handle a `ServerMessage` from the engine by routing through `EventRouter`.
 fn handle_server_message(msg: &ServerMessage, event_router: &Arc<EventRouter>) {
     match msg {
@@ -564,15 +589,8 @@ fn handle_server_message(msg: &ServerMessage, event_router: &Arc<EventRouter>) {
                 position_id = %position.id,
                 "Received Position event from engine"
             );
-
-            let api_position = conversions::engine_position_to_api(position);
-
-            let router = event_router.clone();
-            tokio::spawn(async move {
-                router
-                    .handle_position_event(PositionEventType::PositionModified, &api_position)
-                    .await;
-            });
+            // Left to the registry, which routes events in order. A position that is
+            // reported closed must not be looked at before the fill that closed it.
         }
 
         ServerMessage::Account {

@@ -184,6 +184,16 @@ impl StateManager {
         (all_counted && counted.opened < counted.filled).then_some(counted.opened)
     }
 
+    /// The id and signed size of each open position in a symbol, as its fills add up.
+    #[must_use]
+    pub fn filled_positions(&self, symbol: &str) -> Vec<(String, Decimal)> {
+        self.filled_positions
+            .iter()
+            .filter(|position| position.symbol == symbol)
+            .map(|position| (position.key().clone(), position.size))
+            .collect()
+    }
+
     /// The id of the position a fill changed, for a fill that names none.
     ///
     /// That is the only position tracked for the symbol or, of several, the only one
@@ -191,12 +201,7 @@ impl StateManager {
     /// would cancel exits that are still needed.
     #[must_use]
     pub fn position_of_unnamed_fill(&self, order: &Order) -> Option<String> {
-        let tracked: Vec<(String, Decimal)> = self
-            .filled_positions
-            .iter()
-            .filter(|position| position.symbol == order.symbol)
-            .map(|position| (position.key().clone(), position.size))
-            .collect();
+        let tracked = self.filled_positions(&order.symbol);
         match tracked.as_slice() {
             [] => Some(format!("{}_position", order.symbol)),
             [(id, _)] => Some(id.clone()),
@@ -210,7 +215,7 @@ impl StateManager {
         }
     }
 
-    /// Add a signed fill to a position, returning its signed size before and after.
+    /// Add a signed change to a position, returning its signed size before and after.
     pub fn add_to_filled_position(
         &self,
         position_id: &str,

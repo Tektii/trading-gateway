@@ -133,6 +133,11 @@ impl MockTradingAdapter {
         self
     }
 
+    /// Replace the positions that `get_positions()` returns.
+    pub fn set_positions(&self, positions: Vec<Position>) {
+        *self.positions.lock().expect("lock") = positions;
+    }
+
     /// Enqueue an error for the next `get_order()` call (FIFO).
     #[must_use]
     pub fn with_get_order_error(self, error: GatewayError) -> Self {
