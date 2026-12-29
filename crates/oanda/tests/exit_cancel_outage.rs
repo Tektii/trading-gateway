@@ -11,7 +11,7 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
-use tektii_gateway_core::models::{OrderHandle, OrderStatus, TradingPlatform};
+use tektii_gateway_core::models::{OrderHandle, OrderStatus, PositionSide, TradingPlatform};
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::wiremock_helpers::start_mock_server;
@@ -67,7 +67,7 @@ async fn brief_outage_during_a_close_leaves_the_breaker_closed() {
 
     let cancelled = handler_with_placed_exits()
         .await
-        .cancel_for_position_close(SYMBOL, None, &adapter)
+        .cancel_for_position_close(SYMBOL, PositionSide::Long, None, &adapter)
         .await;
 
     let breaker = adapter.circuit_breaker_status().await.expect("breaker");

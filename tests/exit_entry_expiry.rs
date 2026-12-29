@@ -16,7 +16,7 @@ use tektii_gateway_core::exit_management::{
     ActualOrder, ActualOrderStatus, CancellationReason, ExitEntryStatus, ExitHandler,
     ExitHandlerRegistry, ExitHandling, ExitLegType,
 };
-use tektii_gateway_core::models::{OrderHandle, OrderStatus, TradingPlatform};
+use tektii_gateway_core::models::{OrderHandle, OrderStatus, PositionSide, TradingPlatform};
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::test_order_request;
 
@@ -103,7 +103,7 @@ async fn old_placed_legs_are_still_cancelled_on_position_close() {
     assert_eq!(sweep_after_ttl(&handler).await, 0);
 
     handler
-        .cancel_for_position_close(SYMBOL, None, &adapter)
+        .cancel_for_position_close(SYMBOL, PositionSide::Long, None, &adapter)
         .await;
     let mut cancelled = adapter.cancelled_orders();
     cancelled.sort();

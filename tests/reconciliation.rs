@@ -406,7 +406,7 @@ async fn fill_during_reconciliation_triggers_exit_management() {
     assert_eq!(calls[0].primary_order_id, "order-fill-exit");
     assert_eq!(calls[0].filled_qty, dec!(5));
     assert_eq!(calls[0].total_qty, dec!(5));
-    assert_eq!(calls[0].position_qty, None);
+    assert_eq!(calls[0].opened_qty, None);
 }
 
 #[tokio::test]

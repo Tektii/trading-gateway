@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -28,12 +27,12 @@ use crate::config::ReconnectionConfig;
 use crate::correlation::CorrelationStore;
 use crate::events::router::EventRouter;
 use crate::limit_close;
-use crate::models::{Order, PositionSide, Side, TradingPlatform};
+use crate::models::TradingPlatform;
 use crate::subscription::filter::SubscriptionFilter;
 use crate::websocket::ack::AckBridge;
 use crate::websocket::connection::WsConnectionManager;
 use crate::websocket::error::WebSocketError;
-use crate::websocket::messages::{InternalTradingEvent, OrderContext, OrderEventType, WsMessage};
+use crate::websocket::messages::{InternalTradingEvent, OrderEventType, WsMessage};
 use crate::websocket::provider::{EventStream, ProviderEvent, WebSocketProvider};
 use crate::websocket::reconnection::ReconnectionHandler;
 use crate::websocket::staleness::StalenessTracker;
@@ -499,7 +498,8 @@ impl ProviderRegistry {
     ///
     /// This task receives `InternalTradingEvent` from the internal channel and:
     /// 1. Handles reconnection signals (triggers reconciliation)
-    /// 2. Synthesizes position events from fill data
+    /// 2. Synthesizes position events from fill data, for fills that did not reach the
+    ///    `EventRouter` as an order event. It counts the others itself.
     ///
     /// Note: order event forwarding to strategy clients is handled by
     /// `spawn_provider_event_task`, not here (avoids duplicate delivery).
@@ -562,12 +562,9 @@ impl ProviderRegistry {
                                     continue;
                                 };
 
-                                Self::apply_fill_to_position(
-                                    &router,
-                                    &order,
-                                    internal_event.context.as_ref(),
-                                )
-                                .await;
+                                let provider_qty =
+                                    internal_event.context.and_then(|ctx| ctx.position_qty);
+                                router.apply_fill_to_position(&order, provider_qty).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                                 warn!(
@@ -584,92 +581,6 @@ impl ProviderRegistry {
                 }
             }
         });
-    }
-
-    /// Work out what a fill the strategy will not see did to its position.
-    ///
-    /// Other fills go to [`Self::spawn_position_synthesis_task`], which nothing waits for.
-    async fn apply_held_back_fill(
-        event: &WsMessage,
-        platform: TradingPlatform,
-        event_routers: &RwLock<HashMap<TradingPlatform, Arc<EventRouter>>>,
-    ) {
-        let WsMessage::Order {
-            event: OrderEventType::OrderFilled | OrderEventType::OrderPartiallyFilled,
-            order,
-            ..
-        } = event
-        else {
-            return;
-        };
-        let router = event_routers.read().await.get(&platform).cloned();
-        if let Some(router) = router {
-            Self::apply_fill_to_position(&router, order, None).await;
-        }
-    }
-
-    /// Work out what a fill did to its position, and pass that on.
-    async fn apply_fill_to_position(
-        router: &Arc<EventRouter>,
-        order: &Order,
-        context: Option<&OrderContext>,
-    ) {
-        let new_fill = router.state_manager().count_fill(order);
-
-        if router.fills_name_positions() {
-            router
-                .synthesize_named_position_from_fill(order, new_fill)
-                .await;
-            return;
-        }
-
-        let provider_qty = context.and_then(|ctx| ctx.position_qty);
-        let position_qty = provider_qty.unwrap_or_else(|| {
-            let fill_delta = context
-                .and_then(|ctx| ctx.last_fill_qty)
-                .unwrap_or(new_fill);
-            Self::calculate_position_qty_from_fill(router, order, fill_delta)
-        });
-
-        debug!(
-            symbol = %order.symbol,
-            position_qty = %position_qty,
-            platform = ?router.platform(),
-            has_provider_qty = provider_qty.is_some(),
-            "Synthesizing position from fill"
-        );
-
-        router
-            .synthesize_position_from_fill(order, position_qty)
-            .await;
-    }
-
-    /// Calculate `position_qty` from `StateManager` and fill delta when provider
-    /// doesn't supply it (e.g., Binance execution reports).
-    ///
-    /// The calculation:
-    /// - BUY: `previous_qty` + `fill_delta`
-    /// - SELL: `previous_qty` - `fill_delta`
-    fn calculate_position_qty_from_fill(
-        router: &Arc<EventRouter>,
-        order: &Order,
-        fill_delta: Decimal,
-    ) -> Decimal {
-        let previous_qty = router
-            .state_manager()
-            .get_position_by_symbol(&order.symbol)
-            .map_or(Decimal::ZERO, |p| {
-                if p.side == PositionSide::Short {
-                    -p.quantity
-                } else {
-                    p.quantity
-                }
-            });
-
-        match order.side {
-            Side::Buy => previous_qty + fill_delta,
-            Side::Sell => previous_qty - fill_delta,
-        }
     }
 
     /// Spawn background task for a platform to broadcast events.
@@ -838,8 +749,6 @@ impl ProviderRegistry {
                                         event_id = %id,
                                         "Engine event held back from the strategy"
                                     );
-                                    Self::apply_held_back_fill(&event, platform, &event_routers)
-                                        .await;
                                     let bridge = tektii_ack_bridge.read().await.clone();
                                     if let Some(bridge) = bridge {
                                         bridge.immediate_ack(vec![id]).await;

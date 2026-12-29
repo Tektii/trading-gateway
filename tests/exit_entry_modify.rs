@@ -17,7 +17,7 @@ use tektii_gateway_core::adapter::BracketStrategy;
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
 use tektii_gateway_core::models::{
-    ModifyOrderResult, OrderHandle, OrderStatus, OrderType, TradingPlatform,
+    ModifyOrderResult, OrderHandle, OrderStatus, OrderType, PositionSide, TradingPlatform,
 };
 use tektii_gateway_core::websocket::messages::{OrderEventType, WsMessage};
 use tektii_gateway_test_support::harness::{
@@ -258,7 +258,7 @@ async fn replacement_filled_and_closed_before_its_exits_move_places_nothing() {
         async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             f.exits()
-                .cancel_for_position_close("AAPL", None, f.adapter.as_ref())
+                .cancel_for_position_close("AAPL", PositionSide::Long, None, f.adapter.as_ref())
                 .await
         },
         async {
