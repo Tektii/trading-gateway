@@ -209,8 +209,8 @@ async fn a_refused_price_stream_is_reported_as_failed_for_good() {
     let mut gateway = Gateway::start(401, 200).await;
 
     assert_eq!(gateway.next().await, "BROKER_DISCONNECTED");
-    assert_eq!(gateway.next().await, "STALE");
     assert_eq!(gateway.next().await, "BROKER_CONNECTION_FAILED");
+    assert_eq!(gateway.next().await, "STALE");
     assert_eq!(gateway.stale().await, [SYMBOL]);
 }
 

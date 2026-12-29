@@ -108,8 +108,11 @@ async fn handle_socket(
     let platforms = provider_registry.connected_platforms().await;
     info!("Connection {} ready, providers = {:?}", conn_id, platforms);
 
-    // Send current staleness state so the strategy knows if data is stale
+    // Send current outage and staleness state so the strategy knows if data is stale
     for platform in &platforms {
+        for msg in provider_registry.outage_so_far(*platform).await {
+            let _ = connection_manager.send_to(&conn_id, msg, None).await;
+        }
         if let Some(stale) = provider_registry.get_staleness_with_times(*platform).await
             && !stale.is_empty()
         {

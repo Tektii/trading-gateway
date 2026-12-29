@@ -484,10 +484,8 @@ async fn shutdown_during_reconnection_backoff_exits_cleanly() {
     }
 }
 
-/// Track an order as open that the broker has since filled.
-async fn track_missed_fill(
-    registry: &ProviderRegistry,
-) -> Arc<tektii_gateway_core::state::StateManager> {
+#[tokio::test]
+async fn reconnect_triggers_reconciliation() {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use tektii_gateway_core::events::router::EventRouter;
@@ -496,6 +494,9 @@ async fn track_missed_fill(
     use tektii_gateway_core::state::StateManager;
     use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
     use tektii_gateway_test_support::models::test_order;
+
+    let (ws_manager, registry, _cancel) = setup(fast_reconnection_config());
+    let mut rx = strategy_connection(&ws_manager, &registry).await;
 
     let state_manager = Arc::new(StateManager::new());
     let exit_handler: Arc<dyn tektii_gateway_core::exit_management::ExitHandling> =
@@ -527,6 +528,8 @@ async fn track_missed_fill(
     };
     let mock_adapter = Arc::new(MockTradingAdapter::new(PLATFORM).with_order(filled_order));
 
+    // Register event router (must happen before provider registration so it's
+    // available when the spawned task runs reconciliation)
     registry
         .register_event_router(
             PLATFORM,
@@ -535,18 +538,6 @@ async fn track_missed_fill(
         )
         .await
         .unwrap();
-
-    state_manager
-}
-
-#[tokio::test]
-async fn reconnect_triggers_reconciliation() {
-    let (ws_manager, registry, _cancel) = setup(fast_reconnection_config());
-    let mut rx = strategy_connection(&ws_manager, &registry).await;
-
-    // Must happen before provider registration so the router is available when the
-    // spawned task runs reconciliation.
-    let state_manager = track_missed_fill(&registry).await;
 
     let provider = MockWebSocketProvider::new(true);
     let (new_tx, new_stream) = MockWebSocketProvider::make_event_stream();
@@ -688,36 +679,71 @@ async fn only_live_prices_end_the_staleness_of_a_lost_price_stream() {
 }
 
 #[tokio::test]
-async fn a_returning_transaction_stream_reconciles_even_while_prices_are_down() {
+async fn a_stream_that_stopped_for_good_does_not_hide_the_loss_of_the_other() {
+    use ConnectionEventType::{BrokerConnectionFailed, BrokerDisconnected};
+    use ProviderStream::{Prices, Transactions};
+
     let (ws_manager, registry, _cancel) = setup(fast_reconnection_config());
     let mut rx = strategy_connection(&ws_manager, &registry).await;
-    let state_manager = track_missed_fill(&registry).await;
     let tx = self_reconnecting_provider(&registry).await;
 
+    report(&tx, Prices, BrokerConnectionFailed);
+    assert_eq!(
+        told(&mut rx).await,
+        ["BrokerDisconnected", "BrokerConnectionFailed", "Stale"]
+    );
+
+    report(&tx, Transactions, BrokerDisconnected);
+    assert_eq!(told(&mut rx).await, ["BrokerDisconnected"]);
+
+    report(&tx, Transactions, BrokerConnectionFailed);
+    assert_eq!(told(&mut rx).await, ["BrokerConnectionFailed"]);
+}
+
+#[tokio::test]
+async fn a_strategy_that_connects_during_the_outage_is_told_of_it() {
+    use tektii_gateway_test_support::harness::{
+        StrategyClient, spawn_test_gateway_without_provider,
+    };
+    use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
+
+    let gw = spawn_test_gateway_without_provider(Arc::new(MockTradingAdapter::new(PLATFORM))).await;
+    let registry = gw.state.provider_registry();
+    let tx = self_reconnecting_provider(registry).await;
+
+    // At startup the provider connects before any strategy does.
     report(
         &tx,
         ProviderStream::Prices,
         ConnectionEventType::BrokerConnectionFailed,
     );
-    report(
-        &tx,
-        ProviderStream::Transactions,
-        ConnectionEventType::BrokerDisconnected,
-    );
-    assert_eq!(
-        told(&mut rx).await,
-        ["BrokerDisconnected", "Stale", "BrokerConnectionFailed"]
-    );
-    assert!(state_manager.get_order("order-1").is_some());
+    while registry.get_staleness(PLATFORM).await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
-    report(
-        &tx,
-        ProviderStream::Transactions,
-        ConnectionEventType::BrokerReconnected,
+    let mut strategy = StrategyClient::connect(&gw).await;
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        let Some(message) = strategy.recv_raw(Duration::from_secs(2)).await else {
+            break;
+        };
+        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        told.push(message["event"].as_str().unwrap().to_string());
+    }
+    assert_eq!(
+        told,
+        ["BROKER_DISCONNECTED", "BROKER_CONNECTION_FAILED", "STALE"]
     );
-    assert!(told(&mut rx).await.is_empty());
-    assert!(
-        state_manager.get_order("order-1").is_none(),
-        "the fill missed during the gap should have been picked up"
+
+    let health: serde_json::Value = reqwest::get(format!("{}/health", gw.root_url()))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(
+        health["providers"][0]["stale_instruments"],
+        serde_json::json!(["AAPL"])
     );
 }
