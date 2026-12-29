@@ -40,7 +40,7 @@ use tektii_gateway_core::models::{Account, Order, OrderStatus, Quote, TradingPla
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{
     AccountEventType, ConnectionEventType, EventAckMessage, InternalTradingEvent, OrderEventType,
-    WsMessage,
+    WsErrorCode, WsMessage,
 };
 use tektii_gateway_core::websocket::provider::{
     EventStream, ProviderConfig, ProviderEvent, WebSocketProvider,
@@ -993,6 +993,8 @@ fn order_event(
     match (status, sub_status) {
         ("Placed", "Rejected") => Some((OrderEventType::OrderRejected, OrderStatus::Rejected)),
         (_, "Requested" | "Rejected") => None,
+        // It waits for a trigger before it is sent to the market.
+        ("Placed", "WaitCondition") => Some((OrderEventType::OrderCreated, OrderStatus::Pending)),
         ("Placed", _) => Some((OrderEventType::OrderCreated, OrderStatus::Open)),
         ("Changed" | "TrailingStopOrderMove", _) => {
             let status = if filled_quantity.is_zero() {
@@ -1045,19 +1047,22 @@ fn translate_order_activity(
         return None;
     };
 
-    let Ok(resolved_symbol) = instrument_map.resolve_uic(saxo_order.uic, &saxo_order.asset_type)
-    else {
-        debug!(
+    let (Ok(symbol), Ok(side), Ok(order_type)) = (
+        instrument_map.resolve_uic(saxo_order.uic, &saxo_order.asset_type),
+        SaxoAdapter::from_saxo_buy_sell(&saxo_order.buy_sell),
+        SaxoAdapter::from_saxo_order_type(&saxo_order.order_type),
+    ) else {
+        warn!(
+            order_id = %saxo_order.order_id,
+            status = %saxo_order.status,
+            order_type = %saxo_order.order_type,
             uic = saxo_order.uic,
             asset_type = %saxo_order.asset_type,
-            "Unknown UIC in order update, skipping"
+            "Cannot read Saxo order activity — the strategy will not hear of it"
         );
         return None;
     };
-    let symbol = resolved_symbol.to_string();
-
-    let side = SaxoAdapter::from_saxo_buy_sell(&saxo_order.buy_sell).ok()?;
-    let order_type = SaxoAdapter::from_saxo_order_type(&saxo_order.order_type).ok()?;
+    let symbol = symbol.to_string();
 
     let tif = saxo_order
         .duration
@@ -1121,6 +1126,26 @@ fn translate_order_activity(
     Some((event, order))
 }
 
+/// The alert for an order that Saxo placed to close a position short of margin, once
+/// it has filled.
+///
+/// `MarketStopOut` is in Saxo's documentation; no liquidation has been seen to confirm
+/// it. Read off the activity itself, so that the alert is sent for any instrument.
+fn liquidation_alert(activity: &serde_json::Value) -> Option<WsMessage> {
+    if activity["OrderType"] != "MarketStopOut" || activity["Status"] != "FinalFill" {
+        return None;
+    }
+    let order_id = activity["OrderId"].as_str().unwrap_or("unknown");
+    let uic = activity["Uic"].as_u64().unwrap_or(0);
+    error!(order_id = %order_id, uic, "Saxo closed a position short of margin");
+
+    Some(WsMessage::error_with_details(
+        WsErrorCode::Liquidation,
+        format!("Forced liquidation detected: order {order_id} (UIC {uic})"),
+        serde_json::json!({"order_id": order_id, "uic": uic, "payload": activity}),
+    ))
+}
+
 async fn process_order_activities(
     payload: &serde_json::Value,
     event_tx: &RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>,
@@ -1143,6 +1168,13 @@ async fn process_order_activities(
     };
 
     for activity in activities {
+        if let Some(alert) = liquidation_alert(activity)
+            && tx.send(alert.into()).is_err()
+        {
+            debug!(platform = %platform, "Event channel closed");
+            return;
+        }
+
         let Some((event, order)) = translate_order_activity(activity, map) else {
             continue;
         };

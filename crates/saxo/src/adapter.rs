@@ -229,7 +229,10 @@ impl SaxoAdapter {
         saxo_type: &str,
     ) -> GatewayResult<tektii_gateway_core::models::OrderType> {
         match saxo_type {
-            "Market" => Ok(tektii_gateway_core::models::OrderType::Market),
+            // Going by their names, the last three are market orders Saxo places itself.
+            "Market" | "MarketStopOut" | "MarketDefault" | "MarketExpiry" => {
+                Ok(tektii_gateway_core::models::OrderType::Market)
+            }
             "Limit" => Ok(tektii_gateway_core::models::OrderType::Limit),
             "StopIfTraded" | "Stop" => Ok(tektii_gateway_core::models::OrderType::Stop),
             "StopLimit" => Ok(tektii_gateway_core::models::OrderType::StopLimit),

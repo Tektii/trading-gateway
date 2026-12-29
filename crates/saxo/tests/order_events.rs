@@ -11,8 +11,8 @@ use helpers::{frame, saxo_client_json, saxo_instruments_json, test_credentials};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
-use tektii_gateway_core::models::{Order, OrderStatus, TradingPlatform};
-use tektii_gateway_core::websocket::messages::{OrderEventType, WsMessage};
+use tektii_gateway_core::models::{Order, OrderStatus, OrderType, TradingPlatform};
+use tektii_gateway_core::websocket::messages::{OrderEventType, WsErrorCode, WsMessage};
 use tektii_gateway_core::websocket::provider::{EventStream, ProviderConfig, WebSocketProvider};
 use tektii_gateway_saxo::{SaxoCredentials, SaxoWebSocketProvider};
 use tektii_gateway_test_support::websocket::MockWsServer;
@@ -96,12 +96,16 @@ impl Stream {
             .unwrap();
     }
 
-    async fn next_order(&mut self) -> (OrderEventType, Order) {
-        let event = tokio::time::timeout(Duration::from_secs(2), self.events.recv())
+    async fn next(&mut self) -> WsMessage {
+        tokio::time::timeout(Duration::from_secs(2), self.events.recv())
             .await
             .expect("the strategy was told nothing")
-            .expect("the stream ended");
-        match event.msg {
+            .expect("the stream ended")
+            .msg
+    }
+
+    async fn next_order(&mut self) -> (OrderEventType, Order) {
+        match self.next().await {
             WsMessage::Order { event, order, .. } => (event, order),
             other => panic!("expected an order event, got {other:?}"),
         }
@@ -227,4 +231,87 @@ async fn a_refused_cancellation_is_not_reported_as_a_cancellation() {
     ]));
 
     assert_eq!(stream.next_order().await.0, OrderEventType::OrderFilled);
+}
+
+/// Saxo has market orders of its own making, each under its own type.
+#[tokio::test]
+async fn a_fill_of_an_order_saxo_placed_itself_reaches_the_strategy() {
+    let mut stream = Stream::connect().await;
+
+    for order_type in ["MarketDefault", "MarketExpiry"] {
+        stream.send(&json!([activity(&json!({
+            "OrderType": order_type, "Status": "FinalFill", "FilledAmount": 1000.0
+        }))]));
+
+        let (event, order) = stream.next_order().await;
+        assert_eq!(event, OrderEventType::OrderFilled, "{order_type}");
+        assert_eq!(order.order_type, OrderType::Market, "{order_type}");
+    }
+}
+
+/// The second is for an instrument the stream did not load: the strategy must hear
+/// that it was liquidated all the same.
+#[tokio::test]
+async fn a_filled_stop_out_is_reported_as_a_liquidation() {
+    let mut stream = Stream::connect().await;
+    let stop_out = |overrides: Value| {
+        let mut order = activity(&json!({"OrderType": "MarketStopOut"}));
+        merge_json(&mut order, &overrides);
+        order
+    };
+
+    stream.send(&json!([
+        stop_out(json!({})),
+        stop_out(json!({"Status": "FinalFill", "FilledAmount": 1000.0})),
+        stop_out(json!({"Status": "FinalFill", "OrderId": "5042830738", "Uic": 4911})),
+    ]));
+
+    assert_eq!(stream.next_order().await.0, OrderEventType::OrderCreated);
+    for order_id in ["5042830737", "5042830738"] {
+        let WsMessage::Error { code, details, .. } = stream.next().await else {
+            panic!("no liquidation alert for {order_id}");
+        };
+        assert_eq!(code, WsErrorCode::Liquidation);
+        assert_eq!(details.unwrap()["order_id"], order_id);
+        if order_id == "5042830737" {
+            assert_eq!(stream.next_order().await.0, OrderEventType::OrderFilled);
+        }
+    }
+}
+
+/// A market close carries no client reference, and is not a liquidation.
+#[tokio::test]
+async fn a_market_fill_without_a_reference_is_not_reported_as_a_liquidation() {
+    let mut stream = Stream::connect().await;
+
+    stream.send(&json!([activity(&json!({
+        "OrderType": "Market", "Status": "FinalFill", "FilledAmount": 1000.0
+    }))]));
+
+    assert_eq!(stream.next_order().await.0, OrderEventType::OrderFilled);
+}
+
+#[tokio::test]
+async fn a_stop_limit_order_has_both_its_prices() {
+    let mut stream = Stream::connect().await;
+
+    stream.send(&json!([activity(&json!({
+        "BuySell": "Buy", "OrderType": "StopLimit", "Price": 1.11, "StopLimitPrice": 1.112
+    }))]));
+
+    let (_, order) = stream.next_order().await;
+    assert_eq!(order.stop_price, Some(dec!(1.11)));
+    assert_eq!(order.limit_price, Some(dec!(1.112)));
+}
+
+/// It has not been sent to the market yet.
+#[tokio::test]
+async fn an_order_waiting_for_its_condition_is_pending() {
+    let mut stream = Stream::connect().await;
+
+    stream.send(&json!([activity(&json!({"SubStatus": "WaitCondition"}))]));
+
+    let (event, order) = stream.next_order().await;
+    assert_eq!(event, OrderEventType::OrderCreated);
+    assert_eq!(order.status, OrderStatus::Pending);
 }

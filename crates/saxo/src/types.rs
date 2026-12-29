@@ -101,8 +101,8 @@ pub struct SaxoOrder {
     /// Limit/trigger price.
     #[serde(default)]
     pub price: Option<f64>,
-    /// Stop price (for `StopLimit` orders).
-    #[serde(default)]
+    /// The limit price of a `StopLimit` order, whose stop price is `price`.
+    #[serde(default, alias = "StopLimitPrice")]
     pub stop_price: Option<f64>,
     /// Trailing stop distance.
     #[serde(default)]
