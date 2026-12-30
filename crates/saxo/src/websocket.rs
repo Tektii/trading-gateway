@@ -33,7 +33,7 @@ use super::types::{
     SaxoPortfolioSubscriptionArguments, SaxoPortfolioSubscriptionRequest,
     SaxoSubscriptionArguments, SaxoSubscriptionRequest, SaxoSubscriptionResponse,
 };
-use crate::adapter::SaxoAdapter;
+use crate::adapter::{ASSET_TYPES, SaxoAdapter};
 use crate::credentials::SaxoCredentials;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::limit_close;
@@ -166,7 +166,7 @@ pub struct SaxoWebSocketProvider {
     context_id: Arc<Mutex<Option<String>>>,
     event_tx: Arc<RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     http_client: Arc<SaxoHttpClient>,
-    instrument_map: Arc<RwLock<Option<SaxoInstrumentMap>>>,
+    instrument_map: Arc<RwLock<Option<Arc<SaxoInstrumentMap>>>>,
     ws_url: String,
     account_key: String,
     stored_config: Arc<RwLock<Option<ProviderConfig>>>,
@@ -207,12 +207,13 @@ impl SaxoWebSocketProvider {
     }
 
     /// Cancel limit closes through `adapter` once their position has gone, and share
-    /// its access token.
+    /// its instruments and its access token.
     ///
     /// Saxo accepts a refresh token once, so of two copies only one could be renewed.
     #[must_use]
     pub fn with_adapter(mut self, adapter: Arc<SaxoAdapter>) -> Self {
         self.http_client = adapter.http_client();
+        self.instrument_map = Arc::new(RwLock::new(Some(adapter.instrument_map())));
         self.adapter = Some(adapter);
         self
     }
@@ -493,15 +494,17 @@ impl SaxoWebSocketProvider {
         // They went with the last connection.
         self.subscriptions.lock().await.clear();
 
-        let instrument_map = SaxoInstrumentMap::load(&self.http_client, &["FxSpot"])
-            .await
-            .map_err(|e| {
-                WebSocketError::ConfigError(format!("Failed to load Saxo instruments: {e}"))
-            })?;
-        info!(count = instrument_map.len(), "Loaded Saxo instrument map");
         {
             let mut map = self.instrument_map.write().await;
-            *map = Some(instrument_map);
+            if map.is_none() {
+                let loaded = SaxoInstrumentMap::load(&self.http_client, ASSET_TYPES)
+                    .await
+                    .map_err(|e| {
+                        WebSocketError::ConfigError(format!("Failed to load Saxo instruments: {e}"))
+                    })?;
+                info!(count = loaded.len(), "Loaded Saxo instrument map");
+                *map = Some(Arc::new(loaded));
+            }
         }
 
         let (token, token_expires_at) = self
@@ -741,7 +744,7 @@ struct FrameReaderContext {
     platform: TradingPlatform,
     cancel_token: CancellationToken,
     heartbeat_timeout: Duration,
-    instrument_map: Arc<RwLock<Option<SaxoInstrumentMap>>>,
+    instrument_map: Arc<RwLock<Option<Arc<SaxoInstrumentMap>>>>,
     positions_changed: Arc<Notify>,
 }
 
@@ -848,7 +851,7 @@ async fn process_message(
     event_tx: &RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>,
     platform: TradingPlatform,
     margin_monitor: &mut MarginMonitor,
-    instrument_map: &RwLock<Option<SaxoInstrumentMap>>,
+    instrument_map: &RwLock<Option<Arc<SaxoInstrumentMap>>>,
 ) -> Option<String> {
     if message.is_control() {
         return handle_control_message(message, platform);
@@ -1200,7 +1203,7 @@ async fn process_order_activities(
     payload: &serde_json::Value,
     event_tx: &RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>,
     platform: TradingPlatform,
-    instrument_map: &RwLock<Option<SaxoInstrumentMap>>,
+    instrument_map: &RwLock<Option<Arc<SaxoInstrumentMap>>>,
 ) {
     let Some(activities) = payload.as_array() else {
         warn!(platform = %platform, "Saxo order activities are not a list, skipping");
