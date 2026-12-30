@@ -754,7 +754,8 @@ impl SaxoAdapter {
             Self::to_saxo_duration(request.time_in_force)
         };
 
-        // Saxo triggers a stop-limit order at `OrderPrice` and limits it to `StopLimitPrice`.
+        // Saxo's docs say the reverse, but an order filled on SIM showed that `OrderPrice` is
+        // the trigger and `StopLimitPrice` the limit.
         let (order_price, stop_limit_price) =
             if request.order_type == tektii_gateway_core::models::OrderType::StopLimit {
                 (request.stop_price, request.limit_price)
