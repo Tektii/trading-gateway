@@ -1112,6 +1112,8 @@ impl TradingAdapter for SaxoAdapter {
     ) -> GatewayResult<ModifyOrderResult> {
         let mut changed = self.find_open_order(order_id).await?;
         Self::apply_modify(&mut changed, request)?;
+        // Before the change is sent: afterwards, an error would say it had failed.
+        let accepted = self.translate_order(&changed)?;
 
         // Saxo moves a trailing stop's price itself, so the one just read may be old.
         let moves_itself = changed.trailing_stop_distance_to_market.is_some();
@@ -1143,13 +1145,21 @@ impl TradingAdapter for SaxoAdapter {
             self.record_if_outage(&api_err).await;
         }
 
-        if let Some(refusal) = result.map_err(GatewayError::from)?.error_info {
-            return Err(SaxoError::ApiError {
-                status: 200,
-                message: refusal.message.unwrap_or_default(),
-                error_code: refusal.error_code,
+        if let Some(info) = result.map_err(GatewayError::from)?.error_info {
+            let code = info.error_code.unwrap_or_default();
+            let reason = format!("{} [code: {code}]", info.message.unwrap_or_default());
+            // Saxo's way of saying that the change may still reach the market.
+            if code == "TradeNotCompleted" {
+                return Err(GatewayError::ProviderError {
+                    message: format!("Order {order_id} may or may not have changed: {reason}"),
+                    provider: Some("saxo".to_string()),
+                    source: None,
+                });
             }
-            .into());
+            return Err(GatewayError::InvalidRequest {
+                message: format!("Saxo refused the change: {reason}"),
+                field: None,
+            });
         }
 
         // The change is made, so a failed read must not report otherwise. An order
@@ -1158,7 +1168,7 @@ impl TradingAdapter for SaxoAdapter {
             Ok(order) => order,
             Err(e) => {
                 warn!(order_id, error = %e, "Saxo order modified but not read back");
-                self.translate_order(&changed)?
+                accepted
             }
         };
         Ok(ModifyOrderResult {

@@ -539,6 +539,62 @@ async fn modify_order_fails_on_an_error_inside_a_200() {
     assert!(error.to_string().contains("OnWrongSideOfMarket"), "{error}");
 }
 
+/// Saxo answers 202 when it does not know whether the change reached the market.
+#[tokio::test]
+async fn modify_order_does_not_call_an_unknown_outcome_a_refusal() {
+    let (server, base_url) = start_mock_server().await;
+    Mock::given(method("PATCH"))
+        .and(path("/trade/v2/orders"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "OrderId": "ORD-123",
+            "ErrorInfo": {
+                "ErrorCode": "TradeNotCompleted",
+                "Message": "Unable to complete trade request at this time"
+            }
+        })))
+        .mount(&server)
+        .await;
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.12)),
+        ..Default::default()
+    };
+
+    let error = modify_open_order(&server, &base_url, &json!({}), &request, json!({}))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, GatewayError::ProviderError { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("ORD-123"), "{error}");
+    assert!(error.to_string().contains("TradeNotCompleted"), "{error}");
+}
+
+/// Its new state could not be reported, and an error after the change would say
+/// that nothing changed.
+#[tokio::test]
+async fn modify_order_leaves_an_order_it_cannot_read_alone() {
+    let (server, base_url) = start_mock_server().await;
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.12)),
+        ..Default::default()
+    };
+    let accepted = saxo_order_response_json("ORD-123");
+
+    modify_open_order(
+        &server,
+        &base_url,
+        &json!({ "Uic": 999_999 }),
+        &request,
+        accepted,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(sent_modify(&server).await.is_none());
+}
+
 /// Saxo lists open orders only, so one that fills on its new price is gone by
 /// the time it is read back. The change was still made.
 #[tokio::test]
