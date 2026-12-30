@@ -51,7 +51,7 @@ const DEFAULT_ASSET_TYPES: &[&str] = &["FxSpot", "CfdOnIndex", "CfdOnStock", "Cf
 /// Saxo Bank REST API adapter implementing `TradingAdapter`.
 pub struct SaxoAdapter {
     /// Authenticated HTTP client with auto-refresh.
-    http_client: SaxoHttpClient,
+    http_client: Arc<SaxoHttpClient>,
     /// Bidirectional symbol <-> UIC map.
     instrument_map: SaxoInstrumentMap,
     /// Saxo account key (from credentials).
@@ -97,7 +97,7 @@ impl SaxoAdapter {
         broadcaster: broadcast::Sender<WsMessage>,
         platform: TradingPlatform,
     ) -> Result<Self, SaxoError> {
-        let http_client = SaxoHttpClient::new(credentials, platform)?;
+        let http_client = Arc::new(SaxoHttpClient::new(credentials, platform)?);
 
         let instrument_map = SaxoInstrumentMap::load(&http_client, DEFAULT_ASSET_TYPES).await?;
         if instrument_map.is_empty() {
@@ -186,6 +186,11 @@ impl SaxoAdapter {
     #[must_use]
     pub fn event_router(&self) -> Arc<EventRouter> {
         Arc::clone(&self.event_router)
+    }
+
+    /// The client that holds the access token, for the stream to share.
+    pub(crate) fn http_client(&self) -> Arc<SaxoHttpClient> {
+        Arc::clone(&self.http_client)
     }
 
     async fn check_circuit_breaker(&self) -> GatewayResult<()> {
