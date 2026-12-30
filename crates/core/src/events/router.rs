@@ -1024,8 +1024,9 @@ impl EventRouter {
     /// # Behavior
     ///
     /// - Full fill: Cancel ALL siblings in same OCO group
-    /// - Rejection: Cancel ALL siblings (protection failed), unless the order was to
-    ///   replace another, which then stays in the group
+    /// - Rejection: Cancel ALL siblings (protection failed)
+    /// - Rejection of an order that was to replace another: Cancel only that other one,
+    ///   and only if the group already filled, as it may still be live
     /// - Partial fill: No action (handled elsewhere)
     /// - Manual cancel: No cascade (user intent respected)
     ///
@@ -1058,14 +1059,6 @@ impl EventRouter {
 
         // Some providers route every order event here twice.
         if !self.state_manager.end_oco_order(&filled_order.id) {
-            return;
-        }
-
-        if event == OrderEventType::OrderRejected
-            && self
-                .state_manager
-                .restore_replaced_oco_order(&filled_order.id)
-        {
             return;
         }
 
@@ -1103,9 +1096,16 @@ impl EventRouter {
             return;
         }
 
-        let siblings = self
+        let mut siblings = self
             .state_manager
             .get_oco_siblings(&group_id, &filled_order.id);
+        if event == OrderEventType::OrderRejected
+            && let Some(original_id) = self.state_manager.oco_order_replaced_by(&filled_order.id)
+        {
+            siblings.retain(|id| {
+                *id == original_id && self.state_manager.was_in_oco_group_at_fill(&group_id, id)
+            });
+        }
 
         if siblings.is_empty() {
             return;

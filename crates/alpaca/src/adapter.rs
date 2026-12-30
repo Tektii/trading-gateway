@@ -1847,12 +1847,6 @@ impl AlpacaAdapter {
             });
         }
 
-        // Read before the modify, to tell a fill during it from an earlier one.
-        let oco_group = self
-            .state_manager
-            .submitted_oco_group_id(order_id)
-            .map(|id| (self.state_manager.has_oco_fill(&id), id));
-
         // Alpaca puts the change on a new order with its own client order id. It is
         // chosen here so that the new order can be told from one that an earlier modify
         // led to, and so that a limit close stays recognisable as one.
@@ -1904,12 +1898,11 @@ impl AlpacaAdapter {
             .translate_alpaca_order(alpaca_order)
             .map_err(|e| GatewayError::internal(format!("Failed to translate order: {e}")))?;
 
-        if let Some((had_fill, group_id)) = oco_group
+        if let Some(group_id) = self.state_manager.submitted_oco_group_id(order_id)
             && order.id != order_id
         {
             order.oco_group_id = Some(group_id.clone());
-            self.move_oco_group(order_id, &order, &group_id, had_fill)
-                .await;
+            self.move_oco_group(order_id, &order, &group_id).await;
         }
 
         Ok(ModifyOrderResult {
@@ -1920,33 +1913,39 @@ impl AlpacaAdapter {
 
     /// Put the replacement of a modified order in its OCO group, and make up for an
     /// event that came too early to find it there.
-    ///
-    /// `had_fill` is whether the group had one before the modify.
-    async fn move_oco_group(
-        &self,
-        original_id: &str,
-        replacement: &Order,
-        group_id: &str,
-        had_fill: bool,
-    ) {
+    async fn move_oco_group(&self, original_id: &str, replacement: &Order, group_id: &str) {
         self.state_manager
-            .replace_in_oco_group(original_id, &replacement.id, group_id);
-        let other_filled = !had_fill && self.state_manager.has_oco_fill(group_id);
+            .add_replacement_to_oco_group(original_id, &replacement.id, group_id);
+        let group_filled = self
+            .state_manager
+            .was_in_oco_group_at_fill(group_id, original_id);
 
-        // Asked only now that events find the group, so that none falls in between.
-        let current =
-            tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, self.get_order(&replacement.id))
-                .await
-                .unwrap_or_else(|_| Err(Self::unknown_modify("lookup took too long")))
-                .unwrap_or_else(|e| {
-                    warn!(
-                        order_id = %replacement.id,
-                        oco_group = %group_id,
-                        error = %e,
-                        "Could not check whether the replacement of an OCO order already ended"
-                    );
-                    replacement.clone()
-                });
+        // Asked only now that events find the group, so that none falls in between. The
+        // original leaves the group if Alpaca says that it is replaced.
+        let lookups = async {
+            let current = self.get_order(&replacement.id).await;
+            let original = self.get_order(original_id).await;
+            (current, original)
+        };
+        let (current, original) = tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, lookups)
+            .await
+            .unwrap_or_else(|_| {
+                let too_long = || Err(Self::unknown_modify("lookup took too long"));
+                (too_long(), too_long())
+            });
+        for error in [current.as_ref().err(), original.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            warn!(
+                original_id,
+                replacement_id = %replacement.id,
+                oco_group = %group_id,
+                error = %error,
+                "Could not check a modified order of an OCO group"
+            );
+        }
+        let current = current.unwrap_or_else(|_| replacement.clone());
 
         let missed = match current.status {
             OrderStatus::Filled => Some(OrderEventType::OrderFilled),
@@ -1957,12 +1956,12 @@ impl AlpacaAdapter {
             self.event_router
                 .cancel_oco_siblings(event, &current, self)
                 .await;
-        } else if other_filled && let Err(e) = self.cancel_order_internal(&replacement.id).await {
+        } else if group_filled && let Err(e) = self.cancel_order_internal(&replacement.id).await {
             error!(
                 order_id = %replacement.id,
                 oco_group = %group_id,
                 error = %e,
-                "Failed to cancel the replacement of an OCO order after the other order filled"
+                "Failed to cancel the replacement of an OCO order after its group filled"
             );
         }
     }
