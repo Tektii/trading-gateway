@@ -26,11 +26,7 @@ async fn get_positions_all() {
                     "NetPositionBase": {
                         "Uic": 101,
                         "AssetType": "CfdOnIndex",
-                        "Amount": 10.0,
-                        "AverageOpenPrice": 4500.0,
-                        "MarketValue": 45100.0,
-                        "ProfitLossOnTrade": 100.0,
-                        "CurrentPrice": 4510.0
+                        "Amount": 10.0
                     }
                 }))
             ]
@@ -61,6 +57,9 @@ async fn get_positions_long() {
     let positions = adapter.get_positions(None).await.unwrap();
     assert_eq!(positions[0].side, PositionSide::Long);
     assert_eq!(positions[0].quantity, dec!(100000));
+    assert_eq!(positions[0].average_entry_price, dec!(1.1));
+    assert_eq!(positions[0].current_price, dec!(1.105));
+    assert_eq!(positions[0].unrealized_pnl, dec!(470.53));
 }
 
 #[tokio::test]
@@ -78,11 +77,14 @@ async fn get_positions_short() {
                 "NetPositionBase": {
                     "Uic": 21,
                     "AssetType": "FxSpot",
-                    "Amount": -50000.0,
+                    "Amount": -50000.0
+                },
+                "NetPositionView": {
                     "AverageOpenPrice": 1.1,
-                    "MarketValue": 0.0,
+                    "CurrentPrice": 1.104,
+                    "CurrentPriceType": "Ask",
                     "ProfitLossOnTrade": -200.0,
-                    "CurrentPrice": 1.104
+                    "ProfitLossOnTradeInBaseCurrency": -188.21
                 }
             }))]
         }),
@@ -92,6 +94,9 @@ async fn get_positions_short() {
     let positions = adapter.get_positions(None).await.unwrap();
     assert_eq!(positions[0].side, PositionSide::Short);
     assert_eq!(positions[0].quantity, dec!(50000));
+    assert_eq!(positions[0].average_entry_price, dec!(1.1));
+    assert_eq!(positions[0].current_price, dec!(1.104));
+    assert_eq!(positions[0].unrealized_pnl, dec!(-188.21));
 }
 
 #[tokio::test]
