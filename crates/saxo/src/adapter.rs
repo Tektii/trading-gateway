@@ -782,16 +782,13 @@ impl SaxoAdapter {
             Self::to_saxo_duration(request.time_in_force)
         };
 
-        let order_price = request
-            .limit_price
-            .or(request.stop_price)
-            .and_then(|d| d.to_f64());
-
-        let stop_limit_price =
+        // Saxo's docs say the reverse, but an order filled on SIM showed that `OrderPrice` is
+        // the trigger and `StopLimitPrice` the limit.
+        let (order_price, stop_limit_price) =
             if request.order_type == tektii_gateway_core::models::OrderType::StopLimit {
-                request.limit_price.and_then(|d| d.to_f64())
+                (request.stop_price, request.limit_price)
             } else {
-                None
+                (request.limit_price.or(request.stop_price), None)
             };
 
         let trailing_stop_distance = request.trailing_distance.and_then(|d| d.to_f64());
@@ -815,8 +812,8 @@ impl SaxoAdapter {
             manual_order: false,
             account_key: self.account_key.clone(),
             order_duration: duration,
-            order_price,
-            stop_limit_price,
+            order_price: order_price.and_then(|d| d.to_f64()),
+            stop_limit_price: stop_limit_price.and_then(|d| d.to_f64()),
             trailing_stop_distance_to_market: trailing_stop_distance,
             trailing_stop_step: None,
             external_reference,
