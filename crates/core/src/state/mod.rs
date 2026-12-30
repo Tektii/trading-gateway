@@ -100,6 +100,8 @@ pub struct StateManager {
     oco_fills: DashMap<String, OcoFillRecord>,
     /// Orders of an OCO group that filled or were rejected.
     ended_oco_orders: DashSet<String>,
+    /// Orders of an OCO group that a modify replaced, with the order that took their place.
+    replaced_oco_orders: DashMap<String, String>,
     /// How much of each order's filled total is already counted into a position.
     counted_fills: DashMap<String, CountedFill>,
     /// Ended orders still in `counted_fills`, oldest first.
@@ -121,6 +123,7 @@ impl StateManager {
             submitted_oco_groups: DashMap::new(),
             oco_fills: DashMap::new(),
             ended_oco_orders: DashSet::new(),
+            replaced_oco_orders: DashMap::new(),
             counted_fills: DashMap::new(),
             ended_orders: Mutex::new(VecDeque::new()),
             filled_positions: DashMap::new(),
@@ -469,9 +472,32 @@ impl StateManager {
         }
     }
 
+    /// Put the order that replaced another in its OCO group, in its place.
+    ///
+    /// The group of the original stays known: a broker can accept a replace and still
+    /// fill the original.
+    pub fn replace_in_oco_group(&self, original_id: &str, replacement_id: &str, group_id: &str) {
+        self.add_to_oco_group(replacement_id, group_id);
+        self.replaced_oco_orders
+            .insert(original_id.to_string(), replacement_id.to_string());
+    }
+
+    /// Put back the order that a rejected one was to replace in its OCO group.
+    ///
+    /// Returns `false` if the rejected order was to replace none.
+    pub fn restore_replaced_oco_order(&self, rejected_id: &str) -> bool {
+        let original_id = self
+            .replaced_oco_orders
+            .iter()
+            .find(|replaced| replaced.value() == rejected_id)
+            .map(|replaced| replaced.key().clone());
+        original_id.is_some_and(|id| self.replaced_oco_orders.remove(&id).is_some())
+    }
+
     /// Get all sibling order IDs in an OCO group, excluding a specific order.
     ///
-    /// Returns the IDs of all other orders in the same OCO group that have not ended.
+    /// Returns the IDs of all other orders in the same OCO group that have not ended or
+    /// been replaced.
     /// Used when an order fills to find siblings that need cancellation.
     #[must_use]
     pub fn get_oco_siblings(&self, group_id: &str, exclude_order_id: &str) -> Vec<String> {
@@ -480,7 +506,11 @@ impl StateManager {
             .map(|orders| {
                 orders
                     .iter()
-                    .filter(|id| *id != exclude_order_id && !self.ended_oco_orders.contains(*id))
+                    .filter(|id| {
+                        *id != exclude_order_id
+                            && !self.ended_oco_orders.contains(*id)
+                            && !self.replaced_oco_orders.contains_key(*id)
+                    })
                     .cloned()
                     .collect()
             })
@@ -551,6 +581,12 @@ impl StateManager {
                 None
             }
         }
+    }
+
+    /// Whether a fill is recorded for an OCO group.
+    #[must_use]
+    pub fn has_oco_fill(&self, group_id: &str) -> bool {
+        self.oco_fills.contains_key(group_id)
     }
 
     /// Forget the fill of a group that has no order left, now that one ended unfilled.

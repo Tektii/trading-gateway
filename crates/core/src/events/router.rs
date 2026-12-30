@@ -1024,7 +1024,8 @@ impl EventRouter {
     /// # Behavior
     ///
     /// - Full fill: Cancel ALL siblings in same OCO group
-    /// - Rejection: Cancel ALL siblings (protection failed)
+    /// - Rejection: Cancel ALL siblings (protection failed), unless the order was to
+    ///   replace another, which then stays in the group
     /// - Partial fill: No action (handled elsewhere)
     /// - Manual cancel: No cascade (user intent respected)
     ///
@@ -1035,7 +1036,7 @@ impl EventRouter {
     /// is detected via `record_oco_fill` and triggers an `OcoDoubleExit` alert
     /// to connected strategies so they can take corrective action. A rejection
     /// exits nothing, so it never counts as one of the two fills.
-    async fn cancel_oco_siblings(
+    pub async fn cancel_oco_siblings(
         &self,
         event: OrderEventType,
         filled_order: &Order,
@@ -1057,6 +1058,14 @@ impl EventRouter {
 
         // Some providers route every order event here twice.
         if !self.state_manager.end_oco_order(&filled_order.id) {
+            return;
+        }
+
+        if event == OrderEventType::OrderRejected
+            && self
+                .state_manager
+                .restore_replaced_oco_order(&filled_order.id)
+        {
             return;
         }
 
