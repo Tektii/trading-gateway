@@ -2479,7 +2479,7 @@
               "string",
               "null"
             ],
-            "description": "OCO group ID to link orders (one-cancels-other)."
+            "description": "OCO group ID to link orders (one-cancels-other).\nOANDA and Saxo do not support it: an order that has it is refused with a 400."
           },
           "order_type": {
             "$ref": "#/components/schemas/OrderType",

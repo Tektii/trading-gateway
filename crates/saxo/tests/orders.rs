@@ -1,5 +1,7 @@
 mod helpers;
 
+use std::sync::Arc;
+
 use helpers::{
     forex_order, saxo_order_json, saxo_order_response_json, saxo_precheck_error_json,
     saxo_precheck_ok_json, test_adapter, test_adapter_with_precheck,
@@ -11,6 +13,7 @@ use tektii_gateway_core::error::GatewayError;
 use tektii_gateway_core::models::{
     ModifyOrderRequest, ModifyOrderResult, OrderQueryParams, OrderStatus, OrderType, Side,
 };
+use tektii_gateway_test_support::harness::spawn_test_gateway_with_adapter;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -33,6 +36,34 @@ async fn submit_market_order() {
     let handle = adapter.submit_order(&request).await.unwrap();
     assert_eq!(handle.id, "ORD-1");
     assert_eq!(handle.status, OrderStatus::Filled);
+}
+
+/// The gateway does not link orders on Saxo, so both orders of a pair could fill.
+#[tokio::test]
+async fn an_order_with_an_oco_group_is_refused_before_anything_is_sent() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter_with_precheck(&server, &base_url).await;
+    let precheck = saxo_precheck_ok_json();
+    mount_json(&server, "POST", "/trade/v2/orders/precheck", 200, precheck).await;
+    let accepted = saxo_order_response_json("ORD-1");
+    mount_json(&server, "POST", "/trade/v2/orders", 200, accepted).await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(adapter)).await;
+    let sent_before = server.received_requests().await.unwrap().len();
+
+    let order = forex_order("EURUSD:FxSpot", Side::Buy, OrderType::Market, dec!(100000))
+        .with_oco_group("pair");
+    let response = reqwest::Client::new()
+        .post(format!("{}/orders", gateway.base_url()))
+        .json(&order)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("oco_group_id"), "{body}");
+    let sent = server.received_requests().await.unwrap().len() - sent_before;
+    assert_eq!(sent, 0, "nothing goes to Saxo");
 }
 
 #[tokio::test]

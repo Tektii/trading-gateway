@@ -91,6 +91,7 @@ pub struct OrderRequest {
     pub client_order_id: Option<String>,
 
     /// OCO group ID to link orders (one-cancels-other).
+    /// OANDA and Saxo do not support it: an order that has it is refused with a 400.
     #[validate(length(max = 64))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oco_group_id: Option<String>,

@@ -27,6 +27,9 @@ async fn capabilities_features() {
     assert!(caps.features.contains(&"get_quote".to_string()));
     assert!(caps.features.contains(&"short_selling".to_string()));
 
+    assert!(!caps.features.contains(&"oco".to_string()));
+    assert!(!adapter.capabilities().supports_oco_orders("EURUSD:FxSpot"));
+
     assert_eq!(caps.position_mode, PositionMode::Netting);
     assert_eq!(caps.max_leverage, Some(dec!(30)));
 }
