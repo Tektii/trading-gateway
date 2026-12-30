@@ -501,6 +501,9 @@ async fn register_adapter(
             let (tx, _) = broadcast::channel::<WsMessage>(256);
             let adapter = Arc::new(SaxoAdapter::new(&creds, tx, platform).await?);
 
+            // Stored so that connect_saxo can create a stream that shares its token.
+            let _ = SAXO_ADAPTER.set(Arc::clone(&adapter));
+
             exit_handler_registry.register(platform, adapter.exit_handler());
             let info = AdapterInfo {
                 platform,
@@ -751,6 +754,12 @@ async fn connect_oanda(
 }
 
 #[cfg(feature = "saxo")]
+/// Shared Saxo adapter — set during registration, used by the stream to renew the
+/// same access token and to cancel a limit close once its position has gone.
+static SAXO_ADAPTER: std::sync::OnceLock<Arc<tektii_gateway_saxo::SaxoAdapter>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "saxo")]
 async fn connect_saxo(
     platform: TradingPlatform,
     symbols: Vec<String>,
@@ -778,18 +787,9 @@ async fn connect_saxo(
     };
 
     match SaxoWebSocketProvider::new(&creds, platform) {
-        Ok(mut provider) => {
-            // Lets the provider cancel a limit close once its position has gone.
-            if let Some(adapter) = provider_registry.get_trading_adapter(platform).await {
-                provider = provider.with_adapter(adapter);
-            } else {
-                warn!(
-                    ?platform,
-                    "No Saxo adapter registered; a limit close may stay live after its \
-                     position closed"
-                );
-            }
-            let provider = Box::new(provider);
+        Ok(provider) => {
+            let adapter = SAXO_ADAPTER.get().ok_or("Saxo adapter not initialised")?;
+            let provider = Box::new(provider.with_adapter(Arc::clone(adapter)));
             let provider_config = ProviderConfig {
                 platform,
                 symbols: symbols.clone(),

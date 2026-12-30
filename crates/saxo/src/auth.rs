@@ -3,6 +3,8 @@
 //! Manages access tokens for the Saxo Bank OpenAPI. Tokens are refreshed
 //! lazily (before each request when near expiry) rather than via a background task.
 
+use std::time::Duration;
+
 use super::error::SaxoError;
 use super::types::{SaxoTokenErrorResponse, SaxoTokenResponse};
 use crate::credentials::SaxoCredentials;
@@ -15,8 +17,8 @@ use tracing::{debug, warn};
 const SAXO_SIM_TOKEN_URL: &str = "https://sim.logonvalidation.net";
 const SAXO_LIVE_TOKEN_URL: &str = "https://live.logonvalidation.net";
 
-/// Buffer before expiry to trigger refresh (60 seconds).
-const EXPIRY_BUFFER_SECS: u64 = 60;
+/// Buffer before expiry to trigger refresh.
+pub(crate) const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
 
 /// Internal token state.
 struct TokenState {
@@ -64,7 +66,7 @@ impl SaxoAuth {
             });
 
         // Default token validity: assume 20 minutes if we don't know the real expiry
-        let expires_at = Instant::now() + std::time::Duration::from_secs(1200);
+        let expires_at = Instant::now() + Duration::from_secs(1200);
 
         Ok(Self {
             token_url,
@@ -88,10 +90,20 @@ impl SaxoAuth {
     /// Returns `SaxoError::TokenExpired` if the token is expired and no refresh token exists.
     /// Returns `SaxoError::TokenRefreshFailed` if the refresh request fails.
     pub async fn access_token(&self) -> Result<String, SaxoError> {
+        let (token, _) = self.token_lasting(EXPIRY_BUFFER).await?;
+        Ok(token)
+    }
+
+    /// As [`Self::access_token`], refreshing a token that expires within `lasting`.
+    /// Also returns when the token expires.
+    pub(crate) async fn token_lasting(
+        &self,
+        lasting: Duration,
+    ) -> Result<(String, Instant), SaxoError> {
         let mut state = self.state.lock().await;
 
-        if state.expires_at > Instant::now() + std::time::Duration::from_secs(EXPIRY_BUFFER_SECS) {
-            return Ok(state.access_token.expose_secret().clone());
+        if state.expires_at > Instant::now() + lasting {
+            return Ok((state.access_token.expose_secret().clone(), state.expires_at));
         }
 
         debug!("Saxo access token near expiry, attempting refresh");
@@ -109,9 +121,9 @@ impl SaxoAuth {
             .refresh_token
             .map(|t| SecretBox::new(Box::new(t)))
             .or_else(|| Some(SecretBox::new(Box::new(refresh_token))));
-        state.expires_at = Instant::now() + std::time::Duration::from_secs(new_state.expires_in);
+        state.expires_at = Instant::now() + Duration::from_secs(new_state.expires_in);
 
-        Ok(state.access_token.expose_secret().clone())
+        Ok((state.access_token.expose_secret().clone(), state.expires_at))
     }
 
     /// Force a token refresh (called on 401 responses).
@@ -136,9 +148,14 @@ impl SaxoAuth {
             .refresh_token
             .map(|t| SecretBox::new(Box::new(t)))
             .or_else(|| Some(SecretBox::new(Box::new(refresh_token))));
-        state.expires_at = Instant::now() + std::time::Duration::from_secs(new_state.expires_in);
+        state.expires_at = Instant::now() + Duration::from_secs(new_state.expires_in);
 
         Ok(state.access_token.expose_secret().clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn expire_in(&self, left: Duration) {
+        self.state.lock().await.expires_at = Instant::now() + left;
     }
 
     /// Exchange a refresh token for a new access token.

@@ -21,6 +21,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use super::auth::EXPIRY_BUFFER;
 use super::delta::SnapshotStore;
 use super::error::SaxoError;
 use super::http::SaxoHttpClient;
@@ -51,10 +52,12 @@ const SAXO_LIVE_WS_URL: &str = "wss://live-streaming.saxobank.com/oapi/streaming
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Fraction of token lifetime at which to trigger re-authorization.
-const TOKEN_REAUTH_FRACTION: f64 = 0.75;
+/// How long before its token expires a stream is given a new one. Saxo's tokens last
+/// 20 minutes.
+const TOKEN_REAUTH_MARGIN: Duration = Duration::from_secs(300);
 
-const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 1200;
+/// Least time between two attempts to give a stream a new token.
+const TOKEN_REAUTH_PAUSE: Duration = Duration::from_secs(30);
 
 const BALANCE_REFERENCE_ID: &str = "balance_account";
 const ORDER_REFERENCE_ID: &str = "orders_account";
@@ -158,7 +161,8 @@ pub struct SaxoWebSocketProvider {
     platform: TradingPlatform,
     snapshot_store: Arc<SnapshotStore>,
     subscriptions: Arc<Mutex<HashMap<String, SubscriptionEntry>>>,
-    cancel_token: CancellationToken,
+    /// Ends the tasks of the current connection. Each connection has its own.
+    connection: parking_lot::Mutex<CancellationToken>,
     context_id: Arc<Mutex<Option<String>>>,
     event_tx: Arc<RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     http_client: Arc<SaxoHttpClient>,
@@ -167,7 +171,7 @@ pub struct SaxoWebSocketProvider {
     account_key: String,
     stored_config: Arc<RwLock<Option<ProviderConfig>>>,
     /// Set to have limit closes checked whenever a position changes.
-    adapter: Option<Arc<dyn TradingAdapter>>,
+    adapter: Option<Arc<SaxoAdapter>>,
 }
 
 impl SaxoWebSocketProvider {
@@ -190,7 +194,7 @@ impl SaxoWebSocketProvider {
             platform,
             snapshot_store: Arc::new(SnapshotStore::new()),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
-            cancel_token: CancellationToken::new(),
+            connection: parking_lot::Mutex::new(CancellationToken::new()),
             context_id: Arc::new(Mutex::new(None)),
             event_tx: Arc::new(RwLock::new(None)),
             http_client: Arc::new(http_client),
@@ -202,9 +206,13 @@ impl SaxoWebSocketProvider {
         })
     }
 
-    /// Cancel limit closes through `adapter` once their position has gone.
+    /// Cancel limit closes through `adapter` once their position has gone, and share
+    /// its access token.
+    ///
+    /// Saxo accepts a refresh token once, so of two copies only one could be renewed.
     #[must_use]
-    pub fn with_adapter(mut self, adapter: Arc<dyn TradingAdapter>) -> Self {
+    pub fn with_adapter(mut self, adapter: Arc<SaxoAdapter>) -> Self {
+        self.http_client = adapter.http_client();
         self.adapter = Some(adapter);
         self
     }
@@ -379,6 +387,15 @@ impl SaxoWebSocketProvider {
         Ok(())
     }
 
+    /// Delete the order subscription of a connection that has ended. Saxo allows two,
+    /// and counts this one for about a minute more.
+    async fn delete_order_subscription(&self, context_id: &str) {
+        let path = format!("/ens/v1/activities/subscriptions/{context_id}/{ORDER_REFERENCE_ID}");
+        if let Err(e) = self.http_client.delete(&path).await {
+            debug!(error = %e, "Failed to delete the last Saxo order subscription");
+        }
+    }
+
     /// Subscribe to net positions, without their prices: an update then means
     /// that a position changed, whatever changed it.
     async fn subscribe_net_positions(&self, context_id: &str) -> Result<(), SaxoError> {
@@ -408,7 +425,12 @@ impl SaxoWebSocketProvider {
     }
 
     /// Check the limit closes now, and again whenever `positions_changed`.
-    async fn watch_limit_closes(&self, context_id: &str, positions_changed: Arc<Notify>) {
+    async fn watch_limit_closes(
+        &self,
+        context_id: &str,
+        positions_changed: Arc<Notify>,
+        connection: CancellationToken,
+    ) {
         let Some(adapter) = self.adapter.clone() else {
             return;
         };
@@ -423,11 +445,17 @@ impl SaxoWebSocketProvider {
         tokio::spawn(run_limit_close_checks(
             adapter,
             positions_changed,
-            self.cancel_token.clone(),
+            connection,
         ));
     }
 
-    async fn create_initial_subscriptions(&self, symbols: &[String], context_id: &str) {
+    /// Returns an error if order events could not be subscribed to. Any other failure
+    /// is only logged.
+    async fn create_initial_subscriptions(
+        &self,
+        symbols: &[String],
+        context_id: &str,
+    ) -> Result<(), SaxoError> {
         for symbol in symbols {
             if let Err(e) = self.subscribe_symbol(symbol, context_id).await {
                 warn!(
@@ -438,9 +466,10 @@ impl SaxoWebSocketProvider {
             }
         }
 
+        let subscriptions = self.subscriptions.lock().await.len();
         info!(
             platform = %self.platform,
-            subscriptions = self.snapshot_store.len(),
+            subscriptions,
             "Saxo price subscriptions created"
         );
 
@@ -450,44 +479,19 @@ impl SaxoWebSocketProvider {
                 "Failed to create Saxo balance subscription — margin monitoring disabled"
             );
         }
-        if let Err(e) = self.subscribe_orders(context_id).await {
-            error!(
-                error = %e,
-                "Failed to create Saxo order subscription — the strategy will not hear of fills or cancellations"
-            );
-        }
+        self.subscribe_orders(context_id).await
     }
 
-    /// Start the internal trading stream for order events.
-    ///
-    /// Saxo order events flow through the main WebSocket stream via the order
-    /// subscription (`/ens/v1/activities/subscriptions`). The registry automatically
-    /// forwards `WsMessage::Order` events to the internal broadcast channel,
-    /// so a separate internal stream is not needed.
-    pub fn connect_internal_trading_stream(
+    /// Open a connection and subscribe on it.
+    async fn open_stream(
         &self,
-        _internal_tx: tokio::sync::broadcast::Sender<InternalTradingEvent>,
-        _cancel_token: CancellationToken,
-        platform: TradingPlatform,
-    ) -> Result<(), WebSocketError> {
-        debug!(
-            platform = %platform,
-            "Saxo order events flow through main stream — no separate internal stream needed"
-        );
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl WebSocketProvider for SaxoWebSocketProvider {
-    async fn connect(&self, config: ProviderConfig) -> Result<EventStream, WebSocketError> {
-        *self.stored_config.write().await = Some(config.clone());
-
-        let context_id = uuid::Uuid::new_v4().to_string();
-        {
-            let mut ctx = self.context_id.lock().await;
-            *ctx = Some(context_id.clone());
-        }
+        config: &ProviderConfig,
+        reconnecting: bool,
+    ) -> Result<EventStream, WebSocketError> {
+        let connection = CancellationToken::new();
+        std::mem::replace(&mut *self.connection.lock(), connection.clone()).cancel();
+        // They went with the last connection.
+        self.subscriptions.lock().await.clear();
 
         let instrument_map = SaxoInstrumentMap::load(&self.http_client, &["FxSpot"])
             .await
@@ -500,10 +504,18 @@ impl WebSocketProvider for SaxoWebSocketProvider {
             *map = Some(instrument_map);
         }
 
-        let token =
-            self.http_client.auth().access_token().await.map_err(|e| {
-                WebSocketError::ConfigError(format!("Failed to get Saxo token: {e}"))
-            })?;
+        let (token, token_expires_at) = self
+            .http_client
+            .auth()
+            .token_lasting(EXPIRY_BUFFER)
+            .await
+            .map_err(|e| WebSocketError::ConfigError(format!("Failed to get Saxo token: {e}")))?;
+
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let last_context_id = self.context_id.lock().await.replace(context_id.clone());
+        if let Some(last) = last_context_id {
+            self.delete_order_subscription(&last).await;
+        }
 
         let ws_connect_url = format!("{}/connect?contextId={}", self.ws_url, context_id);
         let request = Request::builder()
@@ -535,59 +547,51 @@ impl WebSocketProvider for SaxoWebSocketProvider {
         let (tx, rx) = mpsc::unbounded_channel();
         *self.event_tx.write().await = Some(tx);
 
-        self.create_initial_subscriptions(&config.symbols, &context_id)
-            .await;
+        if let Err(e) = self
+            .create_initial_subscriptions(&config.symbols, &context_id)
+            .await
+        {
+            if reconnecting {
+                // Tried again: the strategy would think the broker is back, and miss its fills.
+                return Err(WebSocketError::ConnectionFailed(e.to_string()));
+            }
+            error!(
+                error = %e,
+                "Failed to create Saxo order subscription — the strategy will not hear of fills or cancellations"
+            );
+        }
 
         let positions_changed = Arc::new(Notify::new());
-        self.watch_limit_closes(&context_id, Arc::clone(&positions_changed))
-            .await;
+        self.watch_limit_closes(
+            &context_id,
+            Arc::clone(&positions_changed),
+            connection.clone(),
+        )
+        .await;
 
         let (ws_write, ws_read) = ws_stream.split();
 
-        let reader_cancel = self.cancel_token.clone();
-        let reader_store = self.snapshot_store.clone();
-        let reader_subs = self.subscriptions.clone();
-        let reader_event_tx = self.event_tx.clone();
-        let reader_platform = self.platform;
-        let reader_instrument_map = self.instrument_map.clone();
+        tokio::spawn(run_frame_reader(
+            ws_read,
+            FrameReaderContext {
+                snapshot_store: self.snapshot_store.clone(),
+                subscriptions: self.subscriptions.clone(),
+                event_tx: self.event_tx.clone(),
+                platform: self.platform,
+                cancel_token: connection.clone(),
+                heartbeat_timeout: HEARTBEAT_TIMEOUT,
+                instrument_map: self.instrument_map.clone(),
+                positions_changed,
+            },
+        ));
 
-        tokio::spawn(async move {
-            run_frame_reader(
-                ws_read,
-                FrameReaderContext {
-                    snapshot_store: reader_store,
-                    subscriptions: reader_subs,
-                    event_tx: reader_event_tx,
-                    platform: reader_platform,
-                    cancel_token: reader_cancel,
-                    heartbeat_timeout: HEARTBEAT_TIMEOUT,
-                    instrument_map: reader_instrument_map,
-                    positions_changed,
-                },
-            )
-            .await;
-        });
-
-        let reauth_cancel = self.cancel_token.clone();
-        let reauth_http = self.http_client.clone();
-        let reauth_context_id = context_id.clone();
-        let reauth_ws_url = self.ws_url.clone();
-        let reauth_platform = self.platform;
-
-        let reauth_interval =
-            Duration::from_secs(DEFAULT_TOKEN_LIFETIME_SECS).mul_f64(TOKEN_REAUTH_FRACTION);
-
-        tokio::spawn(async move {
-            run_token_reauth(
-                reauth_http,
-                reauth_context_id,
-                reauth_ws_url,
-                reauth_platform,
-                reauth_cancel,
-                reauth_interval,
-            )
-            .await;
-        });
+        tokio::spawn(run_token_reauth(
+            self.http_client.clone(),
+            reauth_url(&self.ws_url, &context_id),
+            self.platform,
+            connection,
+            token_expires_at,
+        ));
 
         drop(ws_write);
 
@@ -599,11 +603,48 @@ impl WebSocketProvider for SaxoWebSocketProvider {
         Ok(rx)
     }
 
+    /// Start the internal trading stream for order events.
+    ///
+    /// Saxo order events flow through the main WebSocket stream via the order
+    /// subscription (`/ens/v1/activities/subscriptions`). The registry automatically
+    /// forwards `WsMessage::Order` events to the internal broadcast channel,
+    /// so a separate internal stream is not needed.
+    pub fn connect_internal_trading_stream(
+        &self,
+        _internal_tx: tokio::sync::broadcast::Sender<InternalTradingEvent>,
+        _cancel_token: CancellationToken,
+        platform: TradingPlatform,
+    ) -> Result<(), WebSocketError> {
+        debug!(
+            platform = %platform,
+            "Saxo order events flow through main stream — no separate internal stream needed"
+        );
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl WebSocketProvider for SaxoWebSocketProvider {
+    async fn connect(&self, config: ProviderConfig) -> Result<EventStream, WebSocketError> {
+        *self.stored_config.write().await = Some(config.clone());
+
+        self.open_stream(&config, false).await
+    }
+
     async fn subscribe(
         &self,
         symbols: Vec<String>,
         _event_types: Vec<String>,
     ) -> Result<(), WebSocketError> {
+        // Kept for a reconnect, whatever becomes of the request.
+        if let Some(config) = self.stored_config.write().await.as_mut() {
+            for symbol in &symbols {
+                if !config.symbols.contains(symbol) {
+                    config.symbols.push(symbol.clone());
+                }
+            }
+        }
+
         let context_id = {
             let ctx = self.context_id.lock().await;
             ctx.clone().ok_or_else(|| {
@@ -626,6 +667,10 @@ impl WebSocketProvider for SaxoWebSocketProvider {
     }
 
     async fn unsubscribe(&self, symbols: Vec<String>) -> Result<(), WebSocketError> {
+        if let Some(config) = self.stored_config.write().await.as_mut() {
+            config.symbols.retain(|symbol| !symbols.contains(symbol));
+        }
+
         let context_id = {
             let ctx = self.context_id.lock().await;
             ctx.clone().ok_or_else(|| {
@@ -652,7 +697,7 @@ impl WebSocketProvider for SaxoWebSocketProvider {
     }
 
     async fn disconnect(&self) -> Result<(), WebSocketError> {
-        self.cancel_token.cancel();
+        self.connection.lock().cancel();
         info!(
             platform = %self.platform,
             "Saxo streaming disconnected"
@@ -665,7 +710,7 @@ impl WebSocketProvider for SaxoWebSocketProvider {
             WebSocketError::ConnectionClosed("Cannot reconnect: no stored config".to_string())
         })?;
 
-        self.connect(config).await
+        self.open_stream(&config, true).await
     }
 }
 
@@ -708,7 +753,7 @@ async fn run_frame_reader(
     let mut margin_monitor = MarginMonitor::new();
     let mut disconnect_error: Option<String> = None;
 
-    loop {
+    'connection: loop {
         tokio::select! {
             () = ctx.cancel_token.cancelled() => {
                 info!(platform = %ctx.platform, "Saxo frame reader cancelled");
@@ -731,7 +776,7 @@ async fn run_frame_reader(
                                         ctx.positions_changed.notify_one();
                                         continue;
                                     }
-                                    process_message(
+                                    let ended = process_message(
                                         &message,
                                         &ctx.snapshot_store,
                                         &ctx.subscriptions,
@@ -741,6 +786,10 @@ async fn run_frame_reader(
                                         &ctx.instrument_map,
                                     )
                                     .await;
+                                    if ended.is_some() {
+                                        disconnect_error = ended;
+                                        break 'connection;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -791,6 +840,7 @@ async fn run_frame_reader(
     ctx.cancel_token.cancel();
 }
 
+/// Returns why the connection must be replaced, if Saxo asks for that.
 async fn process_message(
     message: &super::streaming::SaxoMessage,
     snapshot_store: &SnapshotStore,
@@ -799,10 +849,9 @@ async fn process_message(
     platform: TradingPlatform,
     margin_monitor: &mut MarginMonitor,
     instrument_map: &RwLock<Option<SaxoInstrumentMap>>,
-) {
+) -> Option<String> {
     if message.is_control() {
-        handle_control_message(message, snapshot_store, platform);
-        return;
+        return handle_control_message(message, platform);
     }
 
     let payload: serde_json::Value = match message.deserialize_json() {
@@ -813,7 +862,7 @@ async fn process_message(
                 error = %e,
                 "Failed to deserialize Saxo data payload"
             );
-            return;
+            return None;
         }
     };
 
@@ -837,6 +886,7 @@ async fn process_message(
             .await;
         }
     }
+    None
 }
 
 async fn process_price_update(
@@ -1199,18 +1249,18 @@ async fn process_order_activities(
     }
 }
 
+/// Returns why the connection must be replaced, if Saxo asks for that.
 fn handle_control_message(
     message: &super::streaming::SaxoMessage,
-    snapshot_store: &SnapshotStore,
     platform: TradingPlatform,
-) {
+) -> Option<String> {
     match message.reference_id.as_str() {
         "_heartbeat" => {
             let entries: Vec<HeartbeatEntry> = match message.deserialize_json() {
                 Ok(v) => v,
                 Err(e) => {
                     debug!(error = %e, "Failed to parse heartbeat payload");
-                    return;
+                    return None;
                 }
             };
 
@@ -1235,19 +1285,15 @@ fn handle_control_message(
                 }
             }
         }
+        // Saxo sends nothing more on the subscriptions it names. A new connection
+        // replaces them all.
         "_resetsubscriptions" => {
-            warn!(
-                platform = %platform,
-                "Saxo server requested subscription reset — clearing snapshots"
-            );
-            // The snapshot store will be rebuilt when subscriptions are re-created
-            let _ = snapshot_store;
+            warn!(platform = %platform, "Saxo asked for a subscription reset — reconnecting");
+            return Some("Saxo asked for a subscription reset".to_string());
         }
         "_disconnect" => {
-            warn!(
-                platform = %platform,
-                "Saxo server requested disconnect"
-            );
+            warn!(platform = %platform, "Saxo asked for a disconnect — reconnecting");
+            return Some("Saxo asked for a disconnect".to_string());
         }
         other => {
             debug!(
@@ -1257,65 +1303,75 @@ fn handle_control_message(
             );
         }
     }
+    None
 }
 
+/// Where a stream's new token is sent: its own address, over HTTP.
+fn reauth_url(ws_url: &str, context_id: &str) -> String {
+    let url = ws_url.replacen("ws", "http", 1);
+    format!("{url}/authorize?contextId={context_id}")
+}
+
+/// Give the stream a new token before the one it has expires: Saxo ends a stream whose
+/// token has expired.
 async fn run_token_reauth(
     http_client: Arc<SaxoHttpClient>,
-    context_id: String,
-    ws_url: String,
+    url: String,
     platform: TradingPlatform,
-    cancel_token: CancellationToken,
-    interval: Duration,
+    connection: CancellationToken,
+    expires_at: tokio::time::Instant,
 ) {
+    let until_due = |expires_at: tokio::time::Instant| {
+        expires_at
+            .duration_since(tokio::time::Instant::now())
+            .saturating_sub(TOKEN_REAUTH_MARGIN)
+    };
+    let mut wait = until_due(expires_at);
     loop {
         tokio::select! {
-            () = cancel_token.cancelled() => {
+            () = connection.cancelled() => {
                 debug!(platform = %platform, "Token re-auth task cancelled");
-                break;
+                return;
             }
-            () = tokio::time::sleep(interval) => {
-                match http_client.auth().access_token().await {
-                    Ok(token) => {
-                        let url = format!(
-                            "{ws_url}/authorize?contextId={context_id}"
-                        );
-                        let result = reqwest::Client::new()
-                            .put(&url)
-                            .header(AUTHORIZATION, format!("Bearer {token}"))
-                            .send()
-                            .await;
-
-                        match result {
-                            Ok(resp) if resp.status().is_success() => {
-                                debug!(platform = %platform, "Saxo streaming token re-authorized");
-                            }
-                            Ok(resp) => {
-                                warn!(
-                                    platform = %platform,
-                                    status = %resp.status(),
-                                    "Saxo streaming re-auth failed"
-                                );
-                            }
-                            Err(e) => {
-                                warn!(
-                                    platform = %platform,
-                                    error = %e,
-                                    "Saxo streaming re-auth HTTP error"
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            platform = %platform,
-                            error = %e,
-                            "Failed to get token for re-auth"
-                        );
-                    }
-                }
-            }
+            () = tokio::time::sleep(wait) => {}
         }
+        wait = match reauthorize(&http_client, &url).await {
+            Ok(expires_at) => {
+                debug!(platform = %platform, "Saxo streaming token re-authorized");
+                until_due(expires_at).max(TOKEN_REAUTH_PAUSE)
+            }
+            Err(SaxoError::TokenExpired) => {
+                warn!(
+                    platform = %platform,
+                    "No Saxo refresh token — the stream ends when its access token expires, and cannot come back"
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(platform = %platform, error = %e, "Saxo streaming re-auth failed, will retry");
+                TOKEN_REAUTH_PAUSE
+            }
+        };
     }
+}
+
+/// Send the stream at `url` a token with time left on it. Returns when that expires.
+async fn reauthorize(
+    http_client: &SaxoHttpClient,
+    url: &str,
+) -> Result<tokio::time::Instant, SaxoError> {
+    let (token, expires_at) = http_client
+        .auth()
+        .token_lasting(TOKEN_REAUTH_MARGIN)
+        .await?;
+    reqwest::Client::new()
+        .put(url)
+        .timeout(TOKEN_REAUTH_PAUSE)
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(expires_at)
 }
 
 /// Generate a reference ID from a symbol (e.g., "EURUSD:FxSpot" -> "price_eurusd_fxspot").
@@ -1358,9 +1414,12 @@ fn snapshot_to_quote(snapshot: &serde_json::Value, symbol: &str) -> Option<Quote
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrecy::SecretBox;
     use tektii_gateway_core::models::{Position, Side};
     use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
     use tektii_gateway_test_support::models::{test_order, test_position};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn reference_id_generation() {
@@ -1492,6 +1551,64 @@ mod tests {
             "Status": "Placed"
         });
         assert!(translate_order_activity(&snapshot, &map).is_none());
+    }
+
+    /// Saxo ends a stream whose token has expired.
+    #[tokio::test]
+    async fn a_stream_is_given_a_new_token_before_its_own_expires() {
+        let saxo = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/connect/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "new-token", "refresh_token": "new-refresh-token",
+                "token_type": "Bearer", "expires_in": 1200
+            })))
+            .mount(&saxo)
+            .await;
+        let (sent, mut received) = mpsc::unbounded_channel();
+        Mock::given(method("PUT"))
+            .respond_with(move |request: &wiremock::Request| {
+                sent.send(request.clone()).unwrap();
+                ResponseTemplate::new(202)
+            })
+            .mount(&saxo)
+            .await;
+        let secret = |s: &str| SecretBox::new(Box::new(s.to_string()));
+        let credentials = SaxoCredentials {
+            client_id: "id".to_string(),
+            client_secret: secret("secret"),
+            account_key: "account".to_string(),
+            access_token: Some(secret("old-token")),
+            refresh_token: Some(secret("old-refresh-token")),
+            rest_url: None,
+            auth_url: Some(saxo.uri()),
+            ws_url: None,
+            precheck_orders: None,
+        };
+        let http_client = SaxoHttpClient::new(&credentials, TradingPlatform::SaxoSim).unwrap();
+        http_client.auth().expire_in(TOKEN_REAUTH_MARGIN).await;
+        let connection = CancellationToken::new();
+
+        tokio::spawn(run_token_reauth(
+            Arc::new(http_client),
+            reauth_url(&saxo.uri().replacen("http", "ws", 1), "context-1"),
+            TradingPlatform::SaxoSim,
+            connection.clone(),
+            tokio::time::Instant::now() + TOKEN_REAUTH_MARGIN,
+        ));
+
+        let request = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .expect("the stream was given no new token")
+            .unwrap();
+        assert_eq!(request.url.path(), "/authorize");
+        assert_eq!(request.url.query(), Some("contextId=context-1"));
+        assert_eq!(request.headers["Authorization"], "Bearer new-token");
+        assert_eq!(
+            reauth_url(SAXO_SIM_WS_URL, "1"),
+            "https://sim-streaming.saxobank.com/sim/oapi/streaming/ws/authorize?contextId=1"
+        );
+        connection.cancel();
     }
 
     /// Saxo allows 120 requests a minute, which the strategy needs a share of.
