@@ -46,14 +46,15 @@ use tektii_gateway_core::models::{
 /// Maximum length for Saxo `ExternalReference` field.
 const MAX_EXTERNAL_REFERENCE_LEN: usize = 50;
 
-const DEFAULT_ASSET_TYPES: &[&str] = &["FxSpot", "CfdOnIndex", "CfdOnStock", "CfdOnFutures"];
+/// What the gateway can trade, and so what its stream must know.
+pub(crate) const ASSET_TYPES: &[&str] = &["FxSpot", "CfdOnIndex", "CfdOnStock", "CfdOnFutures"];
 
 /// Saxo Bank REST API adapter implementing `TradingAdapter`.
 pub struct SaxoAdapter {
     /// Authenticated HTTP client with auto-refresh.
     http_client: Arc<SaxoHttpClient>,
     /// Bidirectional symbol <-> UIC map.
-    instrument_map: SaxoInstrumentMap,
+    instrument_map: Arc<SaxoInstrumentMap>,
     /// Saxo account key (from credentials).
     account_key: String,
     /// Saxo client key (loaded at startup).
@@ -99,7 +100,7 @@ impl SaxoAdapter {
     ) -> Result<Self, SaxoError> {
         let http_client = Arc::new(SaxoHttpClient::new(credentials, platform)?);
 
-        let instrument_map = SaxoInstrumentMap::load(&http_client, DEFAULT_ASSET_TYPES).await?;
+        let instrument_map = SaxoInstrumentMap::load(&http_client, ASSET_TYPES).await?;
         if instrument_map.is_empty() {
             return Err(SaxoError::Config(
                 "No instruments loaded from Saxo API".to_string(),
@@ -144,7 +145,7 @@ impl SaxoAdapter {
 
         Ok(Self {
             http_client,
-            instrument_map,
+            instrument_map: Arc::new(instrument_map),
             account_key: credentials.account_key.clone(),
             client_key,
             capabilities: SaxoCapabilities::new(),
@@ -191,6 +192,11 @@ impl SaxoAdapter {
     /// The client that holds the access token, for the stream to share.
     pub(crate) fn http_client(&self) -> Arc<SaxoHttpClient> {
         Arc::clone(&self.http_client)
+    }
+
+    /// Every instrument the gateway can trade, for the stream to share.
+    pub(crate) fn instrument_map(&self) -> Arc<SaxoInstrumentMap> {
+        Arc::clone(&self.instrument_map)
     }
 
     async fn check_circuit_breaker(&self) -> GatewayResult<()> {

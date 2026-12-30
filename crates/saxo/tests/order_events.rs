@@ -5,9 +5,10 @@
 
 mod helpers;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use helpers::{frame, saxo_client_json, saxo_instruments_json, test_credentials};
+use helpers::{frame, test_adapter, test_credentials};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -33,16 +34,7 @@ struct Stream {
 impl Stream {
     async fn connect() -> Self {
         let server = MockServer::start().await;
-        let instruments = saxo_instruments_json(&[(21, "FxSpot", "EURUSD")]);
-        mount_json(&server, "GET", "/ref/v1/instruments", 200, instruments).await;
-        mount_json(
-            &server,
-            "GET",
-            "/port/v1/clients/me",
-            200,
-            saxo_client_json(),
-        )
-        .await;
+        let adapter = test_adapter(&server, &server.uri()).await;
         mount_json(
             &server,
             "POST",
@@ -66,6 +58,7 @@ impl Stream {
         };
         let events = SaxoWebSocketProvider::new(&credentials, TradingPlatform::SaxoSim)
             .unwrap()
+            .with_adapter(Arc::new(adapter))
             .connect(config)
             .await
             .unwrap();
@@ -215,6 +208,41 @@ async fn every_way_an_order_can_change_or_end_reaches_the_strategy() {
 
         let (got, order) = stream.next_order().await;
         assert_eq!((got, order.status), (event, order_status), "{status}");
+    }
+}
+
+/// The gateway sends orders for all of these, not only spot FX.
+#[tokio::test]
+async fn cfd_order_events_reach_the_strategy() {
+    let mut stream = Stream::connect().await;
+
+    for (uic, asset_type, symbol) in [
+        (101, "CfdOnIndex", "US500:CfdOnIndex"),
+        (201, "CfdOnStock", "AAPL:CfdOnStock"),
+        (301, "CfdOnFutures", "OIL:CfdOnFutures"),
+    ] {
+        let cfd = |overrides: Value| {
+            let mut order = activity(&json!({
+                "Amount": 0.01, "AssetType": asset_type, "Price": 26368.0, "Uic": uic
+            }));
+            merge_json(&mut order, &overrides);
+            order
+        };
+        stream.send(&json!([
+            cfd(json!({})),
+            cfd(json!({"Status": "FinalFill", "FilledAmount": 0.01, "AveragePrice": 26633.47})),
+            cfd(json!({"Status": "Cancelled"})),
+        ]));
+
+        let (event, order) = stream.next_order().await;
+        assert_eq!(event, OrderEventType::OrderCreated);
+        assert_eq!(order.symbol, symbol);
+        let (event, order) = stream.next_order().await;
+        assert_eq!(event, OrderEventType::OrderFilled);
+        assert_eq!(order.symbol, symbol);
+        assert_eq!(order.filled_quantity, dec!(0.01));
+        assert_eq!(order.average_fill_price, Some(dec!(26633.47)));
+        assert_eq!(stream.next_order().await.0, OrderEventType::OrderCancelled);
     }
 }
 

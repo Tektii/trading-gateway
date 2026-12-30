@@ -29,6 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+const INSTRUMENTS: &str = "/ref/v1/instruments";
 const PRICES: &str = "/trade/v1/infoprices/subscriptions";
 const ACTIVITIES: &str = "/ens/v1/activities/subscriptions";
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -46,7 +47,12 @@ impl Saxo {
         let rest = MockServer::start().await;
         let instruments =
             saxo_instruments_json(&[(21, "FxSpot", "EURUSD"), (31, "FxSpot", "GBPUSD")]);
-        mount_json(&rest, "GET", "/ref/v1/instruments", 200, instruments).await;
+        mount_json(&rest, "GET", INSTRUMENTS, 200, instruments).await;
+        Self::on(rest).await
+    }
+
+    /// With the instruments that `rest` already lists.
+    async fn on(rest: MockServer) -> Self {
         mount_json(&rest, "GET", "/port/v1/clients/me", 200, saxo_client_json()).await;
         let price = json!({
             "ContextId": "", "ReferenceId": "", "InactivityTimeout": 30, "RefreshRate": 1000,
@@ -185,6 +191,32 @@ async fn prices_and_order_events_carry_on_after_each_dropped_connection() {
     );
 }
 
+/// Loading the instruments again takes seconds in which the strategy hears of no fill.
+#[tokio::test]
+async fn a_cfd_has_prices_again_after_a_drop_without_its_instruments_loaded_again() {
+    let (rest, base_url) = start_mock_server().await;
+    let adapter = Arc::new(test_adapter(&rest, &base_url).await);
+    let saxo = Saxo::on(rest).await;
+    let provider = saxo.provider().with_adapter(adapter);
+    let config = ProviderConfig {
+        symbols: vec!["US500:CfdOnIndex".to_string()],
+        ..config()
+    };
+
+    let (events, socket) = tokio::join!(provider.connect(config), saxo.accept());
+    let mut events = events.unwrap();
+    drop(socket);
+    assert_ended(&mut events).await;
+    let (events, _socket) = saxo.reconnect(&provider).await;
+    let _events = events.unwrap();
+
+    let uics: Vec<u64> = saxo.asked(PRICES).await.iter().map(|p| p.1).collect();
+    assert_eq!(uics, [101, 101]);
+    let requests = saxo.rest.received_requests().await.unwrap();
+    let loads = requests.iter().filter(|r| r.url.path() == INSTRUMENTS);
+    assert_eq!(loads.count(), 4, "one for each asset type, by the adapter");
+}
+
 /// Saxo allows two order subscriptions, and counts one for about a minute after its
 /// connection dropped. Left there, the third connection in that time has none.
 #[tokio::test]
@@ -299,10 +331,7 @@ async fn the_stream_and_the_adapter_refresh_the_token_together() {
         .await;
     for (url, body) in [
         ("/port/v1/balances/me", saxo_balance_json()),
-        (
-            "/ref/v1/instruments",
-            saxo_instruments_json(&[(21, "FxSpot", "EURUSD")]),
-        ),
+        (ACTIVITIES, json!({"Snapshot": {"Data": []}})),
     ] {
         Mock::given(path(url))
             .and(header("Authorization", "Bearer second-token"))
@@ -326,4 +355,11 @@ async fn the_stream_and_the_adapter_refresh_the_token_together() {
     timeout(TIMEOUT, saxo.connect(&provider))
         .await
         .expect("the stream could not get a token");
+
+    let requests = saxo.rest.received_requests().await.unwrap();
+    let asked = requests.iter().find(|r| r.url.path() == ACTIVITIES);
+    assert_eq!(
+        asked.unwrap().headers["Authorization"],
+        "Bearer second-token"
+    );
 }

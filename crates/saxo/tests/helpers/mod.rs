@@ -12,7 +12,7 @@ use tektii_gateway_saxo::{SaxoAdapter, SaxoCredentials};
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::wiremock_helpers::merge_json;
 use tokio::sync::broadcast;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Create a `SaxoAdapter` pointed at a wiremock server (precheck disabled).
@@ -29,22 +29,20 @@ pub async fn test_adapter_with_precheck(server: &MockServer, base_url: &str) -> 
 
 /// Mount the instrument-loading and client-key endpoints needed by `SaxoAdapter::new()`.
 async fn mount_startup_mocks(server: &MockServer) {
-    // The adapter loads instruments 4 times (one per asset type), each hitting
-    // /ref/v1/instruments?AssetTypes=X&$top=1000&$skip=0.
-    // We return ALL instruments in every response — duplicates are harmlessly ignored
-    // by the instrument map (which deduplicates by symbol).
-    let all_instruments = saxo_instruments_json(&[
+    for (uic, asset_type, symbol) in [
         (21, "FxSpot", "EURUSD"),
         (101, "CfdOnIndex", "US500"),
         (201, "CfdOnStock", "AAPL"),
         (301, "CfdOnFutures", "OIL"),
-    ]);
-
-    Mock::given(method("GET"))
-        .and(path("/ref/v1/instruments"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(&all_instruments))
-        .mount(server)
-        .await;
+    ] {
+        let instruments = saxo_instruments_json(&[(uic, asset_type, symbol)]);
+        Mock::given(method("GET"))
+            .and(path("/ref/v1/instruments"))
+            .and(query_param("AssetTypes", asset_type))
+            .respond_with(ResponseTemplate::new(200).set_body_json(instruments))
+            .mount(server)
+            .await;
+    }
 
     Mock::given(method("GET"))
         .and(path("/port/v1/clients/me"))
