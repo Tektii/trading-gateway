@@ -9,8 +9,8 @@ use super::instruments::SaxoInstrumentMap;
 use super::types::{
     SaxoBalanceResponse, SaxoChartDataPoint, SaxoChartResponse, SaxoClientResponse,
     SaxoClosedPosition, SaxoClosedPositionsResponse, SaxoDuration, SaxoInfoPriceResponse,
-    SaxoModifyOrderRequest, SaxoNetPosition, SaxoNetPositionsResponse, SaxoOrder,
-    SaxoOrderDuration, SaxoOrderRequest, SaxoOrderResponse, SaxoOrdersResponse,
+    SaxoModifyOrderRequest, SaxoModifyOrderResponse, SaxoNetPosition, SaxoNetPositionsResponse,
+    SaxoOrder, SaxoOrderDuration, SaxoOrderRequest, SaxoOrderResponse, SaxoOrdersResponse,
     SaxoPrecheckResponse, SaxoRelatedOrderRequest,
 };
 
@@ -635,6 +635,77 @@ impl SaxoAdapter {
         })
     }
 
+    /// Read an open order as Saxo sends it.
+    async fn find_open_order(&self, order_id: &str) -> GatewayResult<SaxoOrder> {
+        self.check_circuit_breaker().await?;
+
+        let result: Result<SaxoOrdersResponse, SaxoError> =
+            self.http_client.get("/port/v1/orders/me").await;
+
+        if let Err(ref err) = result {
+            let api_err = SaxoError::to_gateway_error_ref(err);
+            self.record_if_outage(&api_err).await;
+        }
+
+        let resp = result.map_err(GatewayError::from)?;
+
+        self.record_bracket_legs_in(&resp.data);
+
+        resp.data
+            .into_iter()
+            .find(|o| o.order_id == order_id)
+            .ok_or_else(|| GatewayError::OrderNotFound {
+                id: order_id.to_string(),
+            })
+    }
+
+    /// Put the requested changes on `order`.
+    ///
+    /// A field that means nothing for this kind of order is an error: Saxo would
+    /// accept the rest, and the caller would think it had been changed.
+    fn apply_modify(order: &mut SaxoOrder, request: &ModifyOrderRequest) -> GatewayResult<()> {
+        use tektii_gateway_core::models::OrderType;
+
+        let order_type = Self::from_saxo_order_type(&order.order_type)?;
+        let has_limit = matches!(order_type, OrderType::Limit | OrderType::StopLimit);
+        let has_stop = matches!(
+            order_type,
+            OrderType::Stop | OrderType::StopLimit | OrderType::TrailingStop
+        );
+        let trails = order_type == OrderType::TrailingStop;
+
+        for (field, value, applies) in [
+            ("limit_price", request.limit_price, has_limit),
+            ("stop_price", request.stop_price, has_stop),
+            ("trailing_distance", request.trailing_distance, trails),
+            // Saxo keeps the exits as orders of their own.
+            ("stop_loss", request.stop_loss, false),
+            ("take_profit", request.take_profit, false),
+        ] {
+            if value.is_some() && !applies {
+                return Err(GatewayError::InvalidRequest {
+                    message: format!("Saxo cannot change {field} on a {} order", order.order_type),
+                    field: Some(field.to_string()),
+                });
+            }
+        }
+
+        let to_f64 = |value: Option<Decimal>| value.and_then(|d| d.to_f64());
+        if let Some(amount) = to_f64(request.quantity) {
+            order.amount = amount;
+        }
+        // Saxo triggers a stop-limit order at `Price` and limits it to `StopLimitPrice`.
+        if order_type == OrderType::StopLimit {
+            order.price = to_f64(request.stop_price).or(order.price);
+            order.stop_price = to_f64(request.limit_price).or(order.stop_price);
+        } else {
+            order.price = to_f64(request.limit_price.or(request.stop_price)).or(order.price);
+        }
+        order.trailing_stop_distance_to_market =
+            to_f64(request.trailing_distance).or(order.trailing_stop_distance_to_market);
+        Ok(())
+    }
+
     async fn precheck_order(&self, request: &SaxoOrderRequest) -> GatewayResult<()> {
         let result: Result<SaxoPrecheckResponse, SaxoError> = self
             .http_client
@@ -1005,28 +1076,8 @@ impl TradingAdapter for SaxoAdapter {
 
     #[instrument(skip(self), name = "saxo_get_order")]
     async fn get_order(&self, order_id: &str) -> GatewayResult<Order> {
-        self.check_circuit_breaker().await?;
-
-        let result: Result<SaxoOrdersResponse, SaxoError> =
-            self.http_client.get("/port/v1/orders/me").await;
-
-        if let Err(ref err) = result {
-            let api_err = SaxoError::to_gateway_error_ref(err);
-            self.record_if_outage(&api_err).await;
-        }
-
-        let resp = result.map_err(GatewayError::from)?;
-
-        self.record_bracket_legs_in(&resp.data);
-
-        resp.data
-            .iter()
-            .find(|o| o.order_id == order_id)
-            .map(|o| self.translate_order(o))
-            .transpose()?
-            .ok_or_else(|| GatewayError::OrderNotFound {
-                id: order_id.to_string(),
-            })
+        let order = self.find_open_order(order_id).await?;
+        self.translate_order(&order)
     }
 
     #[instrument(skip(self, params), name = "saxo_get_orders")]
@@ -1084,32 +1135,67 @@ impl TradingAdapter for SaxoAdapter {
         order_id: &str,
         request: &ModifyOrderRequest,
     ) -> GatewayResult<ModifyOrderResult> {
-        self.check_circuit_breaker().await?;
+        let mut changed = self.find_open_order(order_id).await?;
+        Self::apply_modify(&mut changed, request)?;
+        // Before the change is sent: afterwards, an error would say it had failed.
+        let accepted = self.translate_order(&changed)?;
 
+        // Saxo moves a trailing stop's price itself, so the one just read may be old.
+        let moves_itself = changed.trailing_stop_distance_to_market.is_some();
+        let order_price = if moves_itself && request.stop_price.is_none() {
+            None
+        } else {
+            changed.price
+        };
         let modify_request = SaxoModifyOrderRequest {
             account_key: self.account_key.clone(),
-            amount: request.quantity.and_then(|d| d.to_f64()),
-            order_price: request
-                .limit_price
-                .or(request.stop_price)
-                .and_then(|d| d.to_f64()),
-            order_duration: None,
-            trailing_stop_distance_to_market: request.trailing_distance.and_then(|d| d.to_f64()),
-            trailing_stop_step: None,
+            order_id: changed.order_id.clone(),
+            asset_type: changed.asset_type.clone(),
+            order_type: changed.order_type.clone(),
+            amount: changed.amount,
+            order_price,
+            stop_limit_price: changed.stop_price,
+            order_duration: changed.duration.clone(),
+            trailing_stop_distance_to_market: changed.trailing_stop_distance_to_market,
+            trailing_stop_step: changed.trailing_stop_step,
         };
 
-        let path = format!("/trade/v2/orders/{order_id}");
-        let result: Result<serde_json::Value, SaxoError> =
-            self.http_client.patch(&path, &modify_request).await;
+        let result: Result<SaxoModifyOrderResponse, SaxoError> = self
+            .http_client
+            .patch("/trade/v2/orders", &modify_request)
+            .await;
 
         if let Err(ref err) = result {
             let api_err = SaxoError::to_gateway_error_ref(err);
             self.record_if_outage(&api_err).await;
         }
 
-        result.map_err(GatewayError::from)?;
+        if let Some(info) = result.map_err(GatewayError::from)?.error_info {
+            let code = info.error_code.unwrap_or_default();
+            let reason = format!("{} [code: {code}]", info.message.unwrap_or_default());
+            // Saxo's way of saying that the change may still reach the market.
+            if code == "TradeNotCompleted" {
+                return Err(GatewayError::ProviderError {
+                    message: format!("Order {order_id} may or may not have changed: {reason}"),
+                    provider: Some("saxo".to_string()),
+                    source: None,
+                });
+            }
+            return Err(GatewayError::InvalidRequest {
+                message: format!("Saxo refused the change: {reason}"),
+                field: None,
+            });
+        }
 
-        let order = self.get_order(order_id).await?;
+        // The change is made, so a failed read must not report otherwise. An order
+        // that filled at its new price is no longer listed.
+        let order = match self.get_order(order_id).await {
+            Ok(order) => order,
+            Err(e) => {
+                warn!(order_id, error = %e, "Saxo order modified but not read back");
+                accepted
+            }
+        };
         Ok(ModifyOrderResult {
             order,
             previous_order_id: None,
