@@ -376,7 +376,7 @@ Each subscription specifies a platform, instrument, and event types:
 
 Supported event patterns: `quote`, `trade`, `candle_1m`, `candle_5m`, `candle_1h`, `candle_*` (wildcard), `order_update`, `position_update`, `account_update`, `trade_update`, `option_greeks`.
 
-Subscriptions decide what your strategy receives. The gateway always follows your broker's order events, because it places stop-losses and take-profits when it hears of a fill. With no subscriptions at all, nothing is held back: your strategy receives those order events too, but a real broker sends it no market data.
+Subscriptions decide what your strategy receives. The gateway follows your broker's order events whatever you subscribe to, because it places stop-losses and take-profits when it hears of a fill. With no subscriptions at all, nothing is held back: your strategy receives those order events too, but a real broker sends it no market data.
 
 ### Reconnection
 
