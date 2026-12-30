@@ -101,8 +101,8 @@ pub struct SaxoOrder {
     /// Limit/trigger price.
     #[serde(default)]
     pub price: Option<f64>,
-    /// Stop price (for `StopLimit` orders).
-    #[serde(default)]
+    /// The limit price of a `StopLimit` order, whose stop price is `price`.
+    #[serde(default, alias = "StopLimitPrice")]
     pub stop_price: Option<f64>,
     /// Trailing stop distance.
     #[serde(default)]
@@ -147,12 +147,19 @@ impl SaxoOrder {
     }
 }
 
-/// Duration (time-in-force) on a Saxo order.
-#[derive(Debug, Deserialize)]
+/// Duration (time-in-force) on a Saxo order, sent back as it was read by a modify.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SaxoDuration {
-    /// Duration type: "DayOrder", "GoodTillCancel", "ImmediateOrCancel", "FillOrKill".
+    /// Duration type: "DayOrder", "GoodTillCancel", "GoodTillDate", "ImmediateOrCancel",
+    /// "FillOrKill".
     pub duration_type: String,
+    /// When a `GoodTillDate` order expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_date_time: Option<String>,
+    /// Whether the time part of `expiration_date_time` counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_date_contains_time: Option<bool>,
 }
 
 /// A related order attached to a working order (not yet filled).
@@ -249,26 +256,45 @@ pub struct SaxoRelatedOrderRequest {
 }
 
 /// Request body for `PATCH /trade/v2/orders`.
+///
+/// Saxo asks for every field that applies to the order, not only the changed ones.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SaxoModifyOrderRequest {
     /// Account key.
     pub account_key: String,
-    /// New amount (optional).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub amount: Option<f64>,
-    /// New limit/trigger price (optional).
+    /// The order to change.
+    pub order_id: String,
+    /// Asset type (e.g., "FxSpot").
+    pub asset_type: String,
+    /// The type Saxo gives the order: it refuses some changes of type.
+    pub order_type: String,
+    /// Order amount (unsigned).
+    pub amount: f64,
+    /// Limit/trigger price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_price: Option<f64>,
-    /// New order duration (optional).
+    /// The limit price of a `StopLimit` order, whose stop price is `order_price`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub order_duration: Option<SaxoOrderDuration>,
-    /// New trailing stop distance (optional).
+    pub stop_limit_price: Option<f64>,
+    /// Order duration (time-in-force).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_duration: Option<SaxoDuration>,
+    /// Trailing stop distance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailing_stop_distance_to_market: Option<f64>,
-    /// New trailing stop step (optional).
+    /// Trailing stop step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailing_stop_step: Option<f64>,
+}
+
+/// Response from `PATCH /trade/v2/orders`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoModifyOrderResponse {
+    /// Why Saxo refused the change. Saxo documents this even for HTTP 200.
+    #[serde(default)]
+    pub error_info: Option<SaxoErrorInfo>,
 }
 
 /// Response from `POST /trade/v2/orders`.
@@ -498,13 +524,13 @@ pub struct SaxoPrecheckResponse {
     pub margin_utilization_pct: Option<f64>,
     /// Error details (present on failure).
     #[serde(default)]
-    pub error_info: Option<SaxoPrecheckError>,
+    pub error_info: Option<SaxoErrorInfo>,
 }
 
-/// Error details within a precheck failure response.
+/// Error details within a response to an order request.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct SaxoPrecheckError {
+pub struct SaxoErrorInfo {
     /// Saxo error code (e.g., `"InsufficientMargin"`).
     #[serde(default)]
     pub error_code: Option<String>,

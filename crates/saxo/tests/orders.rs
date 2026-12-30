@@ -9,9 +9,11 @@ use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::error::GatewayError;
 use tektii_gateway_core::models::{
-    ModifyOrderRequest, OrderQueryParams, OrderStatus, OrderType, Side,
+    ModifyOrderRequest, ModifyOrderResult, OrderQueryParams, OrderStatus, OrderType, Side,
 };
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
 async fn submit_market_order() {
@@ -350,39 +352,255 @@ async fn get_orders_with_symbol_filter() {
     assert_eq!(orders[0].symbol, "EURUSD:FxSpot");
 }
 
-#[tokio::test]
-async fn modify_order_success() {
-    let (server, base_url) = start_mock_server().await;
-    let adapter = test_adapter(&server, &base_url).await;
+/// The body of the only modify request the adapter sent, if it sent one.
+async fn sent_modify(server: &MockServer) -> Option<serde_json::Value> {
+    let requests = server.received_requests().await.unwrap();
+    let mut patches = requests.iter().filter(|r| r.method.as_str() == "PATCH");
+    let sent = patches.next().map(|r| r.body_json().unwrap());
+    assert!(patches.next().is_none(), "one modify, one request");
+    sent
+}
 
-    mount_json(&server, "PATCH", "/trade/v2/orders/ORD-123", 200, json!({})).await;
-
+/// Modify an open order, with Saxo giving `answer` to the modify.
+async fn modify_open_order(
+    server: &MockServer,
+    base_url: &str,
+    order: &serde_json::Value,
+    request: &ModifyOrderRequest,
+    answer: serde_json::Value,
+) -> Result<ModifyOrderResult, GatewayError> {
+    let adapter = test_adapter(server, base_url).await;
+    mount_json(server, "PATCH", "/trade/v2/orders", 200, answer).await;
     mount_json(
-        &server,
+        server,
         "GET",
         "/port/v1/orders/me",
         200,
-        json!({
-            "Data": [saxo_order_json(&json!({
-                "OrderId": "ORD-123",
-                "Price": 1.12
-            }))]
-        }),
+        json!({ "Data": [saxo_order_json(order)] }),
     )
     .await;
+    adapter.modify_order("ORD-123", request).await
+}
 
+/// The request sent for an accepted modify of an open order.
+async fn modify_request_for(
+    order: &serde_json::Value,
+    request: &ModifyOrderRequest,
+) -> serde_json::Value {
+    let (server, base_url) = start_mock_server().await;
+    let accepted = saxo_order_response_json("ORD-123");
+    modify_open_order(&server, &base_url, order, request, accepted)
+        .await
+        .unwrap();
+    sent_modify(&server).await.unwrap()
+}
+
+#[tokio::test]
+async fn modify_order_success() {
+    let (server, base_url) = start_mock_server().await;
     let request = ModifyOrderRequest {
         limit_price: Some(dec!(1.12)),
-        stop_price: None,
-        quantity: None,
-        stop_loss: None,
-        take_profit: None,
-        trailing_distance: None,
+        ..Default::default()
     };
-    let result = adapter.modify_order("ORD-123", &request).await.unwrap();
+
+    let result = modify_open_order(
+        &server,
+        &base_url,
+        &json!({ "Price": 1.12 }),
+        &request,
+        saxo_order_response_json("ORD-123"),
+    )
+    .await
+    .unwrap();
+
     assert_eq!(result.order.id, "ORD-123");
     assert_eq!(result.order.limit_price, Some(dec!(1.12)));
     assert!(result.previous_order_id.is_none()); // In-place PATCH, not cancel+replace
+}
+
+/// Saxo refuses a modify without the asset type, order type or duration, and
+/// asks for every field that applies to the order, changed or not.
+#[tokio::test]
+async fn modify_order_sends_the_whole_order_with_its_id() {
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.12)),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        modify_request_for(&json!({}), &request).await,
+        json!({
+            "AccountKey": "test-account-key",
+            "OrderId": "ORD-123",
+            "AssetType": "FxSpot",
+            "OrderType": "Limit",
+            "Amount": 100_000.0,
+            "OrderPrice": 1.12,
+            "OrderDuration": { "DurationType": "GoodTillCancel" }
+        })
+    );
+}
+
+/// Saxo refuses to turn a `Stop` into the `StopIfTraded` the gateway places.
+#[tokio::test]
+async fn modify_stop_order_keeps_its_saxo_type() {
+    let order = json!({ "OrderType": "Stop", "Price": 1.09 });
+    let request = ModifyOrderRequest {
+        stop_price: Some(dec!(1.08)),
+        quantity: Some(dec!(50000)),
+        ..Default::default()
+    };
+
+    let sent = modify_request_for(&order, &request).await;
+
+    assert_eq!(sent["OrderType"], "Stop");
+    assert_eq!(sent["OrderPrice"], json!(1.08));
+    assert_eq!(sent["Amount"], json!(50_000.0));
+}
+
+#[tokio::test]
+async fn modify_stop_limit_order_keeps_its_prices_apart() {
+    let order = json!({ "OrderType": "StopLimit", "Price": 1.11, "StopLimitPrice": 1.112 });
+    let new_limit = ModifyOrderRequest {
+        limit_price: Some(dec!(1.113)),
+        ..Default::default()
+    };
+    let new_stop = ModifyOrderRequest {
+        stop_price: Some(dec!(1.1105)),
+        ..Default::default()
+    };
+
+    for (request, trigger, limit) in [(new_limit, 1.11, 1.113), (new_stop, 1.1105, 1.112)] {
+        let sent = modify_request_for(&order, &request).await;
+        assert_eq!(
+            sent["OrderPrice"],
+            json!(trigger),
+            "the stop price triggers"
+        );
+        assert_eq!(sent["StopLimitPrice"], json!(limit));
+    }
+}
+
+/// Without its distance and step, Saxo turns a trailing stop into a plain stop.
+#[tokio::test]
+async fn modify_trailing_stop_keeps_it_trailing() {
+    let order = json!({
+        "OrderType": "TrailingStop",
+        "Price": 1.05,
+        "TrailingStopDistanceToMarket": 0.05,
+        "TrailingStopStep": 0.001
+    });
+    let request = ModifyOrderRequest {
+        quantity: Some(dec!(50000)),
+        ..Default::default()
+    };
+
+    let sent = modify_request_for(&order, &request).await;
+
+    assert_eq!(sent["TrailingStopDistanceToMarket"], json!(0.05));
+    assert_eq!(sent["TrailingStopStep"], json!(0.001));
+    assert!(sent["OrderPrice"].is_null(), "Saxo moves the price itself");
+}
+
+#[tokio::test]
+async fn modify_order_keeps_its_expiry() {
+    let duration = json!({
+        "DurationType": "GoodTillDate",
+        "ExpirationDateTime": "2027-01-08T00:00:00",
+        "ExpirationDateContainsTime": false
+    });
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.12)),
+        ..Default::default()
+    };
+
+    let sent = modify_request_for(&json!({ "Duration": duration }), &request).await;
+
+    assert_eq!(sent["OrderDuration"], duration);
+}
+
+#[tokio::test]
+async fn modify_order_fails_on_an_error_inside_a_200() {
+    let (server, base_url) = start_mock_server().await;
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.12)),
+        ..Default::default()
+    };
+    let refused = json!({ "ErrorInfo": {
+        "ErrorCode": "OnWrongSideOfMarket",
+        "Message": "Price is on wrong side of market"
+    }});
+
+    let error = modify_open_order(&server, &base_url, &json!({}), &request, refused)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, GatewayError::InvalidRequest { .. }));
+    assert!(error.to_string().contains("OnWrongSideOfMarket"), "{error}");
+}
+
+/// Saxo lists open orders only, so one that fills on its new price is gone by
+/// the time it is read back. The change was still made.
+#[tokio::test]
+async fn modify_order_succeeds_when_the_order_fills_at_once() {
+    let (server, base_url) = start_mock_server().await;
+    Mock::given(method("GET"))
+        .and(path("/port/v1/orders/me"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "Data": [saxo_order_json(&json!({}))] })),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.12)),
+        quantity: Some(dec!(50000)),
+        ..Default::default()
+    };
+
+    // Read first by the mock above, then as another order's list.
+    let result = modify_open_order(
+        &server,
+        &base_url,
+        &json!({ "OrderId": "ORD-OTHER" }),
+        &request,
+        saxo_order_response_json("ORD-123"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.order.id, "ORD-123");
+    assert_eq!(result.order.limit_price, Some(dec!(1.12)));
+    assert_eq!(result.order.quantity, dec!(50000));
+}
+
+/// A field that does nothing on this order must not look as if it worked.
+#[tokio::test]
+async fn modify_order_refuses_a_field_it_cannot_apply() {
+    for (order_type, field) in [
+        ("Limit", "stop_loss"),
+        ("Limit", "take_profit"),
+        ("Limit", "stop_price"),
+        ("Limit", "trailing_distance"),
+        ("Stop", "limit_price"),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let order = json!({ "OrderType": order_type });
+        let request: ModifyOrderRequest =
+            serde_json::from_value(json!({ (field): "1.05" })).unwrap();
+        let accepted = saxo_order_response_json("ORD-123");
+
+        let error = modify_open_order(&server, &base_url, &order, &request, accepted)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, GatewayError::InvalidRequest { field: Some(f), .. } if f == field),
+            "{field} on {order_type}: {error}"
+        );
+        assert!(sent_modify(&server).await.is_none());
+    }
 }
 
 #[tokio::test]
