@@ -27,15 +27,16 @@ use super::http::SaxoHttpClient;
 use super::instruments::SaxoInstrumentMap;
 use super::streaming::parse_frame;
 use super::types::{
-    SaxoClientResponse, SaxoNetPositionSubscriptionArguments, SaxoNetPositionSubscriptionRequest,
-    SaxoOrder, SaxoPortfolioSubscriptionArguments, SaxoPortfolioSubscriptionRequest,
+    SaxoActivitySubscriptionArguments, SaxoActivitySubscriptionRequest, SaxoClientResponse,
+    SaxoNetPositionSubscriptionArguments, SaxoNetPositionSubscriptionRequest, SaxoOrder,
+    SaxoPortfolioSubscriptionArguments, SaxoPortfolioSubscriptionRequest,
     SaxoSubscriptionArguments, SaxoSubscriptionRequest, SaxoSubscriptionResponse,
 };
 use crate::adapter::SaxoAdapter;
 use crate::credentials::SaxoCredentials;
 use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::limit_close;
-use tektii_gateway_core::models::{Account, Order, Quote, TradingPlatform};
+use tektii_gateway_core::models::{Account, Order, OrderStatus, Quote, TradingPlatform};
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{
     AccountEventType, ConnectionEventType, EventAckMessage, InternalTradingEvent, OrderEventType,
@@ -45,8 +46,8 @@ use tektii_gateway_core::websocket::provider::{
     EventStream, ProviderConfig, ProviderEvent, WebSocketProvider,
 };
 
-const SAXO_SIM_WS_URL: &str = "wss://streaming.saxobank.com/sim/openapi/streamingws";
-const SAXO_LIVE_WS_URL: &str = "wss://streaming.saxobank.com/openapi/streamingws";
+const SAXO_SIM_WS_URL: &str = "wss://sim-streaming.saxobank.com/sim/oapi/streaming/ws";
+const SAXO_LIVE_WS_URL: &str = "wss://live-streaming.saxobank.com/oapi/streaming/ws";
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -349,27 +350,30 @@ impl SaxoWebSocketProvider {
         Ok(())
     }
 
+    /// Subscribe to order activities: one message for each thing that happens to
+    /// an order, saying what it was.
+    ///
+    /// The list of open orders can be streamed too, but an order that ends only
+    /// disappears from it, and one that fills at once is never on it.
     async fn subscribe_orders(&self, context_id: &str) -> Result<(), SaxoError> {
-        let request = SaxoPortfolioSubscriptionRequest {
-            arguments: SaxoPortfolioSubscriptionArguments {
+        let request = SaxoActivitySubscriptionRequest {
+            arguments: SaxoActivitySubscriptionArguments {
                 account_key: self.account_key.clone(),
+                activities: vec!["Orders".to_string()],
             },
             context_id: context_id.to_string(),
             reference_id: ORDER_REFERENCE_ID.to_string(),
             refresh_rate: 0,
         };
 
-        let response: SaxoSubscriptionResponse = self
+        let _: serde_json::Value = self
             .http_client
-            .post("/port/v1/orders/subscriptions", &request)
+            .post("/ens/v1/activities/subscriptions", &request)
             .await
             .map_err(|e| SaxoError::SubscriptionFailed {
                 reference_id: ORDER_REFERENCE_ID.to_string(),
                 message: e.to_string(),
             })?;
-
-        self.snapshot_store
-            .set_snapshot(ORDER_REFERENCE_ID, response.snapshot);
 
         debug!("Saxo order subscription created");
         Ok(())
@@ -447,9 +451,9 @@ impl SaxoWebSocketProvider {
             );
         }
         if let Err(e) = self.subscribe_orders(context_id).await {
-            warn!(
+            error!(
                 error = %e,
-                "Failed to create Saxo order subscription — liquidation detection disabled"
+                "Failed to create Saxo order subscription — the strategy will not hear of fills or cancellations"
             );
         }
     }
@@ -457,7 +461,7 @@ impl SaxoWebSocketProvider {
     /// Start the internal trading stream for order events.
     ///
     /// Saxo order events flow through the main WebSocket stream via the order
-    /// subscription (`/port/v1/orders/subscriptions`). The registry automatically
+    /// subscription (`/ens/v1/activities/subscriptions`). The registry automatically
     /// forwards `WsMessage::Order` events to the internal broadcast channel,
     /// so a separate internal stream is not needed.
     pub fn connect_internal_trading_stream(
@@ -819,8 +823,7 @@ async fn process_message(
                 .await;
         }
         ORDER_REFERENCE_ID => {
-            process_order_update(&payload, snapshot_store, event_tx, platform, instrument_map)
-                .await;
+            process_order_activities(&payload, event_tx, platform, instrument_map).await;
         }
         _ => {
             process_price_update(
@@ -977,63 +980,89 @@ async fn process_balance_update(
     }
 }
 
-/// Determine the `OrderEventType` from a Saxo order status string and fill amount.
+/// What a Saxo order activity means: the event to emit, and the order's status
+/// after it.
 ///
-/// Returns `None` for transient statuses that should not generate events.
-fn saxo_status_to_event_type(status: &str, filled_amount: f64) -> Option<OrderEventType> {
-    match status {
-        "Working" => {
-            if filled_amount > 0.0 {
-                Some(OrderEventType::OrderPartiallyFilled)
+/// Returns `None` for an activity that changed nothing: a request Saxo has not
+/// answered yet, or a change or cancellation it refused.
+fn order_event(
+    status: &str,
+    sub_status: &str,
+    filled_quantity: Decimal,
+) -> Option<(OrderEventType, OrderStatus)> {
+    match (status, sub_status) {
+        ("Placed", "Rejected") => Some((OrderEventType::OrderRejected, OrderStatus::Rejected)),
+        (_, "Requested" | "Rejected") => None,
+        // It waits for a trigger before it is sent to the market.
+        ("Placed", "WaitCondition") => Some((OrderEventType::OrderCreated, OrderStatus::Pending)),
+        ("Placed", _) => Some((OrderEventType::OrderCreated, OrderStatus::Open)),
+        ("Changed" | "TrailingStopOrderMove", _) => {
+            let status = if filled_quantity.is_zero() {
+                OrderStatus::Open
             } else {
-                Some(OrderEventType::OrderCreated)
-            }
+                OrderStatus::PartiallyFilled
+            };
+            Some((OrderEventType::OrderModified, status))
         }
-        "Filled" | "FinalFill" => Some(OrderEventType::OrderFilled),
-        "PartiallyFilled" => Some(OrderEventType::OrderPartiallyFilled),
-        "Cancelled" | "Canceled" => Some(OrderEventType::OrderCancelled),
-        "Rejected" => Some(OrderEventType::OrderRejected),
-        "Expired" => Some(OrderEventType::OrderExpired),
-        // Transient statuses — no event
-        "LockedPlacementPending" | "Placed" | "NotWorking" => None,
-        other => {
-            debug!(status = %other, "Unknown Saxo order status, skipping event");
-            None
-        }
+        ("Fill", _) => Some((
+            OrderEventType::OrderPartiallyFilled,
+            OrderStatus::PartiallyFilled,
+        )),
+        ("FinalFill", _) => Some((OrderEventType::OrderFilled, OrderStatus::Filled)),
+        ("Cancelled", _) => Some((OrderEventType::OrderCancelled, OrderStatus::Cancelled)),
+        ("Expired", _) => Some((OrderEventType::OrderExpired, OrderStatus::Expired)),
+        _ => None,
     }
 }
 
-/// Translate a merged Saxo order snapshot (JSON) into a gateway [`Order`].
+/// Translate a Saxo order activity (JSON) into the event to emit and the gateway
+/// [`Order`] it is about.
 ///
-/// Returns `None` if the snapshot cannot be fully translated (e.g. partial delta,
-/// unknown UIC, or missing required fields). This is intentionally graceful —
-/// not every delta contains enough data for a full order.
-fn translate_order_from_snapshot(
-    merged: &serde_json::Value,
+/// Returns `None` if nothing happened to the order, or if it cannot be translated
+/// (e.g. unknown UIC, or missing required fields).
+fn translate_order_activity(
+    activity: &serde_json::Value,
     instrument_map: &SaxoInstrumentMap,
-) -> Option<Order> {
-    let saxo_order: SaxoOrder = match serde_json::from_value(merged.clone()) {
+) -> Option<(OrderEventType, Order)> {
+    let saxo_order: SaxoOrder = match serde_json::from_value(activity.clone()) {
         Ok(o) => o,
         Err(e) => {
-            debug!(error = %e, "Failed to deserialize Saxo order snapshot, skipping");
+            warn!(error = %e, "Failed to deserialize Saxo order activity, skipping");
             return None;
         }
     };
 
-    let Ok(resolved_symbol) = instrument_map.resolve_uic(saxo_order.uic, &saxo_order.asset_type)
-    else {
+    let sub_status = activity
+        .get("SubStatus")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let filled_quantity = Decimal::from_f64(saxo_order.filled_amount).unwrap_or_default();
+    let Some((event, status)) = order_event(&saxo_order.status, sub_status, filled_quantity) else {
         debug!(
-            uic = saxo_order.uic,
-            asset_type = %saxo_order.asset_type,
-            "Unknown UIC in order update, skipping"
+            order_id = %saxo_order.order_id,
+            status = %saxo_order.status,
+            sub_status = %sub_status,
+            "Saxo order activity needs no event"
         );
         return None;
     };
-    let symbol = resolved_symbol.to_string();
 
-    let side = SaxoAdapter::from_saxo_buy_sell(&saxo_order.buy_sell).ok()?;
-    let order_type = SaxoAdapter::from_saxo_order_type(&saxo_order.order_type).ok()?;
-    let status = SaxoAdapter::from_saxo_order_status(&saxo_order.status).ok()?;
+    let (Ok(symbol), Ok(side), Ok(order_type)) = (
+        instrument_map.resolve_uic(saxo_order.uic, &saxo_order.asset_type),
+        SaxoAdapter::from_saxo_buy_sell(&saxo_order.buy_sell),
+        SaxoAdapter::from_saxo_order_type(&saxo_order.order_type),
+    ) else {
+        warn!(
+            order_id = %saxo_order.order_id,
+            status = %saxo_order.status,
+            order_type = %saxo_order.order_type,
+            uic = saxo_order.uic,
+            asset_type = %saxo_order.asset_type,
+            "Cannot read Saxo order activity — the strategy will not hear of it"
+        );
+        return None;
+    };
+    let symbol = symbol.to_string();
 
     let tif = saxo_order
         .duration
@@ -1042,7 +1071,6 @@ fn translate_order_from_snapshot(
         .unwrap_or(tektii_gateway_core::models::TimeInForce::Gtc);
 
     let quantity = Decimal::from_f64(saxo_order.amount).unwrap_or_default();
-    let filled_quantity = Decimal::from_f64(saxo_order.filled_amount).unwrap_or_default();
     let remaining = quantity - filled_quantity;
 
     let (limit_price, stop_price) = match order_type {
@@ -1065,7 +1093,7 @@ fn translate_order_from_snapshot(
 
     let now = Utc::now();
 
-    Some(Order {
+    let order = Order {
         id: saxo_order.order_id,
         client_order_id: saxo_order.external_reference,
         symbol,
@@ -1094,114 +1122,81 @@ fn translate_order_from_snapshot(
         correlation_id: None,
         created_at: now,
         updated_at: now,
-    })
+    };
+    Some((event, order))
 }
 
-async fn process_order_update(
+/// The alert for an order that Saxo placed to close a position short of margin, once
+/// it has filled.
+///
+/// `MarketStopOut` is in Saxo's documentation; no liquidation has been seen to confirm
+/// it. Read off the activity itself, so that the alert is sent for any instrument.
+fn liquidation_alert(activity: &serde_json::Value) -> Option<WsMessage> {
+    if activity["OrderType"] != "MarketStopOut" || activity["Status"] != "FinalFill" {
+        return None;
+    }
+    let order_id = activity["OrderId"].as_str().unwrap_or("unknown");
+    let uic = activity["Uic"].as_u64().unwrap_or(0);
+    error!(order_id = %order_id, uic, "Saxo closed a position short of margin");
+
+    Some(WsMessage::error_with_details(
+        WsErrorCode::Liquidation,
+        format!("Forced liquidation detected: order {order_id} (UIC {uic})"),
+        serde_json::json!({"order_id": order_id, "uic": uic, "payload": activity}),
+    ))
+}
+
+async fn process_order_activities(
     payload: &serde_json::Value,
-    snapshot_store: &SnapshotStore,
     event_tx: &RwLock<Option<mpsc::UnboundedSender<ProviderEvent>>>,
     platform: TradingPlatform,
     instrument_map: &RwLock<Option<SaxoInstrumentMap>>,
 ) {
-    let merged = match snapshot_store.apply_delta(ORDER_REFERENCE_ID, payload) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error = %e, "Failed to apply Saxo order delta");
-            return;
-        }
+    let Some(activities) = payload.as_array() else {
+        warn!(platform = %platform, "Saxo order activities are not a list, skipping");
+        return;
     };
-
-    if is_forced_liquidation(&merged) {
-        let order_id = merged
-            .get("OrderId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let uic = merged
-            .get("Uic")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-
-        error!(
-            platform = %platform,
-            order_id = %order_id,
-            uic = uic,
-            "Forced liquidation detected — broker-initiated order filled"
-        );
-
-        let ws_msg = WsMessage::error_with_details(
-            WsErrorCode::Liquidation,
-            format!("Forced liquidation detected: order {order_id} (UIC {uic})"),
-            serde_json::json!({
-                "order_id": order_id,
-                "uic": uic,
-                "payload": merged,
-            }),
-        );
-
-        let tx_guard = event_tx.read().await;
-        if let Some(tx) = tx_guard.as_ref()
-            && tx.send(ws_msg.into()).is_err()
-        {
-            debug!(platform = %platform, "Event channel closed");
-        }
-    }
 
     let map_guard = instrument_map.read().await;
     let Some(map) = map_guard.as_ref() else {
         return; // Instruments not loaded yet
     };
 
-    let status_str = merged
-        .get("Status")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let filled_amount = merged
-        .get("FilledAmount")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
-
-    let Some(event_type) = saxo_status_to_event_type(status_str, filled_amount) else {
-        return; // Transient or unknown status
-    };
-
-    let Some(order) = translate_order_from_snapshot(&merged, map) else {
-        return; // Translation failed (partial delta, unknown UIC, etc.)
-    };
-
-    let order_id = order.id.clone();
-    let ws_msg = WsMessage::Order {
-        event: event_type,
-        order,
-        parent_order_id: None,
-        timestamp: Utc::now(),
-    };
-
     let tx_guard = event_tx.read().await;
-    if let Some(tx) = tx_guard.as_ref() {
+    let Some(tx) = tx_guard.as_ref() else {
+        return;
+    };
+
+    for activity in activities {
+        if let Some(alert) = liquidation_alert(activity)
+            && tx.send(alert.into()).is_err()
+        {
+            debug!(platform = %platform, "Event channel closed");
+            return;
+        }
+
+        let Some((event, order)) = translate_order_activity(activity, map) else {
+            continue;
+        };
+
+        let order_id = order.id.clone();
+        let ws_msg = WsMessage::Order {
+            event,
+            order,
+            parent_order_id: None,
+            timestamp: Utc::now(),
+        };
         if tx.send(ws_msg.into()).is_err() {
             debug!(platform = %platform, "Event channel closed");
-        } else {
-            debug!(
-                platform = %platform,
-                order_id = %order_id,
-                event = ?event_type,
-                "Emitted Saxo order event"
-            );
+            return;
         }
+        debug!(
+            platform = %platform,
+            order_id = %order_id,
+            event = ?event,
+            "Emitted Saxo order event"
+        );
     }
-}
-
-fn is_forced_liquidation(order: &serde_json::Value) -> bool {
-    let has_no_external_ref = order
-        .get("ExternalReference")
-        .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
-    let is_filled = order
-        .get("Status")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s == "Filled" || s == "FinalFill");
-
-    has_no_external_ref && is_filled
 }
 
 fn handle_control_message(
@@ -1334,7 +1329,7 @@ fn extract_host(url: &str) -> String {
         .unwrap_or(url)
         .split('/')
         .next()
-        .unwrap_or("streaming.saxobank.com")
+        .unwrap_or_default()
         .to_string()
 }
 
@@ -1363,7 +1358,7 @@ fn snapshot_to_quote(snapshot: &serde_json::Value, symbol: &str) -> Option<Quote
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tektii_gateway_core::models::{OrderStatus, Position, Side};
+    use tektii_gateway_core::models::{Position, Side};
     use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
     use tektii_gateway_test_support::models::{test_order, test_position};
 
@@ -1381,10 +1376,7 @@ mod tests {
 
     #[test]
     fn extract_host_from_wss_url() {
-        assert_eq!(
-            extract_host("wss://streaming.saxobank.com/sim/openapi/streamingws"),
-            "streaming.saxobank.com"
-        );
+        assert_eq!(extract_host(SAXO_SIM_WS_URL), "sim-streaming.saxobank.com");
     }
 
     #[test]
@@ -1408,87 +1400,30 @@ mod tests {
     }
 
     #[test]
-    fn forced_liquidation_detection_filled_without_external_ref() {
-        let order = serde_json::json!({
-            "OrderId": "12345",
-            "Status": "Filled",
-            "Uic": 21
-        });
-        assert!(is_forced_liquidation(&order));
+    fn an_order_activity_that_changed_nothing_has_no_event() {
+        for (status, sub_status) in [
+            ("Placed", "Requested"),
+            ("Changed", "Rejected"),
+            ("Cancelled", "Requested"),
+            ("Cancelled", "Rejected"),
+            ("DoneForDay", "Confirmed"),
+            ("Parked", "Confirmed"),
+            ("SomethingUnknown", "Confirmed"),
+        ] {
+            let event = order_event(status, sub_status, Decimal::ZERO);
+            assert_eq!(event, None, "{status} {sub_status}");
+        }
     }
 
     #[test]
-    fn forced_liquidation_detection_with_external_ref_is_not_forced() {
-        let order = serde_json::json!({
-            "OrderId": "12345",
-            "Status": "Filled",
-            "ExternalReference": "my-order-1",
-            "Uic": 21
-        });
-        assert!(!is_forced_liquidation(&order));
-    }
-
-    #[test]
-    fn forced_liquidation_detection_working_without_ref_is_not_forced() {
-        let order = serde_json::json!({
-            "OrderId": "12345",
-            "Status": "Working",
-            "Uic": 21
-        });
-        assert!(!is_forced_liquidation(&order));
-    }
-
-    #[test]
-    fn saxo_status_to_event_type_mapping() {
-        use tektii_gateway_core::websocket::messages::OrderEventType;
-
+    fn a_changed_order_keeps_its_fills() {
         assert_eq!(
-            saxo_status_to_event_type("Working", 0.0),
-            Some(OrderEventType::OrderCreated)
+            order_event("Changed", "Confirmed", Decimal::ZERO),
+            Some((OrderEventType::OrderModified, OrderStatus::Open))
         );
         assert_eq!(
-            saxo_status_to_event_type("Filled", 0.0),
-            Some(OrderEventType::OrderFilled)
-        );
-        assert_eq!(
-            saxo_status_to_event_type("FinalFill", 0.0),
-            Some(OrderEventType::OrderFilled)
-        );
-        assert_eq!(
-            saxo_status_to_event_type("PartiallyFilled", 0.0),
-            Some(OrderEventType::OrderPartiallyFilled)
-        );
-        assert_eq!(
-            saxo_status_to_event_type("Cancelled", 0.0),
-            Some(OrderEventType::OrderCancelled)
-        );
-        assert_eq!(
-            saxo_status_to_event_type("Canceled", 0.0),
-            Some(OrderEventType::OrderCancelled)
-        );
-        assert_eq!(
-            saxo_status_to_event_type("Rejected", 0.0),
-            Some(OrderEventType::OrderRejected)
-        );
-        assert_eq!(
-            saxo_status_to_event_type("Expired", 0.0),
-            Some(OrderEventType::OrderExpired)
-        );
-
-        assert_eq!(
-            saxo_status_to_event_type("LockedPlacementPending", 0.0),
-            None
-        );
-        assert_eq!(saxo_status_to_event_type("Placed", 0.0), None);
-        assert_eq!(saxo_status_to_event_type("NotWorking", 0.0), None);
-        assert_eq!(saxo_status_to_event_type("SomethingUnknown", 0.0), None);
-    }
-
-    #[test]
-    fn partial_fill_detected_from_working_with_filled_amount() {
-        assert_eq!(
-            saxo_status_to_event_type("Working", 500.0),
-            Some(OrderEventType::OrderPartiallyFilled)
+            order_event("Changed", "Confirmed", Decimal::ONE),
+            Some((OrderEventType::OrderModified, OrderStatus::PartiallyFilled))
         );
     }
 
@@ -1503,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn translate_order_from_snapshot_valid() {
+    fn translate_order_activity_valid() {
         let map = test_instrument_map();
         let snapshot = serde_json::json!({
             "OrderId": "ORD-123",
@@ -1514,11 +1449,13 @@ mod tests {
             "Amount": 10000.0,
             "FilledAmount": 0.0,
             "Price": 1.0850,
-            "Status": "Working",
+            "Status": "Placed",
+            "SubStatus": "Confirmed",
             "ExternalReference": "my-ref-1"
         });
 
-        let order = translate_order_from_snapshot(&snapshot, &map).unwrap();
+        let (event, order) = translate_order_activity(&snapshot, &map).unwrap();
+        assert_eq!(event, OrderEventType::OrderCreated);
         assert_eq!(order.id, "ORD-123");
         assert_eq!(order.symbol, "EURUSD:FxSpot");
         assert_eq!(order.side, tektii_gateway_core::models::Side::Buy);
@@ -1531,18 +1468,18 @@ mod tests {
     }
 
     #[test]
-    fn translate_order_from_snapshot_missing_fields_returns_none() {
+    fn translate_order_activity_missing_fields_returns_none() {
         let map = test_instrument_map();
         // Missing required fields like OrderType, BuySell
         let snapshot = serde_json::json!({
             "OrderId": "ORD-123",
             "Uic": 21
         });
-        assert!(translate_order_from_snapshot(&snapshot, &map).is_none());
+        assert!(translate_order_activity(&snapshot, &map).is_none());
     }
 
     #[test]
-    fn translate_order_from_snapshot_unknown_uic_returns_none() {
+    fn translate_order_activity_unknown_uic_returns_none() {
         let map = test_instrument_map();
         let snapshot = serde_json::json!({
             "OrderId": "ORD-456",
@@ -1552,9 +1489,9 @@ mod tests {
             "OrderType": "Market",
             "Amount": 5000.0,
             "FilledAmount": 0.0,
-            "Status": "Working"
+            "Status": "Placed"
         });
-        assert!(translate_order_from_snapshot(&snapshot, &map).is_none());
+        assert!(translate_order_activity(&snapshot, &map).is_none());
     }
 
     /// Saxo allows 120 requests a minute, which the strategy needs a share of.

@@ -101,8 +101,8 @@ pub struct SaxoOrder {
     /// Limit/trigger price.
     #[serde(default)]
     pub price: Option<f64>,
-    /// Stop price (for `StopLimit` orders).
-    #[serde(default)]
+    /// The limit price of a `StopLimit` order, whose stop price is `price`.
+    #[serde(default, alias = "StopLimitPrice")]
     pub stop_price: Option<f64>,
     /// Trailing stop distance.
     #[serde(default)]
@@ -124,8 +124,8 @@ pub struct SaxoOrder {
     /// Related open orders (when entry order is already filled).
     #[serde(default)]
     pub related_open_orders: Option<Vec<SaxoRelatedOpenOrder>>,
-    /// Average fill price.
-    #[serde(default)]
+    /// Average fill price. An order activity calls it `AveragePrice`.
+    #[serde(default, alias = "AveragePrice")]
     pub average_fill_price: Option<f64>,
     /// When the order was placed (UTC, RFC 3339).
     #[serde(default)]
@@ -513,10 +513,7 @@ pub struct SaxoPrecheckError {
     pub message: Option<String>,
 }
 
-/// Request body for creating a portfolio subscription (balances or orders).
-///
-/// Used for `POST /port/v1/balances/subscriptions` and
-/// `POST /port/v1/orders/subscriptions`.
+/// Request body for `POST /port/v1/balances/subscriptions`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SaxoPortfolioSubscriptionRequest {
@@ -530,12 +527,36 @@ pub struct SaxoPortfolioSubscriptionRequest {
     pub refresh_rate: u32,
 }
 
-/// Arguments for a portfolio subscription (balance or order stream).
+/// Arguments for a portfolio subscription.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SaxoPortfolioSubscriptionArguments {
     /// Saxo account key to subscribe to.
     pub account_key: String,
+}
+
+/// Request body for `POST /ens/v1/activities/subscriptions`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoActivitySubscriptionRequest {
+    /// Account-scoped arguments.
+    pub arguments: SaxoActivitySubscriptionArguments,
+    /// Context ID linking this subscription to a WebSocket connection.
+    pub context_id: String,
+    /// Unique reference ID for this subscription.
+    pub reference_id: String,
+    /// Minimum milliseconds between updates.
+    pub refresh_rate: u32,
+}
+
+/// Arguments for an activity subscription.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoActivitySubscriptionArguments {
+    /// Saxo account key to subscribe to.
+    pub account_key: String,
+    /// Which kinds of activity to send.
+    pub activities: Vec<String>,
 }
 
 /// Request body for `POST /port/v1/netpositions/subscriptions`.
