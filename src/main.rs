@@ -184,6 +184,7 @@ async fn main() -> anyhow::Result<ExitCode> {
 
             info!("Provider connection task started");
             connect_providers(
+                platform,
                 &config,
                 &provider_registry,
                 &event_routers,
@@ -921,15 +922,21 @@ async fn connect_mock(
     .await
 }
 
-/// Connect WebSocket providers for subscribed platforms.
+/// Connect the WebSocket provider of the `configured` platform, and of any other named
+/// in a subscription.
+///
+/// The configured one does not depend on the subscriptions: the gateway places exits
+/// when that stream tells it of a fill.
 #[allow(unused_variables)]
 async fn connect_providers(
+    configured: TradingPlatform,
     config: &GatewayConfig,
     provider_registry: &Arc<ProviderRegistry>,
     event_routers: &[AdapterInfo],
     idless_ack_token: &CancellationToken,
 ) {
-    let platforms: Vec<_> = config.platforms_used().into_iter().collect();
+    let mut platforms = config.platforms_used();
+    platforms.insert(configured);
     info!(
         count = platforms.len(),
         ?platforms,

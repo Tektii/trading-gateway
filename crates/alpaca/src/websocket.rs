@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures_util::stream::SplitSink;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
@@ -39,6 +39,7 @@ use tektii_gateway_core::websocket::provider::{
 };
 
 type WsWriteHalf = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type WsReadHalf = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 #[derive(Debug, Clone, Default)]
 enum ConnectionState {
@@ -112,6 +113,36 @@ struct AlpacaSubscribeMessage {
     quotes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     bars: Vec<String>,
+}
+
+impl AlpacaSubscribeMessage {
+    fn new(symbols: &[String], event_types: &[String], action: &str) -> Self {
+        let mut message = Self {
+            action: action.to_string(),
+            trades: Vec::new(),
+            quotes: Vec::new(),
+            bars: Vec::new(),
+        };
+        for event_type in event_types {
+            match event_type.as_str() {
+                "quote" | "quotes" => message.quotes = symbols.to_vec(),
+                "candle" | "candles" | "bar" | "bars" => message.bars = symbols.to_vec(),
+                s if s.starts_with("candle_") => message.bars = symbols.to_vec(),
+                "trade" | "trades" => message.trades = symbols.to_vec(),
+                // Trading events handled by trading stream, not market data
+                "order_update" | "trade_update" | "account_update" => {}
+                other => {
+                    warn!("Unknown Alpaca event type for subscription: {other}");
+                }
+            }
+        }
+        message
+    }
+
+    /// Every symbol named, once per kind of data asked for.
+    fn symbols(&self) -> impl Iterator<Item = &String> {
+        self.trades.iter().chain(&self.quotes).chain(&self.bars)
+    }
 }
 
 /// Trade message from Alpaca market data stream.
@@ -551,8 +582,8 @@ impl AlpacaWebSocketProvider {
         }
     }
 
-    fn is_crypto_feed(symbols: &[String]) -> bool {
-        symbols.iter().any(|s| {
+    fn is_crypto_feed<'a>(mut symbols: impl Iterator<Item = &'a String>) -> bool {
+        symbols.any(|s| {
             s.contains('/')
                 || s.starts_with("BTC")
                 || s.starts_with("ETH")
@@ -588,38 +619,9 @@ impl AlpacaWebSocketProvider {
     /// Send subscription message to the Alpaca market data WebSocket.
     async fn send_subscription(
         write: &mut WsWriteHalf,
-        symbols: &[String],
-        event_types: &[String],
-        action: &str,
+        message: &AlpacaSubscribeMessage,
     ) -> Result<(), WebSocketError> {
-        let normalized = symbols.to_vec();
-
-        let mut trades = Vec::new();
-        let mut quotes = Vec::new();
-        let mut bars = Vec::new();
-
-        for event_type in event_types {
-            match event_type.as_str() {
-                "quote" | "quotes" => quotes.clone_from(&normalized),
-                "candle" | "candles" | "bar" | "bars" => bars.clone_from(&normalized),
-                s if s.starts_with("candle_") => bars.clone_from(&normalized),
-                "trade" | "trades" => trades.clone_from(&normalized),
-                // Trading events handled by trading stream, not market data
-                "order_update" | "trade_update" | "account_update" => {}
-                other => {
-                    warn!("Unknown Alpaca event type for subscription: {other}");
-                }
-            }
-        }
-
-        let sub = AlpacaSubscribeMessage {
-            action: action.to_string(),
-            trades,
-            quotes,
-            bars,
-        };
-
-        let json = serde_json::to_string(&sub)
+        let json = serde_json::to_string(message)
             .map_err(|e| WebSocketError::SerializationFailed(e.to_string()))?;
 
         debug!("Sending Alpaca subscription: {json}");
@@ -1218,8 +1220,11 @@ fn spawn_market_data_reader(
 }
 
 impl AlpacaWebSocketProvider {
-    /// Open the market data stream and, if order events are wanted, the trading
-    /// stream.
+    /// Open the trading stream and, if prices are wanted, the market data stream.
+    ///
+    /// The trading stream does not depend on what the strategy subscribed to: the
+    /// gateway places exits when it hears of a fill there. The market data stream is
+    /// left closed when nothing needs it, because many Alpaca plans allow only one.
     ///
     /// Fails if market data does not connect. The second value says whether the
     /// trading stream did; if not, the returned event stream ends at once.
@@ -1232,47 +1237,27 @@ impl AlpacaWebSocketProvider {
         })?;
 
         let platform = config.platform;
-        let is_crypto = Self::is_crypto_feed(&config.symbols);
-        let url = self.build_url(is_crypto);
-
-        info!(
-            platform = ?platform,
-            %url,
-            symbols = ?config.symbols,
-            "Connecting to Alpaca market data WebSocket"
-        );
-
-        *self.connection_state.write().await = ConnectionState::Connecting;
-
-        let ws_stream = connect_with_retry(&url).await?;
-        let (mut write, mut read) = ws_stream.split();
-
-        *self.connection_state.write().await = ConnectionState::Connected;
-
-        Self::authenticate(&mut write, credentials).await?;
-
-        Self::wait_for_auth_response(&mut read).await?;
-        *self.connection_state.write().await = ConnectionState::Authenticated;
 
         // Added to, not replaced: a reconnect must also restore what `subscribe`
         // asked for since the first connection.
-        let subs = {
+        let market_requests: Vec<_> = {
             let mut subs = self.subscriptions.write().await;
             subs.add(&config.symbols, &config.event_types);
-            subs.clone()
+            subs.requests
+                .iter()
+                .map(|r| AlpacaSubscribeMessage::new(&r.symbols, &r.event_types, "subscribe"))
+                .filter(|message| message.symbols().next().is_some())
+                .collect()
         };
-        for request in &subs.requests {
-            Self::send_subscription(
-                &mut write,
-                &request.symbols,
-                &request.event_types,
-                "subscribe",
+        let market = if market_requests.is_empty() {
+            info!(platform = ?platform, "No market data subscriptions, opening only the trading stream");
+            None
+        } else {
+            Some(
+                self.open_market_data(credentials, platform, &market_requests)
+                    .await?,
             )
-            .await?;
-        }
-        *self.connection_state.write().await = ConnectionState::Subscribed;
-
-        *self.write_half.lock().await = Some(write);
+        };
 
         let (tx, rx) = mpsc::unbounded_channel();
         let connection = self.cancellation_token.child_token();
@@ -1291,34 +1276,68 @@ impl AlpacaWebSocketProvider {
             }
         });
 
-        spawn_market_data_reader(
-            read,
-            tx.clone(),
-            platform,
-            connection.clone(),
-            self.connection_state.clone(),
-            self.last_pong.clone(),
-        );
+        if let Some(read) = market {
+            spawn_market_data_reader(
+                read,
+                tx.clone(),
+                platform,
+                connection.clone(),
+                self.connection_state.clone(),
+                self.last_pong.clone(),
+            );
+        }
 
-        let needs_trading = config.event_types.iter().any(|e| {
-            matches!(
-                e.as_str(),
-                "order_update" | "trade_update" | "account_update"
-            )
-        });
-
-        let trading = if needs_trading {
-            self.connect_trading_stream(credentials, platform, tx, connection.clone())
-                .await
-        } else {
-            Ok(())
-        };
+        let trading = self
+            .connect_trading_stream(credentials, platform, tx, connection.clone())
+            .await;
         if trading.is_err() {
             connection.cancel();
             let _ = closed.await;
         }
 
         Ok((rx, trading))
+    }
+
+    /// Connect to the market data stream and send it `requests`.
+    async fn open_market_data(
+        &self,
+        credentials: &Credentials,
+        platform: TradingPlatform,
+        requests: &[AlpacaSubscribeMessage],
+    ) -> Result<WsReadHalf, WebSocketError> {
+        // Alpaca serves crypto and stocks at different addresses. What the strategy
+        // configured comes first, so symbols added since do not change the choice.
+        let is_crypto = requests
+            .first()
+            .is_some_and(|request| Self::is_crypto_feed(request.symbols()));
+        let url = self.build_url(is_crypto);
+
+        info!(
+            platform = ?platform,
+            %url,
+            ?requests,
+            "Connecting to Alpaca market data WebSocket"
+        );
+
+        *self.connection_state.write().await = ConnectionState::Connecting;
+
+        let ws_stream = connect_with_retry(&url).await?;
+        let (mut write, mut read) = ws_stream.split();
+
+        *self.connection_state.write().await = ConnectionState::Connected;
+
+        Self::authenticate(&mut write, credentials).await?;
+
+        Self::wait_for_auth_response(&mut read).await?;
+        *self.connection_state.write().await = ConnectionState::Authenticated;
+
+        for request in requests {
+            Self::send_subscription(&mut write, request).await?;
+        }
+        *self.connection_state.write().await = ConnectionState::Subscribed;
+
+        *self.write_half.lock().await = Some(write);
+        Ok(read)
     }
 }
 
@@ -1354,7 +1373,8 @@ impl WebSocketProvider for AlpacaWebSocketProvider {
             .as_mut()
             .ok_or_else(|| WebSocketError::ConnectionClosed("Not connected".to_string()))?;
 
-        Self::send_subscription(write, &symbols, &event_types, "subscribe").await?;
+        let message = AlpacaSubscribeMessage::new(&symbols, &event_types, "subscribe");
+        Self::send_subscription(write, &message).await?;
         drop(write_guard);
 
         Ok(())
@@ -1368,7 +1388,8 @@ impl WebSocketProvider for AlpacaWebSocketProvider {
             .as_mut()
             .ok_or_else(|| WebSocketError::ConnectionClosed("Not connected".to_string()))?;
 
-        Self::send_subscription(write, &symbols, &event_types, "unsubscribe").await?;
+        let message = AlpacaSubscribeMessage::new(&symbols, &event_types, "unsubscribe");
+        Self::send_subscription(write, &message).await?;
         drop(write_guard);
 
         self.subscriptions.write().await.remove(&symbols);

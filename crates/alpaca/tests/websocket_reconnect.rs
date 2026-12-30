@@ -3,11 +3,19 @@
 //! Alpaca sends prices and order updates over separate sockets. The gateway only
 //! reconnects a provider whose event stream has ended, so a lost socket must end
 //! that stream even while the other socket is healthy.
+//!
+//! The gateway opens the order socket whatever the strategy subscribed to, because it
+//! places exits when it hears of a fill.
+
+#[allow(dead_code)]
+mod helpers;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -15,7 +23,10 @@ use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, Request, ResponseTemplate};
 
+use helpers::{alpaca_order_json, alpaca_position_json, test_adapter};
 use tektii_gateway_alpaca::AlpacaWebSocketProvider;
 use tektii_gateway_core::config::ReconnectionConfig;
 use tektii_gateway_core::correlation::CorrelationStore;
@@ -26,6 +37,8 @@ use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{ConnectionEventType, WsMessage};
 use tektii_gateway_core::websocket::provider::{Credentials, ProviderConfig, WebSocketProvider};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
+use tektii_gateway_test_support::models::test_order_request;
+use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -56,7 +69,10 @@ impl AlpacaServer {
     }
 
     async fn accept(&self) -> Socket {
-        let (tcp, _) = self.0.accept().await.expect("accept");
+        let (tcp, _) = timeout(TIMEOUT, self.0.accept())
+            .await
+            .expect("the gateway opened no socket")
+            .expect("accept");
         tokio_tungstenite::accept_async(tcp).await.expect("upgrade")
     }
 
@@ -158,6 +174,20 @@ fn config() -> ProviderConfig {
     }
 }
 
+fn registry(connections: &Arc<WsConnectionManager>) -> Arc<ProviderRegistry> {
+    Arc::new(ProviderRegistry::new(
+        connections.clone(),
+        SubscriptionFilter::new(&[]),
+        CancellationToken::new(),
+        ReconnectionConfig {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(10),
+            max_retry_duration: Duration::from_secs(5),
+        },
+        Arc::new(CorrelationStore::new()),
+    ))
+}
+
 /// A gateway connected to Alpaca, with one strategy listening.
 struct Gateway {
     registry: Arc<ProviderRegistry>,
@@ -170,17 +200,7 @@ impl Gateway {
         let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
 
         let connections = Arc::new(WsConnectionManager::new());
-        let registry = Arc::new(ProviderRegistry::new(
-            connections.clone(),
-            SubscriptionFilter::new(&[]),
-            CancellationToken::new(),
-            ReconnectionConfig {
-                initial_backoff: Duration::from_millis(1),
-                max_backoff: Duration::from_millis(10),
-                max_retry_duration: Duration::from_secs(5),
-            },
-            Arc::new(CorrelationStore::new()),
-        ));
+        let registry = registry(&connections);
 
         let (tx, strategy) = mpsc::channel(64);
         let connection = WsConnection::new(tx, "127.0.0.1:1".parse().unwrap());
@@ -440,5 +460,137 @@ async fn a_rejected_order_stream_login_is_permanent() {
     assert!(
         matches!(result, Err(WebSocketError::PermanentAuthError(_))),
         "retrying cannot fix rejected credentials"
+    );
+}
+
+/// Fill a crypto entry that has a stop-loss, with the strategy subscribed to
+/// `event_types` on it, and check that the gateway places the stop.
+async fn assert_a_filled_crypto_entry_gets_its_stop(event_types: &[&str]) {
+    const ENTRY: &str = "entry-1";
+    let wants_prices = !event_types.is_empty();
+
+    let (rest, url) = start_mock_server().await;
+    mount_json(&rest, "GET", "/v2/orders", 200, json!([])).await;
+    let filled = Arc::new(AtomicBool::new(false));
+    Mock::given(method("GET"))
+        .and(path("/v2/positions"))
+        .respond_with({
+            let filled = filled.clone();
+            move |_: &Request| {
+                let held = filled.load(Ordering::SeqCst).then(|| {
+                    let mut position = alpaca_position_json("BTCUSD");
+                    position["qty"] = json!("1");
+                    position
+                });
+                ResponseTemplate::new(200).set_body_json(Vec::from_iter(held))
+            }
+        })
+        .mount(&rest)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(alpaca_order_json(
+            &json!({"id": "stop-1", "symbol": "BTC/USD"}),
+        )))
+        .mount(&rest)
+        .await;
+
+    let adapter = Arc::new(test_adapter(&url));
+    let mut entry = test_order_request();
+    entry.symbol = "BTC/USD".to_string();
+    entry.quantity = dec!(1);
+    entry.stop_loss = Some(dec!(90000));
+    adapter
+        .exit_handler()
+        .register(ENTRY, &entry)
+        .expect("register the exit");
+    let registry = registry(&Arc::new(WsConnectionManager::new()));
+    registry
+        .register_event_router(PLATFORM, adapter.event_router(), adapter)
+        .await
+        .expect("register router");
+
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let symbols: Vec<String> = event_types.iter().map(|_| entry.symbol.clone()).collect();
+    let event_types: Vec<String> = event_types.iter().map(ToString::to_string).collect();
+    let config = ProviderConfig {
+        symbols: symbols.clone(),
+        event_types: event_types.clone(),
+        ..config()
+    };
+    let (stream, (_market, mut orders)) = tokio::join!(provider.connect(config), async {
+        let market = if wants_prices {
+            Some(server.accept_market().await)
+        } else {
+            None
+        };
+        (market, server.accept_orders().await)
+    });
+    registry
+        .register_provider(
+            PLATFORM,
+            Box::new(provider),
+            stream.expect("connect"),
+            symbols,
+            event_types,
+        )
+        .await
+        .expect("register");
+
+    filled.store(true, Ordering::SeqCst);
+    send_binary_json(
+        &mut orders,
+        &json!({"stream": "trade_updates", "data": {"event": "fill", "order": {
+            "id": ENTRY, "symbol": "BTC/USD", "side": "buy", "type": "market",
+            "qty": "1", "filled_qty": "1", "filled_avg_price": "100000",
+            "status": "filled", "time_in_force": "gtc",
+        }}}),
+    )
+    .await;
+
+    let stop: Value = timeout(TIMEOUT, async {
+        loop {
+            let requests = rest.received_requests().await.expect("requests");
+            if let Some(order) = requests.iter().find(|r| r.method.as_str() == "POST") {
+                return order.body_json().expect("json");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the entry filled and no stop was placed");
+    assert_eq!(stop["side"], "sell");
+    assert_eq!(stop["stop_price"], "90000");
+}
+
+#[tokio::test]
+async fn a_filled_crypto_entry_gets_its_stop_with_no_subscriptions() {
+    assert_a_filled_crypto_entry_gets_its_stop(&[]).await;
+}
+
+#[tokio::test]
+async fn a_filled_crypto_entry_gets_its_stop_with_only_quotes_subscribed() {
+    assert_a_filled_crypto_entry_gets_its_stop(&["quote"]).await;
+}
+
+/// Many Alpaca plans allow one market data socket, which another program may need.
+#[tokio::test]
+async fn no_market_data_socket_is_opened_when_only_order_events_are_wanted() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let config = ProviderConfig {
+        event_types: vec!["order_update".to_string()],
+        ..config()
+    };
+
+    let (stream, _orders) = tokio::join!(provider.connect(config), server.accept_orders());
+
+    let _stream = stream.expect("connect");
+    assert!(
+        timeout(Duration::from_millis(200), server.0.accept())
+            .await
+            .is_err(),
+        "a second socket was opened"
     );
 }
