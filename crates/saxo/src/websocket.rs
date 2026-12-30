@@ -466,9 +466,10 @@ impl SaxoWebSocketProvider {
             }
         }
 
+        let subscriptions = self.subscriptions.lock().await.len();
         info!(
             platform = %self.platform,
-            subscriptions = self.snapshot_store.len(),
+            subscriptions,
             "Saxo price subscriptions created"
         );
 
@@ -1365,6 +1366,7 @@ async fn reauthorize(
         .await?;
     reqwest::Client::new()
         .put(url)
+        .timeout(TOKEN_REAUTH_PAUSE)
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await?
