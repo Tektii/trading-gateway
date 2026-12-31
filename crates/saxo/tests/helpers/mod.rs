@@ -74,6 +74,15 @@ async fn build_adapter(base_url: &str, precheck: bool) -> SaxoAdapter {
         .expect("Failed to create test SaxoAdapter")
 }
 
+/// The order Saxo was sent.
+pub async fn sent_order(server: &MockServer) -> Value {
+    let requests = server.received_requests().await.unwrap();
+    let order = requests
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/trade/v2/orders");
+    order.expect("no order was sent").body_json().unwrap()
+}
+
 /// Instrument page response for `GET /ref/v1/instruments`.
 pub fn saxo_instruments_json(entries: &[(u32, &str, &str)]) -> Value {
     json!({
