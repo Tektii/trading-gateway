@@ -131,6 +131,8 @@ pub async fn submit_order(
 
     run_to_completion("Submit", async move {
         let adapter = state.adapter();
+        let router = state.provider_registry().get_event_router(platform).await;
+        let connections = router.as_ref().map(|r| r.state_manager().connections());
 
         let start = std::time::Instant::now();
         let result = adapter.submit_order(&request).await;
@@ -146,10 +148,10 @@ pub async fn submit_order(
 
         // Its fill may never be on the broker's stream, if that is down. A tracked order
         // is looked up when the stream is back.
-        if let Some(router) = state.provider_registry().get_event_router(platform).await {
+        if let (Some(router), Some(connections)) = (router, connections) {
             router
                 .state_manager()
-                .track_submitted_order(&handle.id, &request);
+                .track_submitted_order(&handle.id, &request, connections);
         }
 
         register_pending_exits(&state, &request, &handle.id).await;

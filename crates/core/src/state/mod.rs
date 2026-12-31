@@ -36,6 +36,7 @@ use crate::models::{
 use dashmap::{DashMap, DashSet};
 use rust_decimal::Decimal;
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// How many ended orders keep their counted fill, so that a repeated fill event is
@@ -55,6 +56,8 @@ pub struct CachedOrder {
     pub oco_group_id: Option<String>,
     /// Another order took its place when it was modified.
     pub replaced: bool,
+    /// Known only from its submit: neither an event nor the provider's list has named it.
+    pub only_submitted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +113,8 @@ pub struct StateManager {
     counted_fills: DashMap<String, CountedFill>,
     /// Ended orders still in `counted_fills`, oldest first.
     ended_orders: Mutex<VecDeque<String>>,
+    /// How many times the provider's stream has come up. Changed under `ended_orders`.
+    connections: AtomicU64,
     /// Open positions by id, as their fills add up. Kept apart from `positions`,
     /// where the provider's own report may already include a fill that is still to
     /// be counted.
@@ -130,6 +135,7 @@ impl StateManager {
             oco_replacements: DashMap::new(),
             counted_fills: DashMap::new(),
             ended_orders: Mutex::new(VecDeque::new()),
+            connections: AtomicU64::new(0),
             filled_positions: DashMap::new(),
         }
     }
@@ -293,6 +299,7 @@ impl StateManager {
             position_id: order.position_id.clone(),
             oco_group_id: oco_group_id.clone(),
             replaced: false,
+            only_submitted: false,
         };
 
         // Atomic insert-and-return-old eliminates the TOCTOU race with a get-then-insert.
@@ -318,18 +325,55 @@ impl StateManager {
         }
     }
 
+    /// How many times the provider's stream has come up, to be read before a submit for
+    /// [`Self::track_submitted_order`].
+    #[must_use]
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Note that the stream is up for the first time, and forget the orders submitted
+    /// before.
+    ///
+    /// None of them is looked up now, and one that has filled has no event to come. Kept,
+    /// its fill would be found after a later reconnect, and its exits placed for a
+    /// position that may have closed long before. Their OCO groups are kept.
+    pub fn start_first_connection(&self) {
+        let _ended = self
+            .ended_orders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        self.orders.retain(|_, order| !order.only_submitted);
+    }
+
+    /// Note that the stream is back, and return the orders to look up.
+    #[must_use]
+    pub fn start_reconnection(&self) -> Vec<String> {
+        let _ended = self
+            .ended_orders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        self.get_all_order_ids()
+    }
+
     /// Track an order that the provider has just accepted.
+    ///
+    /// `connections` is [`Self::connections`] from before the submit. If the stream has
+    /// come up since, the lookup that would find a missed fill of this order is over, so
+    /// it is not tracked, for the reason given at [`Self::start_first_connection`].
     ///
     /// Its events can come first, so an order already tracked or ended is left alone,
     /// and a fill already counted is kept. The status is `Open` whatever the provider
     /// answered: a lookup reports only a change, and no event has told of one yet.
-    pub fn track_submitted_order(&self, order_id: &str, request: &OrderRequest) {
+    pub fn track_submitted_order(&self, order_id: &str, request: &OrderRequest, connections: u64) {
         // Held to the end: `remove_order` notes an order as ended before it removes it.
         let ended = self
             .ended_orders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if ended.iter().any(|id| id == order_id) {
+        if self.connections() != connections || ended.iter().any(|id| id == order_id) {
             return;
         }
         let filled_quantity = self
@@ -348,6 +392,7 @@ impl StateManager {
                 position_id: request.position_id.clone(),
                 oco_group_id: self.submitted_oco_group_id(order_id),
                 replaced: false,
+                only_submitted: true,
             });
     }
 
@@ -419,8 +464,6 @@ impl StateManager {
     }
 
     /// Get all tracked order IDs.
-    ///
-    /// Used by reconnect reconciliation to check each order against the provider.
     #[must_use]
     pub fn get_all_order_ids(&self) -> Vec<String> {
         self.orders
@@ -899,7 +942,7 @@ mod tests {
         let request = OrderRequest::market("BTCUSD", Side::Buy, dec!(10));
 
         state.add_to_oco_group("new", "pair");
-        state.track_submitted_order("new", &request);
+        state.track_submitted_order("new", &request, 0);
         let new = state.get_order("new").expect("tracked");
         assert_eq!(new.symbol, "BTCUSD");
         assert_eq!(new.filled_quantity, dec!(0));
@@ -908,12 +951,12 @@ mod tests {
         let mut order = create_test_order("known", "BTCUSD", Side::Buy, dec!(10));
         order.filled_quantity = dec!(4);
         state.upsert_order(&order);
-        state.track_submitted_order("known", &request);
+        state.track_submitted_order("known", &request, 0);
         let known = state.get_order("known").expect("tracked");
         assert_eq!(known.filled_quantity, dec!(4));
 
         let _ = state.remove_order("ended");
-        state.track_submitted_order("ended", &request);
+        state.track_submitted_order("ended", &request, 0);
         assert!(state.get_order("ended").is_none());
     }
 
