@@ -7,9 +7,6 @@ ignore = [
     # and appears in the public protocol types, so moving to jiff/time is a deliberate
     # migration rather than a version bump.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; replacing it changes public protocol types and needs its own migration" },
-    # Transitive dependency of validator (via validator_derive); validator is already
-    # at its latest release and still pulls this in, so there is no upgrade path yet.
-    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is unmaintained but reaches us only transitively through validator_derive, which has no fixed release" },
 ]
 
 [bans]
