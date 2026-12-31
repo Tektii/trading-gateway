@@ -775,6 +775,65 @@ async fn an_entry_that_fills_during_the_first_load_gets_a_stop_for_what_the_fee_
     assert_eq!(f.adapter.cancelled_orders(), ["stop"]);
 }
 
+/// The fee can take a fill just under the smallest quantity that gets an exit. What was
+/// filled decides, or the position would go without one and nobody would hear.
+#[tokio::test]
+async fn a_fee_does_not_make_a_fill_too_small_for_a_stop() {
+    let bought = |filled_qty, total| filled("entry", Side::Buy, filled_qty, total);
+    let cases = [
+        (
+            "smallest fill",
+            "0.001",
+            vec![(bought(dec!(0.001), dec!(0.001)), dec!(0.0009975))],
+            vec![dec!(0.0009975)],
+        ),
+        (
+            "smallest last part",
+            "0.0025",
+            vec![
+                (bought(dec!(0.0015), dec!(0.0025)), dec!(0.00149625)),
+                (bought(dec!(0.0025), dec!(0.0025)), dec!(0.00249375)),
+            ],
+            vec![dec!(0.00149625), dec!(0.0009975)],
+        ),
+        (
+            "too small without the fee",
+            "0.0009",
+            vec![(bought(dec!(0.0009), dec!(0.0009)), dec!(0.00089775))],
+            vec![],
+        ),
+        (
+            "too small because most of it closed a position",
+            "0.0015",
+            vec![
+                (
+                    filled("short", Side::Sell, dec!(0.001), dec!(0.001)),
+                    dec!(-0.001),
+                ),
+                (bought(dec!(0.0015), dec!(0.0015)), dec!(0.0005)),
+            ],
+            vec![],
+        ),
+    ];
+    for (case, quantity, fills, expected) in cases {
+        let f = Fixture::new(NETTING, &["entry", "stop-1", "stop-2"]).await;
+        f.submit_for("BUY", quantity).await;
+        for (order, held) in fills {
+            let event = if order.status == OrderStatus::Filled {
+                OrderEventType::OrderFilled
+            } else {
+                OrderEventType::OrderPartiallyFilled
+            };
+            f.router
+                .handle_order_event_with_position(event, &order, None, Some(held))
+                .await;
+        }
+
+        let stops: Vec<_> = f.stops().into_iter().map(|(_, size)| size).collect();
+        assert_eq!(stops, expected, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_first_load_that_fails_is_tried_again() {
     let gate = Arc::new(Semaphore::new(0));

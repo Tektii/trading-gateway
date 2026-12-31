@@ -569,7 +569,16 @@ impl ExitHandler {
 
         let qty_to_place = target_qty - already_covered;
 
-        if qty_to_place < self.config.min_exit_order_qty {
+        // Judged before the fee, which would otherwise leave the smallest fills without
+        // an exit.
+        let only_fee_missing = filled_qty - target_qty <= filled_qty * MAX_FEE_SHARE;
+        let qty_before_fee = if only_fee_missing {
+            filled_qty.max(target_qty) - already_covered
+        } else {
+            qty_to_place
+        };
+
+        if qty_to_place <= Decimal::ZERO || qty_before_fee < self.config.min_exit_order_qty {
             debug!(
                 placeholder_id,
                 %qty_to_place,
