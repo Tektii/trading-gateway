@@ -55,9 +55,9 @@ use tektii_gateway_core::models::{
 /// The most orders Alpaca lists in one response.
 const MAX_ORDERS_LISTED: u32 = 500;
 
-/// How long to look for the order that a modify may have led to. A modify can hold up
-/// the exits of other orders' fills while it runs.
-const REPLACEMENT_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+/// How long to look up an order after a submit or a modify. A submit has yet to register
+/// the order's own exits, and a modify can hold up those of other orders' fills.
+const ORDER_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
 
 const ALPACA_DATA_URL: &str = "https://data.alpaca.markets";
 
@@ -858,6 +858,22 @@ impl TradingAdapter for AlpacaAdapter {
 
         if let Some(group_id) = &oco_group_id {
             self.state_manager.add_to_oco_group(&order.id, group_id);
+
+            // Asked only now that events find the group, so that none falls in between.
+            let lookup = self.get_order(&order.id);
+            let current = tokio::time::timeout(ORDER_LOOKUP_LIMIT, lookup)
+                .await
+                .unwrap_or_else(|_| Err(GatewayError::internal("lookup took too long")))
+                .inspect_err(|e| {
+                    warn!(
+                        order_id = %order.id,
+                        oco_group = %group_id,
+                        error = %e,
+                        "Could not check a new order of an OCO group"
+                    );
+                });
+            self.make_up_for_missed_oco_event(current.as_ref().unwrap_or(&order))
+                .await;
         }
 
         Ok(OrderHandle {
@@ -1927,7 +1943,7 @@ impl AlpacaAdapter {
             let original = self.get_order(original_id).await;
             (current, original)
         };
-        let (current, original) = tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, lookups)
+        let (current, original) = tokio::time::timeout(ORDER_LOOKUP_LIMIT, lookups)
             .await
             .unwrap_or_else(|_| {
                 let too_long = || Err(Self::unknown_modify("lookup took too long"));
@@ -1947,16 +1963,10 @@ impl AlpacaAdapter {
         }
         let current = current.unwrap_or_else(|_| replacement.clone());
 
-        let missed = match current.status {
-            OrderStatus::Filled => Some(OrderEventType::OrderFilled),
-            OrderStatus::Rejected => Some(OrderEventType::OrderRejected),
-            _ => None,
-        };
-        if let Some(event) = missed {
-            self.event_router
-                .cancel_oco_siblings(event, &current, self)
-                .await;
-        } else if group_filled && let Err(e) = self.cancel_order_internal(&replacement.id).await {
+        if !self.make_up_for_missed_oco_event(&current).await
+            && group_filled
+            && let Err(e) = self.cancel_order_internal(&replacement.id).await
+        {
             error!(
                 order_id = %replacement.id,
                 oco_group = %group_id,
@@ -1964,6 +1974,22 @@ impl AlpacaAdapter {
                 "Failed to cancel the replacement of an OCO order after its group filled"
             );
         }
+    }
+
+    /// Cancel the rest of an order's OCO group if the order has filled or been rejected,
+    /// as its event may have come before it joined the group.
+    ///
+    /// Returns whether it had.
+    async fn make_up_for_missed_oco_event(&self, order: &Order) -> bool {
+        let event = match order.status {
+            OrderStatus::Filled => OrderEventType::OrderFilled,
+            OrderStatus::Rejected => OrderEventType::OrderRejected,
+            _ => return false,
+        };
+        self.event_router
+            .cancel_oco_siblings(event, order, self)
+            .await;
+        true
     }
 
     async fn send_modify(
@@ -2047,7 +2073,7 @@ impl AlpacaAdapter {
             };
             lookup(replacement_id).await
         });
-        let found = tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, lookups)
+        let found = tokio::time::timeout(ORDER_LOOKUP_LIMIT, lookups)
             .await
             .unwrap_or_else(|_| Err(Self::unknown_modify("lookup took too long")));
         let replacement = match found {
