@@ -859,6 +859,17 @@ impl SaxoAdapter {
         // Whatever was asked for: Saxo refuses a market order sent as `FillOrKill`.
         let time_in_force = match request.order_type {
             tektii_gateway_core::models::OrderType::Market => {
+                if matches!(
+                    request.time_in_force,
+                    tektii_gateway_core::models::TimeInForce::Ioc
+                        | tektii_gateway_core::models::TimeInForce::Fok
+                ) {
+                    warn!(
+                        symbol = %request.symbol,
+                        time_in_force = ?request.time_in_force,
+                        "Saxo market order sent as a day order — it may wait instead of being cancelled"
+                    );
+                }
                 tektii_gateway_core::models::TimeInForce::Day
             }
             _ => request.time_in_force,
