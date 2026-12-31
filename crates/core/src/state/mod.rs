@@ -70,6 +70,8 @@ pub struct OcoFillRecord {
     pub first_filled_qty: Decimal,
     pub symbol: String,
     pub side: Side,
+    /// The orders in the group at the time, whether or not they had ended.
+    pub group_order_ids: HashSet<String>,
 }
 
 /// A position as its fills add up.
@@ -98,8 +100,10 @@ pub struct StateManager {
     submitted_oco_groups: DashMap<String, String>,
     /// Tracks first exit fill per OCO group for double-exit detection.
     oco_fills: DashMap<String, OcoFillRecord>,
-    /// Orders of an OCO group that filled or were rejected.
+    /// Orders of an OCO group that filled, were rejected or were replaced.
     ended_oco_orders: DashSet<String>,
+    /// Orders that a modify put in an OCO group, with the order each is to replace.
+    oco_replacements: DashMap<String, String>,
     /// How much of each order's filled total is already counted into a position.
     counted_fills: DashMap<String, CountedFill>,
     /// Ended orders still in `counted_fills`, oldest first.
@@ -121,6 +125,7 @@ impl StateManager {
             submitted_oco_groups: DashMap::new(),
             oco_fills: DashMap::new(),
             ended_oco_orders: DashSet::new(),
+            oco_replacements: DashMap::new(),
             counted_fills: DashMap::new(),
             ended_orders: Mutex::new(VecDeque::new()),
             filled_positions: DashMap::new(),
@@ -314,7 +319,11 @@ impl StateManager {
     /// Note that the provider reports a tracked order as replaced by another.
     ///
     /// Its status then reads as cancelled, although what was ordered is still working.
+    /// For its OCO group it has ended, as it can no longer fill.
     pub fn mark_replaced(&self, order_id: &str) {
+        if self.submitted_oco_group_id(order_id).is_some() {
+            self.end_oco_order(order_id);
+        }
         if let Some(mut entry) = self.orders.get_mut(order_id) {
             entry.replaced = true;
         }
@@ -469,6 +478,28 @@ impl StateManager {
         }
     }
 
+    /// Add the order that is to replace another to its OCO group.
+    ///
+    /// The original stays in it until [`Self::mark_replaced`]: a broker can accept a
+    /// replace and still fill the original or leave it resting.
+    pub fn add_replacement_to_oco_group(
+        &self,
+        original_id: &str,
+        replacement_id: &str,
+        group_id: &str,
+    ) {
+        self.add_to_oco_group(replacement_id, group_id);
+        self.oco_replacements
+            .insert(replacement_id.to_string(), original_id.to_string());
+    }
+
+    /// The order of an OCO group that this one was to replace, if any.
+    #[must_use]
+    pub fn oco_order_replaced_by(&self, replacement_id: &str) -> Option<String> {
+        let original_id = self.oco_replacements.get(replacement_id)?;
+        Some(original_id.clone())
+    }
+
     /// Get all sibling order IDs in an OCO group, excluding a specific order.
     ///
     /// Returns the IDs of all other orders in the same OCO group that have not ended.
@@ -537,11 +568,18 @@ impl StateManager {
         symbol: &str,
         side: Side,
     ) -> Option<OcoFillRecord> {
+        let mut group_order_ids = self
+            .oco_groups
+            .get(group_id)
+            .map(|orders| orders.clone())
+            .unwrap_or_default();
+        group_order_ids.insert(order_id.to_string());
         let new_record = OcoFillRecord {
             first_filled_order_id: order_id.to_string(),
             first_filled_qty: filled_qty,
             symbol: symbol.to_string(),
             side,
+            group_order_ids,
         };
 
         match self.oco_fills.entry(group_id.to_string()) {
@@ -551,6 +589,16 @@ impl StateManager {
                 None
             }
         }
+    }
+
+    /// Whether an OCO group filled while this order was in it.
+    ///
+    /// Not so for a fill still recorded from an earlier group of the same ID.
+    #[must_use]
+    pub fn was_in_oco_group_at_fill(&self, group_id: &str, order_id: &str) -> bool {
+        self.oco_fills
+            .get(group_id)
+            .is_some_and(|fill| fill.group_order_ids.contains(order_id))
     }
 
     /// Forget the fill of a group that has no order left, now that one ended unfilled.

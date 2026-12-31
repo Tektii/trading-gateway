@@ -38,7 +38,7 @@ use tektii_gateway_core::http::{
 };
 use tektii_gateway_core::limit_close;
 use tektii_gateway_core::state::StateManager;
-use tektii_gateway_core::websocket::messages::WsMessage;
+use tektii_gateway_core::websocket::messages::{OrderEventType, WsMessage};
 
 use crate::capabilities::{AlpacaCapabilities, is_crypto_symbol};
 use crate::credentials::AlpacaCredentials;
@@ -1894,14 +1894,76 @@ impl AlpacaAdapter {
             result => result?,
         };
 
-        let order = self
+        let mut order = self
             .translate_alpaca_order(alpaca_order)
             .map_err(|e| GatewayError::internal(format!("Failed to translate order: {e}")))?;
+
+        if let Some(group_id) = self.state_manager.submitted_oco_group_id(order_id)
+            && order.id != order_id
+        {
+            order.oco_group_id = Some(group_id.clone());
+            self.move_oco_group(order_id, &order, &group_id).await;
+        }
 
         Ok(ModifyOrderResult {
             order,
             previous_order_id: Some(order_id.to_string()),
         })
+    }
+
+    /// Put the replacement of a modified order in its OCO group, and make up for an
+    /// event that came too early to find it there.
+    async fn move_oco_group(&self, original_id: &str, replacement: &Order, group_id: &str) {
+        self.state_manager
+            .add_replacement_to_oco_group(original_id, &replacement.id, group_id);
+        let group_filled = self
+            .state_manager
+            .was_in_oco_group_at_fill(group_id, original_id);
+
+        // Asked only now that events find the group, so that none falls in between. The
+        // original leaves the group if Alpaca says that it is replaced.
+        let lookups = async {
+            let current = self.get_order(&replacement.id).await;
+            let original = self.get_order(original_id).await;
+            (current, original)
+        };
+        let (current, original) = tokio::time::timeout(REPLACEMENT_LOOKUP_LIMIT, lookups)
+            .await
+            .unwrap_or_else(|_| {
+                let too_long = || Err(Self::unknown_modify("lookup took too long"));
+                (too_long(), too_long())
+            });
+        for error in [current.as_ref().err(), original.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            warn!(
+                original_id,
+                replacement_id = %replacement.id,
+                oco_group = %group_id,
+                error = %error,
+                "Could not check a modified order of an OCO group"
+            );
+        }
+        let current = current.unwrap_or_else(|_| replacement.clone());
+
+        let missed = match current.status {
+            OrderStatus::Filled => Some(OrderEventType::OrderFilled),
+            OrderStatus::Rejected => Some(OrderEventType::OrderRejected),
+            _ => None,
+        };
+        if let Some(event) = missed {
+            self.event_router
+                .cancel_oco_siblings(event, &current, self)
+                .await;
+        } else if group_filled && let Err(e) = self.cancel_order_internal(&replacement.id).await {
+            error!(
+                order_id = %replacement.id,
+                oco_group = %group_id,
+                error = %e,
+                "Failed to cancel the replacement of an OCO order after its group filled"
+            );
+        }
     }
 
     async fn send_modify(
