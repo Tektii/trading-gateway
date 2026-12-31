@@ -184,6 +184,7 @@ async fn main() -> anyhow::Result<ExitCode> {
 
             info!("Provider connection task started");
             connect_providers(
+                platform,
                 &config,
                 &provider_registry,
                 &event_routers,
@@ -605,11 +606,11 @@ async fn connect_alpaca(
     // the trading stream is where that entry is first seen. Without the shared
     // handle the sighting is lost and the legs report no parent.
     let mut provider = AlpacaWebSocketProvider::new(feed);
-    if let Some(links) = provider_registry
-        .get_trading_adapter(platform)
-        .await
-        .and_then(|adapter| adapter.native_bracket_links())
-    {
+    let adapter = provider_registry.get_trading_adapter(platform).await;
+    if adapter.is_none() {
+        // Named in a subscription, but not the platform this gateway trades on.
+        provider = provider.with_orders_only_if_subscribed();
+    } else if let Some(links) = adapter.and_then(|adapter| adapter.native_bracket_links()) {
         provider = provider.with_bracket_links(links);
     } else {
         // Registration precedes this call, so reaching here means the wiring
@@ -921,15 +922,21 @@ async fn connect_mock(
     .await
 }
 
-/// Connect WebSocket providers for subscribed platforms.
+/// Connect the WebSocket provider of the `configured` platform, and of any other named
+/// in a subscription.
+///
+/// The configured one does not depend on the subscriptions: the gateway places exits
+/// when that stream tells it of a fill.
 #[allow(unused_variables)]
 async fn connect_providers(
+    configured: TradingPlatform,
     config: &GatewayConfig,
     provider_registry: &Arc<ProviderRegistry>,
     event_routers: &[AdapterInfo],
     idless_ack_token: &CancellationToken,
 ) {
-    let platforms: Vec<_> = config.platforms_used().into_iter().collect();
+    let mut platforms = config.platforms_used();
+    platforms.insert(configured);
     info!(
         count = platforms.len(),
         ?platforms,

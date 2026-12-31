@@ -1,13 +1,20 @@
-//! Losing either of Alpaca's two streams reconnects both.
+//! What happens to one of Alpaca's two streams when the other is lost or refused.
 //!
-//! Alpaca sends prices and order updates over separate sockets. The gateway only
-//! reconnects a provider whose event stream has ended, so a lost socket must end
-//! that stream even while the other socket is healthy.
+//! Alpaca sends prices and order updates over separate sockets. The gateway places
+//! exits when it hears of a fill, so it opens the order socket whatever the strategy
+//! subscribed to, and nothing that happens to prices may stop it. Losing the order
+//! socket ends the provider's event stream, which is what makes the gateway reconnect
+//! both.
+
+#[allow(dead_code)]
+mod helpers;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -15,7 +22,10 @@ use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, Request, ResponseTemplate};
 
+use helpers::{alpaca_order_json, alpaca_position_json, test_adapter};
 use tektii_gateway_alpaca::AlpacaWebSocketProvider;
 use tektii_gateway_core::config::ReconnectionConfig;
 use tektii_gateway_core::correlation::CorrelationStore;
@@ -26,9 +36,11 @@ use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{ConnectionEventType, WsMessage};
 use tektii_gateway_core::websocket::provider::{Credentials, ProviderConfig, WebSocketProvider};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
+use tektii_gateway_test_support::models::test_order_request;
+use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
-const TIMEOUT: Duration = Duration::from_secs(3);
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Attempts the provider makes to open one socket before it reports a failure.
 const CONNECT_ATTEMPTS: usize = 5;
@@ -56,14 +68,28 @@ impl AlpacaServer {
     }
 
     async fn accept(&self) -> Socket {
-        let (tcp, _) = self.0.accept().await.expect("accept");
+        let (tcp, _) = timeout(TIMEOUT, self.0.accept())
+            .await
+            .expect("the gateway opened no socket")
+            .expect("accept");
         tokio_tungstenite::accept_async(tcp).await.expect("upgrade")
+    }
+
+    /// Accept a socket and read its login: `auth` for prices, `authenticate` for orders.
+    async fn accept_login(&self) -> (Socket, Value) {
+        let mut socket = self.accept().await;
+        let action = recv_json(&mut socket).await["action"].take();
+        (socket, action)
     }
 
     /// Accept the market data socket. Returns it with the gateway's subscription.
     async fn accept_market(&self) -> (Socket, Value) {
-        let mut market = self.accept().await;
-        assert_eq!(recv_json(&mut market).await["action"], "auth");
+        let (market, action) = self.accept_login().await;
+        assert_eq!(action, "auth");
+        Self::admit_market(market).await
+    }
+
+    async fn admit_market(mut market: Socket) -> (Socket, Value) {
         send_json(
             &mut market,
             &json!([{"T": "success", "msg": "authenticated"}]),
@@ -75,8 +101,12 @@ impl AlpacaServer {
     }
 
     async fn accept_orders(&self) -> Socket {
-        let mut orders = self.accept().await;
-        assert_eq!(recv_json(&mut orders).await["action"], "authenticate");
+        let (orders, action) = self.accept_login().await;
+        assert_eq!(action, "authenticate");
+        Self::admit_orders(orders).await
+    }
+
+    async fn admit_orders(mut orders: Socket) -> Socket {
         send_binary_json(&mut orders, &authorization("authorized")).await;
         assert_eq!(recv_json(&mut orders).await["action"], "listen");
         send_binary_json(
@@ -88,13 +118,33 @@ impl AlpacaServer {
     }
 
     async fn accept_both(&self) -> AlpacaStreams {
-        let (market, subscription) = self.accept_market().await;
         let orders = self.accept_orders().await;
+        let (market, subscription) = self.accept_market().await;
         AlpacaStreams {
             market,
             orders,
             subscription,
         }
+    }
+
+    /// Accept the order socket, turning away market data for as long as it takes.
+    async fn accept_orders_refusing_market(&self) -> Socket {
+        loop {
+            let (socket, action) = self.accept_login().await;
+            if action == "authenticate" {
+                return Self::admit_orders(socket).await;
+            }
+            refuse_market(socket).await;
+        }
+    }
+
+    async fn assert_no_more_sockets(&self) {
+        assert!(
+            timeout(Duration::from_millis(200), self.0.accept())
+                .await
+                .is_err(),
+            "another socket was opened"
+        );
     }
 
     /// Turn away every attempt to open the order socket, skipping the provider's
@@ -138,6 +188,15 @@ fn authorization(status: &str) -> Value {
     json!({"stream": "authorization", "data": {"status": status, "action": "authenticate"}})
 }
 
+/// Answer as Alpaca does when the plan's one market data socket is in use.
+async fn refuse_market(mut market: Socket) {
+    send_json(
+        &mut market,
+        &json!([{"T": "error", "code": 406, "msg": "connection limit exceeded"}]),
+    )
+    .await;
+}
+
 /// The gateway let go of its end of this socket.
 async fn assert_closed(socket: &mut Socket) {
     let ended = timeout(TIMEOUT, socket.next())
@@ -158,6 +217,20 @@ fn config() -> ProviderConfig {
     }
 }
 
+fn registry(connections: &Arc<WsConnectionManager>) -> Arc<ProviderRegistry> {
+    Arc::new(ProviderRegistry::new(
+        connections.clone(),
+        SubscriptionFilter::new(&[]),
+        CancellationToken::new(),
+        ReconnectionConfig {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(10),
+            max_retry_duration: Duration::from_secs(5),
+        },
+        Arc::new(CorrelationStore::new()),
+    ))
+}
+
 /// A gateway connected to Alpaca, with one strategy listening.
 struct Gateway {
     registry: Arc<ProviderRegistry>,
@@ -166,21 +239,19 @@ struct Gateway {
 
 impl Gateway {
     async fn connect(server: &AlpacaServer) -> (Self, AlpacaStreams) {
+        Self::connect_while(server, server.accept_both()).await
+    }
+
+    /// Connect while the broker does `accepting`.
+    async fn connect_while<T>(
+        server: &AlpacaServer,
+        accepting: impl Future<Output = T>,
+    ) -> (Self, T) {
         let provider = server.provider();
-        let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
+        let (stream, streams) = tokio::join!(provider.connect(config()), accepting);
 
         let connections = Arc::new(WsConnectionManager::new());
-        let registry = Arc::new(ProviderRegistry::new(
-            connections.clone(),
-            SubscriptionFilter::new(&[]),
-            CancellationToken::new(),
-            ReconnectionConfig {
-                initial_backoff: Duration::from_millis(1),
-                max_backoff: Duration::from_millis(10),
-                max_retry_duration: Duration::from_secs(5),
-            },
-            Arc::new(CorrelationStore::new()),
-        ));
+        let registry = registry(&connections);
 
         let (tx, strategy) = mpsc::channel(64);
         let connection = WsConnection::new(tx, "127.0.0.1:1".parse().unwrap());
@@ -229,8 +300,13 @@ impl Gateway {
         })
         .await;
 
+        self.assert_fill_arrives(&mut streams.orders).await;
+        self.assert_price_arrives(&mut streams.market).await;
+    }
+
+    async fn assert_fill_arrives(&mut self, orders: &mut Socket) {
         send_json(
-            &mut streams.orders,
+            orders,
             &json!({"stream": "trade_updates", "data": {"event": "fill", "order": {
                 "id": "order-1", "symbol": "AAPL", "side": "buy", "type": "market",
                 "qty": "1", "filled_qty": "1", "status": "filled", "time_in_force": "day",
@@ -242,9 +318,11 @@ impl Gateway {
             |message| matches!(message, WsMessage::Order { order, .. } if order.id == "order-1"),
         )
         .await;
+    }
 
+    async fn assert_price_arrives(&mut self, market: &mut Socket) {
         send_json(
-            &mut streams.market,
+            market,
             &json!([{"T": "q", "S": "AAPL", "bp": 150.0, "bs": 1.0, "ap": 151.0, "as": 1.0,
                      "t": "2026-01-02T15:00:00Z"}]),
         )
@@ -284,15 +362,68 @@ async fn an_order_stream_that_just_ends_is_reconnected() {
     gateway.assert_live(&mut reconnected).await;
 }
 
+/// The gateway places exits when it hears of a fill, so losing prices must not stop it
+/// hearing of one.
 #[tokio::test]
-async fn a_lost_market_data_stream_is_reconnected() {
+async fn a_lost_market_data_stream_is_reconnected_without_touching_the_order_stream() {
     let server = AlpacaServer::start().await;
-    let (mut gateway, streams) = Gateway::connect(&server).await;
+    let (mut gateway, mut streams) = Gateway::connect(&server).await;
 
     drop(streams.market);
+    let (market, action) = server.accept_login().await;
+    assert_eq!(action, "auth");
+    refuse_market(market).await;
+    gateway.assert_fill_arrives(&mut streams.orders).await;
 
-    let mut reconnected = accept_reconnect(&server).await;
-    gateway.assert_live(&mut reconnected).await;
+    streams.market = server.accept_market().await.0;
+    gateway.assert_live(&mut streams).await;
+}
+
+#[tokio::test]
+async fn prices_refused_at_startup_arrive_once_alpaca_allows_them() {
+    let server = AlpacaServer::start().await;
+    let (mut gateway, mut orders) =
+        Gateway::connect_while(&server, server.accept_orders_refusing_market()).await;
+
+    let (market, action) = server.accept_login().await;
+    assert_eq!(action, "auth");
+    refuse_market(market).await;
+    gateway
+        .strategy_receives("BROKER_DISCONNECTED", |message| {
+            matches!(
+                message,
+                WsMessage::Connection {
+                    event: ConnectionEventType::BrokerDisconnected,
+                    ..
+                }
+            )
+        })
+        .await;
+    gateway.assert_fill_arrives(&mut orders).await;
+
+    let (mut market, _) = server.accept_market().await;
+    gateway.assert_price_arrives(&mut market).await;
+}
+
+/// Sent on this connection, not only after the next reconnect.
+#[tokio::test]
+async fn a_symbol_added_during_the_market_data_login_is_subscribed() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let (_stream, (_orders, mut market)) = tokio::join!(provider.connect(config()), async {
+        let orders = server.accept_orders().await;
+        let (market, action) = server.accept_login().await;
+        assert_eq!(action, "auth");
+        let _ = provider
+            .subscribe(vec!["MSFT".to_string()], vec!["quote".to_string()])
+            .await;
+        (orders, AlpacaServer::admit_market(market).await.0)
+    });
+
+    assert_eq!(
+        recv_json(&mut market).await,
+        json!({"action": "subscribe", "quotes": ["MSFT"]})
+    );
 }
 
 /// Many Alpaca plans allow one market data socket, so the healthy one must be gone
@@ -368,11 +499,7 @@ async fn an_order_stream_that_never_opens_at_startup_ends_the_event_stream() {
     let server = AlpacaServer::start().await;
     let provider = server.provider();
 
-    let (stream, _market) = tokio::join!(provider.connect(config()), async {
-        let market = server.accept_market().await;
-        server.refuse_orders().await;
-        market
-    });
+    let (stream, ()) = tokio::join!(provider.connect(config()), server.refuse_orders());
 
     let mut stream = stream.expect("connect");
     let ended = timeout(TIMEOUT, stream.recv())
@@ -390,14 +517,10 @@ async fn a_reconnect_without_the_order_stream_fails() {
     let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
     drop((stream, streams));
 
-    let (result, (mut market, _)) = tokio::join!(provider.reconnect(), async {
-        let market = server.accept_market().await;
-        server.refuse_orders().await;
-        market
-    });
+    let (result, ()) = tokio::join!(provider.reconnect(), server.refuse_orders());
 
     assert!(result.is_err(), "reconnected with no order stream");
-    assert_closed(&mut market).await;
+    server.assert_no_more_sockets().await;
 }
 
 /// A socket that opens and drops before Alpaca accepts the login is a failed
@@ -410,10 +533,8 @@ async fn a_reconnect_fails_when_the_order_stream_drops_before_login() {
     let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
     drop((stream, streams));
 
-    let (result, _market) = tokio::join!(provider.reconnect(), async {
-        let market = server.accept_market().await;
+    let (result, ()) = tokio::join!(provider.reconnect(), async {
         drop(server.accept().await);
-        market
     });
 
     assert!(
@@ -429,16 +550,153 @@ async fn a_rejected_order_stream_login_is_permanent() {
     let (stream, streams) = tokio::join!(provider.connect(config()), server.accept_both());
     drop((stream, streams));
 
-    let (result, _sockets) = tokio::join!(provider.reconnect(), async {
-        let market = server.accept_market().await;
-        let mut orders = server.accept().await;
-        recv_json(&mut orders).await;
+    let (result, _orders) = tokio::join!(provider.reconnect(), async {
+        let (mut orders, _) = server.accept_login().await;
         send_binary_json(&mut orders, &authorization("unauthorized")).await;
-        (market, orders)
+        orders
     });
 
     assert!(
         matches!(result, Err(WebSocketError::PermanentAuthError(_))),
         "retrying cannot fix rejected credentials"
     );
+}
+
+/// Fill a crypto entry that has a stop-loss, with the strategy subscribed to
+/// `event_types` on it and no market data to be had, and check that the gateway
+/// places the stop.
+async fn assert_a_filled_crypto_entry_gets_its_stop(event_types: &[&str]) {
+    const ENTRY: &str = "entry-1";
+    let (rest, url) = start_mock_server().await;
+    mount_json(&rest, "GET", "/v2/orders", 200, json!([])).await;
+    let filled = Arc::new(AtomicBool::new(false));
+    Mock::given(method("GET"))
+        .and(path("/v2/positions"))
+        .respond_with({
+            let filled = filled.clone();
+            move |_: &Request| {
+                let held = filled.load(Ordering::SeqCst).then(|| {
+                    let mut position = alpaca_position_json("BTCUSD");
+                    position["qty"] = json!("1");
+                    position
+                });
+                ResponseTemplate::new(200).set_body_json(Vec::from_iter(held))
+            }
+        })
+        .mount(&rest)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(alpaca_order_json(
+            &json!({"id": "stop-1", "symbol": "BTC/USD"}),
+        )))
+        .mount(&rest)
+        .await;
+
+    let adapter = Arc::new(test_adapter(&url));
+    let mut entry = test_order_request();
+    entry.symbol = "BTC/USD".to_string();
+    entry.quantity = dec!(1);
+    entry.stop_loss = Some(dec!(90000));
+    adapter
+        .exit_handler()
+        .register(ENTRY, &entry)
+        .expect("register the exit");
+    let registry = registry(&Arc::new(WsConnectionManager::new()));
+    registry
+        .register_event_router(PLATFORM, adapter.event_router(), adapter)
+        .await
+        .expect("register router");
+
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let symbols: Vec<String> = event_types.iter().map(|_| entry.symbol.clone()).collect();
+    let event_types: Vec<String> = event_types.iter().map(ToString::to_string).collect();
+    let config = ProviderConfig {
+        symbols: symbols.clone(),
+        event_types: event_types.clone(),
+        ..config()
+    };
+    let (stream, mut orders) = tokio::join!(
+        provider.connect(config),
+        server.accept_orders_refusing_market()
+    );
+    registry
+        .register_provider(
+            PLATFORM,
+            Box::new(provider),
+            stream.expect("connect"),
+            symbols,
+            event_types,
+        )
+        .await
+        .expect("register");
+
+    filled.store(true, Ordering::SeqCst);
+    send_binary_json(
+        &mut orders,
+        &json!({"stream": "trade_updates", "data": {"event": "fill", "order": {
+            "id": ENTRY, "symbol": "BTC/USD", "side": "buy", "type": "market",
+            "qty": "1", "filled_qty": "1", "filled_avg_price": "100000",
+            "status": "filled", "time_in_force": "gtc",
+        }}}),
+    )
+    .await;
+
+    let stop: Value = timeout(TIMEOUT, async {
+        loop {
+            let requests = rest.received_requests().await.expect("requests");
+            if let Some(order) = requests.iter().find(|r| r.method.as_str() == "POST") {
+                return order.body_json().expect("json");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the entry filled and no stop was placed");
+    assert_eq!(stop["side"], "sell");
+    assert_eq!(stop["stop_price"], "90000");
+}
+
+#[tokio::test]
+async fn a_filled_crypto_entry_gets_its_stop_with_no_subscriptions() {
+    assert_a_filled_crypto_entry_gets_its_stop(&[]).await;
+}
+
+#[tokio::test]
+async fn a_filled_crypto_entry_gets_its_stop_with_only_quotes_subscribed() {
+    assert_a_filled_crypto_entry_gets_its_stop(&["quote"]).await;
+}
+
+/// Many Alpaca plans allow one market data socket, which another program may need.
+#[tokio::test]
+async fn no_market_data_socket_is_opened_when_only_order_events_are_wanted() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let config = ProviderConfig {
+        event_types: vec!["order_update".to_string()],
+        ..config()
+    };
+
+    let (stream, _orders) = tokio::join!(provider.connect(config), server.accept_orders());
+
+    let _stream = stream.expect("connect");
+    server.assert_no_more_sockets().await;
+}
+
+/// Subscriptions may name an account other than the one the gateway trades, for its
+/// prices. The keys need not be good for its orders.
+#[tokio::test]
+async fn an_account_followed_only_for_prices_needs_no_order_stream() {
+    let server = AlpacaServer::start().await;
+    let provider = server.provider().with_orders_only_if_subscribed();
+    let config = ProviderConfig {
+        event_types: vec!["quote".to_string()],
+        ..config()
+    };
+
+    let (stream, _market) = tokio::join!(provider.connect(config), server.accept_market());
+
+    let _stream = stream.expect("connect");
+    server.assert_no_more_sockets().await;
 }
