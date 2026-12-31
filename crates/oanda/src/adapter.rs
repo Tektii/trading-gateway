@@ -665,6 +665,117 @@ impl OandaAdapter {
         );
     }
 
+    /// The order that replaces a stop-loss or take-profit attached to a trade, at its
+    /// new price.
+    ///
+    /// Oanda gives these no instrument or units: each closes the trade it names.
+    fn moved_exit(
+        exit: &serde_json::Value,
+        request: &ModifyOrderRequest,
+    ) -> GatewayResult<serde_json::Value> {
+        let (field, price, other_price) = if exit["type"] == "STOP_LOSS" {
+            ("stop_price", request.stop_price, request.limit_price)
+        } else {
+            ("limit_price", request.limit_price, request.stop_price)
+        };
+        let asks_for_more = [
+            other_price,
+            request.quantity,
+            request.stop_loss,
+            request.take_profit,
+            request.trailing_distance,
+        ]
+        .iter()
+        .any(Option::is_some);
+        let Some(price) = price.filter(|_| !asks_for_more) else {
+            return Err(GatewayError::InvalidRequest {
+                message: format!("Only {field} can change on an exit attached to an Oanda trade"),
+                field: Some(field.to_string()),
+            });
+        };
+
+        let mut replacement = serde_json::json!({
+            "type": exit["type"],
+            "tradeID": exit["tradeID"],
+            "price": price.to_string(),
+        });
+        for kept in ["timeInForce", "gtdTime", "triggerCondition"] {
+            if !exit[kept].is_null() {
+                replacement[kept] = exit[kept].clone();
+            }
+        }
+        Ok(replacement)
+    }
+
+    /// Send the order that takes the place of `order_id`, and read it back.
+    async fn replace_order(
+        &self,
+        order_id: &str,
+        replacement: &serde_json::Value,
+    ) -> GatewayResult<ModifyOrderResult> {
+        let url = self.account_url(&format!("/orders/{order_id}"));
+        let downstream_start = Instant::now();
+
+        let response = self
+            .client
+            .put(&url)
+            .header("Authorization", self.auth_header())
+            .header("Content-Type", "application/json")
+            .json(&serde_json::json!({ "order": replacement }))
+            .send()
+            .await
+            .map_err(|e| GatewayError::ProviderError {
+                message: format!("Request failed: {e}"),
+                provider: Some("oanda".to_string()),
+                source: None,
+            })?;
+
+        let downstream_time = downstream_start.elapsed();
+        debug!(
+            downstream_ms = downstream_time.as_secs_f64() * 1000.0,
+            "Oanda PUT /orders/{} completed", order_id
+        );
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(GatewayError::OrderNotFound {
+                id: order_id.to_string(),
+            });
+        }
+        if !status.is_success() {
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or_else(|_| serde_json::json!({"errorMessage": "Unknown error"}));
+            let error = Self::map_http_error(status, &body);
+            self.record_if_outage(&error).await;
+            return Err(error);
+        }
+
+        // After successful modification, Oanda returns a new order (the replacement).
+        // The old order is cancelled. Fetch the replacement.
+        // The response contains orderCancelTransaction and replacementOrderCreateTransaction.
+        let resp_body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| GatewayError::internal(format!("Failed to parse modify response: {e}")))?;
+
+        let order = if let Some(create_tx) = resp_body.get("orderCreateTransaction") {
+            if let Some(new_id) = create_tx.get("id").and_then(|v| v.as_str()) {
+                self.get_order(new_id).await?
+            } else {
+                self.get_order(order_id).await?
+            }
+        } else {
+            self.get_order(order_id).await?
+        };
+
+        Ok(ModifyOrderResult {
+            order,
+            previous_order_id: Some(order_id.to_string()),
+        })
+    }
+
     /// Translate an order as OANDA sends it to a gateway `Order`.
     fn translate_raw_order(raw: &serde_json::Value) -> GatewayResult<Order> {
         Self::translate_oanda_order(Self::parse_raw_order(raw)?)
@@ -1887,6 +1998,10 @@ impl TradingAdapter for OandaAdapter {
                 "oanda",
             ));
         }
+        if raw["type"] == "STOP_LOSS" || raw["type"] == "TAKE_PROFIT" {
+            let replacement = Self::moved_exit(&raw, request)?;
+            return self.replace_order(order_id, &replacement).await;
+        }
         let current = Self::translate_raw_order(&raw)?;
 
         let oanda_type = Self::to_oanda_order_type(current.order_type)?;
@@ -1974,67 +2089,7 @@ impl TradingAdapter for OandaAdapter {
             replacement[field]["price"] = price.to_string().into();
         }
 
-        let url = self.account_url(&format!("/orders/{order_id}"));
-        let downstream_start = Instant::now();
-
-        let response = self
-            .client
-            .put(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({ "order": replacement }))
-            .send()
-            .await
-            .map_err(|e| GatewayError::ProviderError {
-                message: format!("Request failed: {e}"),
-                provider: Some("oanda".to_string()),
-                source: None,
-            })?;
-
-        let downstream_time = downstream_start.elapsed();
-        debug!(
-            downstream_ms = downstream_time.as_secs_f64() * 1000.0,
-            "Oanda PUT /orders/{} completed", order_id
-        );
-
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(GatewayError::OrderNotFound {
-                id: order_id.to_string(),
-            });
-        }
-        if !status.is_success() {
-            let body = response
-                .json::<serde_json::Value>()
-                .await
-                .unwrap_or_else(|_| serde_json::json!({"errorMessage": "Unknown error"}));
-            let error = Self::map_http_error(status, &body);
-            self.record_if_outage(&error).await;
-            return Err(error);
-        }
-
-        // After successful modification, Oanda returns a new order (the replacement).
-        // The old order is cancelled. Fetch the replacement.
-        // The response contains orderCancelTransaction and replacementOrderCreateTransaction.
-        let resp_body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| GatewayError::internal(format!("Failed to parse modify response: {e}")))?;
-
-        let order = if let Some(create_tx) = resp_body.get("orderCreateTransaction") {
-            if let Some(new_id) = create_tx.get("id").and_then(|v| v.as_str()) {
-                self.get_order(new_id).await?
-            } else {
-                self.get_order(order_id).await?
-            }
-        } else {
-            self.get_order(order_id).await?
-        };
-
-        Ok(ModifyOrderResult {
-            order,
-            previous_order_id: Some(order_id.to_string()),
-        })
+        self.replace_order(order_id, &replacement).await
     }
 
     /// A listed order that cannot be read is not sent a cancel and counts as failed.

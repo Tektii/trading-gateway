@@ -1784,6 +1784,121 @@ async fn a_modify_can_add_an_exit_the_entry_did_not_have() {
     assert!(order.get("takeProfitOnFill").is_none());
 }
 
+/// An exit attached to an open trade, as OANDA sends it: no instrument or units.
+fn attached_exit(order_type: &str) -> serde_json::Value {
+    json!({
+        "id": "100",
+        "type": order_type,
+        "createTime": "2026-12-31T08:00:00.000000000Z",
+        "state": "PENDING",
+        "tradeID": "99",
+        "price": "1.05000",
+        "timeInForce": "GTD",
+        "gtdTime": "2027-01-29T00:00:00.000000000Z",
+        "triggerCondition": "MID",
+        "triggerMode": "TOP_OF_BOOK",
+        "clientExtensions": {"id": "entry-1-sl"}
+    })
+}
+
+#[tokio::test]
+async fn moving_the_stop_loss_of_a_trade_changes_only_its_price() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_exchange(&server, attached_exit("STOP_LOSS")).await;
+
+    let request = ModifyOrderRequest {
+        stop_price: Some(dec!(1.06)),
+        ..ModifyOrderRequest::default()
+    };
+    let result = adapter.modify_order("100", &request).await.unwrap();
+
+    assert_eq!(result.order.id, "102");
+    assert_eq!(
+        modified_order_body(&server).await["order"],
+        json!({
+            "type": "STOP_LOSS",
+            "tradeID": "99",
+            "price": "1.06",
+            "timeInForce": "GTD",
+            "gtdTime": "2027-01-29T00:00:00.000000000Z",
+            "triggerCondition": "MID"
+        })
+    );
+}
+
+#[tokio::test]
+async fn moving_the_take_profit_of_a_trade_changes_only_its_price() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_exchange(&server, attached_exit("TAKE_PROFIT")).await;
+
+    adapter
+        .modify_order("100", &move_trigger_to(dec!(1.25)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        modified_order_body(&server).await["order"],
+        json!({
+            "type": "TAKE_PROFIT",
+            "tradeID": "99",
+            "price": "1.25",
+            "timeInForce": "GTD",
+            "gtdTime": "2027-01-29T00:00:00.000000000Z",
+            "triggerCondition": "MID"
+        })
+    );
+}
+
+/// An exit closes its whole trade, so a new size cannot be honoured, and the wrong
+/// price field names no price to move to.
+#[tokio::test]
+async fn an_attached_exit_refuses_a_change_other_than_its_own_price() {
+    let price = Some(dec!(1.06));
+    let base = ModifyOrderRequest::default();
+    for (order_type, request) in [
+        ("STOP_LOSS", base.clone()),
+        ("STOP_LOSS", move_trigger_to(dec!(1.06))),
+        (
+            "TAKE_PROFIT",
+            ModifyOrderRequest {
+                stop_price: price,
+                ..base.clone()
+            },
+        ),
+        (
+            "STOP_LOSS",
+            ModifyOrderRequest {
+                stop_price: price,
+                quantity: Some(dec!(1)),
+                ..base.clone()
+            },
+        ),
+        (
+            "STOP_LOSS",
+            ModifyOrderRequest {
+                stop_price: price,
+                take_profit: price,
+                ..base
+            },
+        ),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        mount_modify_exchange(&server, attached_exit(order_type)).await;
+
+        let err = adapter.modify_order("100", &request).await.unwrap_err();
+
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "{order_type} {request:?} got: {err:?}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "PUT"));
+    }
+}
+
 /// The replacement would be a plain stop that names no trade.
 #[tokio::test]
 async fn a_guaranteed_stop_cannot_be_modified() {
