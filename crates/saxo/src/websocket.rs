@@ -1322,15 +1322,22 @@ async fn run_token_reauth(
     url: String,
     platform: TradingPlatform,
     connection: CancellationToken,
-    expires_at: tokio::time::Instant,
+    mut expires_at: Option<tokio::time::Instant>,
 ) {
-    let until_due = |expires_at: tokio::time::Instant| {
-        expires_at
+    let mut pause = Duration::ZERO;
+    loop {
+        let Some(expiry) = expires_at else {
+            warn!(
+                platform = %platform,
+                "No Saxo refresh token — the stream ends when its access token expires, and cannot come back"
+            );
+            return;
+        };
+        let wait = expiry
             .duration_since(tokio::time::Instant::now())
             .saturating_sub(TOKEN_REAUTH_MARGIN)
-    };
-    let mut wait = until_due(expires_at);
-    loop {
+            .max(pause);
+        pause = TOKEN_REAUTH_PAUSE;
         tokio::select! {
             () = connection.cancelled() => {
                 debug!(platform = %platform, "Token re-auth task cancelled");
@@ -1338,23 +1345,15 @@ async fn run_token_reauth(
             }
             () = tokio::time::sleep(wait) => {}
         }
-        wait = match reauthorize(&http_client, &url).await {
-            Ok(expires_at) => {
+        match reauthorize(&http_client, &url).await {
+            Ok(renewed) => {
                 debug!(platform = %platform, "Saxo streaming token re-authorized");
-                until_due(expires_at).max(TOKEN_REAUTH_PAUSE)
-            }
-            Err(SaxoError::TokenExpired) => {
-                warn!(
-                    platform = %platform,
-                    "No Saxo refresh token — the stream ends when its access token expires, and cannot come back"
-                );
-                return;
+                expires_at = renewed;
             }
             Err(e) => {
                 warn!(platform = %platform, error = %e, "Saxo streaming re-auth failed, will retry");
-                TOKEN_REAUTH_PAUSE
             }
-        };
+        }
     }
 }
 
@@ -1362,7 +1361,7 @@ async fn run_token_reauth(
 async fn reauthorize(
     http_client: &SaxoHttpClient,
     url: &str,
-) -> Result<tokio::time::Instant, SaxoError> {
+) -> Result<Option<tokio::time::Instant>, SaxoError> {
     let (token, expires_at) = http_client
         .auth()
         .token_lasting(TOKEN_REAUTH_MARGIN)
@@ -1597,7 +1596,7 @@ mod tests {
             reauth_url(&saxo.uri().replacen("http", "ws", 1), "context-1"),
             TradingPlatform::SaxoSim,
             connection.clone(),
-            tokio::time::Instant::now() + TOKEN_REAUTH_MARGIN,
+            Some(tokio::time::Instant::now() + TOKEN_REAUTH_MARGIN),
         ));
 
         let request = tokio::time::timeout(Duration::from_secs(3), received.recv())
