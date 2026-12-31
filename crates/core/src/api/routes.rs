@@ -144,6 +144,14 @@ pub async fn submit_order(
 
         let mut handle = result?;
 
+        // Its fill may never be on the broker's stream, if that is down. A tracked order
+        // is looked up when the stream is back.
+        if let Some(router) = state.provider_registry().get_event_router(platform).await {
+            router
+                .state_manager()
+                .track_submitted_order(&handle.id, &request);
+        }
+
         register_pending_exits(&state, &request, &handle.id).await;
 
         metrics::counter!(

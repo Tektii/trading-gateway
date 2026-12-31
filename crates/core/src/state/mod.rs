@@ -30,7 +30,9 @@
 //! let order = state.get_order("order-1");
 //! ```
 
-use crate::models::{Order, OrderStatus, Position, PositionSide, Side, same_symbol, symbol_key};
+use crate::models::{
+    Order, OrderRequest, OrderStatus, Position, PositionSide, Side, same_symbol, symbol_key,
+};
 use dashmap::{DashMap, DashSet};
 use rust_decimal::Decimal;
 use std::collections::{HashSet, VecDeque};
@@ -314,6 +316,39 @@ impl StateManager {
                 .or_default()
                 .insert(order.id.clone());
         }
+    }
+
+    /// Track an order that the provider has just accepted.
+    ///
+    /// Its events can come first, so an order already tracked or ended is left alone,
+    /// and a fill already counted is kept. The status is `Open` whatever the provider
+    /// answered: a lookup reports only a change, and no event has told of one yet.
+    pub fn track_submitted_order(&self, order_id: &str, request: &OrderRequest) {
+        // Held to the end: `remove_order` notes an order as ended before it removes it.
+        let ended = self
+            .ended_orders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ended.iter().any(|id| id == order_id) {
+            return;
+        }
+        let filled_quantity = self
+            .counted_fills
+            .get(order_id)
+            .map_or(Decimal::ZERO, |counted| counted.filled);
+        self.orders
+            .entry(order_id.to_string())
+            .or_insert_with(|| CachedOrder {
+                order_id: order_id.to_string(),
+                symbol: request.symbol.clone(),
+                side: request.side,
+                quantity: request.quantity,
+                filled_quantity,
+                status: OrderStatus::Open,
+                position_id: request.position_id.clone(),
+                oco_group_id: self.submitted_oco_group_id(order_id),
+                replaced: false,
+            });
     }
 
     /// Note that the provider reports a tracked order as replaced by another.
@@ -856,6 +891,30 @@ mod tests {
         }
 
         assert!(state.counted_fills.is_empty());
+    }
+
+    #[test]
+    fn test_a_submitted_order_is_tracked_unless_its_events_came_first() {
+        let state = StateManager::new();
+        let request = OrderRequest::market("BTCUSD", Side::Buy, dec!(10));
+
+        state.add_to_oco_group("new", "pair");
+        state.track_submitted_order("new", &request);
+        let new = state.get_order("new").expect("tracked");
+        assert_eq!(new.symbol, "BTCUSD");
+        assert_eq!(new.filled_quantity, dec!(0));
+        assert_eq!(new.oco_group_id.as_deref(), Some("pair"));
+
+        let mut order = create_test_order("known", "BTCUSD", Side::Buy, dec!(10));
+        order.filled_quantity = dec!(4);
+        state.upsert_order(&order);
+        state.track_submitted_order("known", &request);
+        let known = state.get_order("known").expect("tracked");
+        assert_eq!(known.filled_quantity, dec!(4));
+
+        let _ = state.remove_order("ended");
+        state.track_submitted_order("ended", &request);
+        assert!(state.get_order("ended").is_none());
     }
 
     #[test]
