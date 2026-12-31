@@ -638,12 +638,16 @@ impl OandaAdapter {
                 return;
             }
         };
+        Self::apply_fill(order, fill);
+    }
+
+    fn apply_fill(order: &mut Order, fill: OandaTransaction) {
         let Some((side, filled)) = fill
             .units
             .as_deref()
             .and_then(|units| Self::from_oanda_units(units).ok())
         else {
-            warn!(order_id = %order.id, transaction_id, "Fill of an order has no units");
+            warn!(order_id = %order.id, transaction_id = %fill.id, "Fill of an order has no units");
             return;
         };
 
@@ -707,10 +711,11 @@ impl OandaAdapter {
         Ok(replacement)
     }
 
-    /// Send the order that takes the place of `order_id`, and read it back.
+    /// Send the order that takes the place of `original`, and read it back.
     async fn replace_order(
         &self,
         order_id: &str,
+        original: &serde_json::Value,
         replacement: &serde_json::Value,
     ) -> GatewayResult<ModifyOrderResult> {
         let url = self.account_url(&format!("/orders/{order_id}"));
@@ -762,7 +767,15 @@ impl OandaAdapter {
 
         let order = if let Some(create_tx) = resp_body.get("orderCreateTransaction") {
             if let Some(new_id) = create_tx.get("id").and_then(|v| v.as_str()) {
-                self.get_order(new_id).await?
+                match self.get_order(new_id).await {
+                    Ok(order) => order,
+                    Err(error) => {
+                        warn!(order_id, new_id, %error, "Modify went through, but the new order could not be read");
+                        // An error would hide the id of an order that is live.
+                        Self::accepted_replacement(original, replacement, &resp_body)
+                            .map_err(|_| error)?
+                    }
+                }
             } else {
                 self.get_order(order_id).await?
             }
@@ -774,6 +787,37 @@ impl OandaAdapter {
             order,
             previous_order_id: Some(order_id.to_string()),
         })
+    }
+
+    /// The new order as OANDA's answer to the replacement describes it.
+    fn accepted_replacement(
+        original: &serde_json::Value,
+        replacement: &serde_json::Value,
+        response: &serde_json::Value,
+    ) -> GatewayResult<Order> {
+        let fill = OandaTransaction::deserialize(&response["orderFillTransaction"]).ok();
+        let state = if fill.is_some() {
+            "FILLED"
+        } else if response["replacingOrderCancelTransaction"].is_object() {
+            "CANCELLED"
+        } else {
+            "PENDING"
+        };
+
+        let mut raw = original.clone();
+        for (field, value) in replacement.as_object().into_iter().flatten() {
+            raw[field] = value.clone();
+        }
+        let created = &response["orderCreateTransaction"];
+        raw["id"] = created["id"].clone();
+        raw["createTime"] = created["time"].as_str().unwrap_or_default().into();
+        raw["state"] = state.into();
+
+        let mut order = Self::translate_raw_order(&raw)?;
+        if let Some(fill) = fill {
+            Self::apply_fill(&mut order, fill);
+        }
+        Ok(order)
     }
 
     /// Translate an order as OANDA sends it to a gateway `Order`.
@@ -1991,8 +2035,8 @@ impl TradingAdapter for OandaAdapter {
 
         // Oanda modify is a full replacement via PUT.
         let raw = self.get_raw_order(order_id).await?;
-        // The replacement below would be a plain stop that names no trade.
-        if raw["type"] == "GUARANTEED_STOP_LOSS" {
+        // The replacements below would drop the guarantee.
+        if raw["type"] == "GUARANTEED_STOP_LOSS" || raw["guaranteed"] == true {
             return Err(GatewayError::unsupported(
                 "modify_order for a guaranteed stop",
                 "oanda",
@@ -2000,7 +2044,7 @@ impl TradingAdapter for OandaAdapter {
         }
         if raw["type"] == "STOP_LOSS" || raw["type"] == "TAKE_PROFIT" {
             let replacement = Self::moved_exit(&raw, request)?;
-            return self.replace_order(order_id, &replacement).await;
+            return self.replace_order(order_id, &raw, &replacement).await;
         }
         let current = Self::translate_raw_order(&raw)?;
 
@@ -2089,7 +2133,7 @@ impl TradingAdapter for OandaAdapter {
             replacement[field]["price"] = price.to_string().into();
         }
 
-        self.replace_order(order_id, &replacement).await
+        self.replace_order(order_id, &raw, &replacement).await
     }
 
     /// A listed order that cannot be read is not sent a cancel and counts as failed.

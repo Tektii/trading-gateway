@@ -532,7 +532,7 @@ Order event types: `ORDER_CREATED`, `ORDER_MODIFIED`, `ORDER_CANCELLED`, `ORDER_
 
 On Alpaca and OANDA, a modify replaces the order with a new one, which has its own ID. The old order then gets `ORDER_MODIFIED`, not `ORDER_CANCELLED`, because the new one is still working. OANDA sends only the IDs of the old order, so ignore the other fields of that event, such as `symbol` and `quantity`. It has no symbol, so a strategy whose `SUBSCRIPTIONS` name OANDA instruments instead of `*` does not get it. With the Tektii provider, a modify cancels the order and places a new one, so the old order does get `ORDER_CANCELLED`.
 
-To move the stop-loss or take-profit of an open OANDA trade, modify that exit order: send `stop_price` for a stop-loss or `limit_price` for a take-profit, and nothing else. A stop moved past the current price closes the trade at once.
+To move the stop-loss or take-profit of an open OANDA trade, modify that exit order: send `stop_price` for a stop-loss or `limit_price` for a take-profit, and nothing else. A stop moved past the current price closes the trade at once. Expect the same of a take-profit.
 
 ```json
 {"type": "position", "event": "POSITION_OPENED", "position": {...}, "timestamp": "..."}
