@@ -25,6 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::capabilities::is_crypto_symbol;
 use tektii_gateway_core::adapter::BracketLinks;
 use tektii_gateway_core::models::{
     Bar, Order, OrderStatus, OrderType, Quote, Side, TimeInForce, TradingPlatform,
@@ -599,15 +600,41 @@ impl AlpacaWebSocketProvider {
     }
 
     fn is_crypto_feed<'a>(mut symbols: impl Iterator<Item = &'a String>) -> bool {
-        symbols.any(|s| {
-            s.contains('/')
-                || s.starts_with("BTC")
-                || s.starts_with("ETH")
-                || s.starts_with("SOL")
-                || s.starts_with("DOGE")
-                || s.ends_with("USD")
-                || s.ends_with("USDT")
-        })
+        symbols.any(|s| is_crypto_symbol(s))
+    }
+
+    /// Check that one market data address serves everything a strategy subscribes to.
+    ///
+    /// Alpaca answers a request that names a symbol of the other address with an error
+    /// and no prices at all. A subscription to order events alone needs no address.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WebSocketError::ConfigError` if stocks and crypto are mixed.
+    pub fn check_subscriptions(
+        symbols: &[String],
+        event_types: &[String],
+    ) -> Result<(), WebSocketError> {
+        let request = AlpacaSubscribeMessage::new(symbols, event_types, "subscribe");
+        if request.symbols().next().is_none() {
+            return Ok(());
+        }
+        // `*` is every symbol of whichever address the others need.
+        let (crypto, stocks): (Vec<&str>, Vec<&str>) = symbols
+            .iter()
+            .map(String::as_str)
+            .filter(|s| *s != "*")
+            .partition(|s| is_crypto_symbol(s));
+        if crypto.is_empty() || stocks.is_empty() {
+            return Ok(());
+        }
+        Err(WebSocketError::ConfigError(format!(
+            "SUBSCRIPTIONS mixes stocks ({}) and crypto ({}). Alpaca serves their prices at \
+             different addresses and the gateway connects to one, so run a separate gateway \
+             for each",
+            stocks.join(", "),
+            crypto.join(", ")
+        )))
     }
 
     /// Authenticate with the Alpaca market data WebSocket.
@@ -1681,5 +1708,48 @@ mod tests {
         );
 
         assert_eq!(links.parent_of("plain-1"), None);
+    }
+
+    #[test]
+    fn each_symbol_uses_the_address_that_serves_it() {
+        let provider = AlpacaWebSocketProvider::new("iex");
+        for (symbol, address) in [
+            ("SOLV", "/v2/iex"),
+            ("ETHA", "/v2/iex"),
+            ("FBTC", "/v2/iex"),
+            ("BTC/USD", "/v1beta3/crypto/us"),
+            ("BTCUSD", "/v1beta3/crypto/us"),
+            ("LTCUSDC", "/v1beta3/crypto/us"),
+        ] {
+            let symbols = [symbol.to_string()];
+            let is_crypto = AlpacaWebSocketProvider::is_crypto_feed(symbols.iter());
+            let url = provider.build_url(is_crypto);
+            assert!(url.ends_with(address), "{symbol}: {url}");
+        }
+    }
+
+    #[test]
+    fn only_prices_for_both_stocks_and_crypto_are_refused() {
+        for (symbols, event_types, accepted) in [
+            (vec!["AAPL", "BTC/USD"], vec!["quote"], false),
+            (vec!["BTCUSD", "SOLV"], vec!["candle_1m"], false),
+            (
+                vec!["AAPL", "BTC/USD"],
+                vec!["order_update", "trade"],
+                false,
+            ),
+            (vec!["AAPL", "BTC/USD"], vec!["order_update"], true),
+            (vec!["AAPL", "SOLV", "FBTC"], vec!["quote"], true),
+            (vec!["BTC/USD", "ETHUSD"], vec!["quote"], true),
+            (vec!["*", "BTC/USD"], vec!["order_update", "quote"], true),
+            (vec![], vec![], true),
+        ] {
+            let owned = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let checked = AlpacaWebSocketProvider::check_subscriptions(
+                &owned(&symbols),
+                &owned(&event_types),
+            );
+            assert_eq!(checked.is_ok(), accepted, "{symbols:?} {event_types:?}");
+        }
     }
 }

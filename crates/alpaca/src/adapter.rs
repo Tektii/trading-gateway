@@ -40,7 +40,7 @@ use tektii_gateway_core::limit_close;
 use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::websocket::messages::{OrderEventType, WsMessage};
 
-use crate::capabilities::{AlpacaCapabilities, is_crypto_symbol};
+use crate::capabilities::{AlpacaCapabilities, CRYPTO_QUOTES, is_crypto_symbol};
 use crate::credentials::AlpacaCredentials;
 
 // Import trading models
@@ -267,7 +267,7 @@ impl AlpacaAdapter {
 
     /// Format a crypto symbol for Alpaca's API (BTCUSD -> BTC/USD)
     fn format_crypto_symbol(symbol: &str) -> String {
-        for quote in ["USD", "USDT", "USDC", "BTC", "ETH"] {
+        for quote in CRYPTO_QUOTES {
             if let Some(base) = symbol.strip_suffix(quote)
                 && !base.is_empty()
             {

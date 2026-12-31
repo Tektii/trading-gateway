@@ -148,6 +148,32 @@ async fn submit_crypto_stop_transforms_to_stop_limit() {
     // Verify the request was sent (the mock's expect(1) validates this)
 }
 
+/// FBTC and GBTC are stocks whose tickers end like a crypto pair. As a stop-limit, a
+/// stop on one may not fill in a fast fall.
+#[tokio::test]
+async fn a_stop_on_a_stock_named_after_a_coin_is_sent_as_a_stop() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_json(
+        &server,
+        "POST",
+        "/v2/orders",
+        200,
+        alpaca_order_json(&json!({"type": "stop", "symbol": "FBTC"})),
+    )
+    .await;
+
+    let mut request = market_buy("FBTC", dec!(1));
+    request.order_type = OrderType::Stop;
+    request.stop_price = Some(dec!(90));
+    adapter.submit_order(&request).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let sent: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(sent["type"], "stop", "sent: {sent}");
+    assert!(sent.get("limit_price").is_none(), "sent: {sent}");
+}
+
 #[tokio::test]
 async fn submit_crypto_sl_tp_uses_pending_system() {
     let (server, base_url) = start_mock_server().await;

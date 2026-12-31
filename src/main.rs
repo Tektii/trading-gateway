@@ -86,6 +86,15 @@ async fn main() -> anyhow::Result<ExitCode> {
     let mode = read_mode()?;
     let platform = provider.to_platform(mode);
     check_provider_available(provider)?;
+    #[cfg(feature = "alpaca")]
+    for platform in config.platforms_used() {
+        if platform.kind() == TradingPlatformKind::Alpaca {
+            tektii_gateway_alpaca::AlpacaWebSocketProvider::check_subscriptions(
+                &config.symbols_for_platform(platform),
+                &config.events_for_platform(platform),
+            )?;
+        }
+    }
     let credentials = load_required_env_vars(provider)?;
 
     info!(
