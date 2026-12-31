@@ -68,6 +68,7 @@ impl SaxoAuth {
 
         let refresh_token = credentials
             .refresh_token_str()
+            .filter(|s| !s.is_empty())
             .map(|s| SecretBox::new(Box::new(s.to_string())));
 
         // The real expiry is not known. Assume 20 minutes, Saxo's usual, if the token can
@@ -321,5 +322,16 @@ mod tests {
         // What a 401 leads to.
         let refused = auth.force_refresh().await;
         assert!(matches!(refused, Err(SaxoError::TokenExpired)));
+    }
+
+    /// `SAXO_REFRESH_TOKEN=` with nothing after it.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_refresh_token_counts_as_none() {
+        let mut creds = test_credentials("http://localhost:9999");
+        creds.refresh_token = Some(SecretBox::new(Box::new(String::new())));
+        let auth = SaxoAuth::new(&creds, TradingPlatform::SaxoSim).unwrap();
+
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(auth.access_token().await.unwrap(), "initial-token");
     }
 }
