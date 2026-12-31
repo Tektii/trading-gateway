@@ -1784,25 +1784,259 @@ async fn a_modify_can_add_an_exit_the_entry_did_not_have() {
     assert!(order.get("takeProfitOnFill").is_none());
 }
 
-/// The replacement would be a plain stop that names no trade.
+/// An exit attached to an open trade, as OANDA sends it: no instrument or units.
+fn attached_exit(order_type: &str) -> serde_json::Value {
+    json!({
+        "id": "100",
+        "type": order_type,
+        "createTime": "2026-12-31T08:00:00.000000000Z",
+        "state": "PENDING",
+        "tradeID": "99",
+        "price": "1.05000",
+        "timeInForce": "GTD",
+        "gtdTime": "2027-01-29T00:00:00.000000000Z",
+        "triggerCondition": "MID",
+        "triggerMode": "TOP_OF_BOOK",
+        "clientExtensions": {"id": "entry-1-sl"}
+    })
+}
+
 #[tokio::test]
-async fn a_guaranteed_stop_cannot_be_modified() {
+async fn moving_the_stop_loss_of_a_trade_changes_only_its_price() {
     let (server, base_url) = start_mock_server().await;
     let adapter = test_adapter(&base_url);
-    let stop = oanda_order_json(&json!({"id": "100", "type": "GUARANTEED_STOP_LOSS"}));
-    mount_modify_exchange(&server, stop).await;
+    mount_modify_exchange(&server, attached_exit("STOP_LOSS")).await;
 
-    let err = adapter
-        .modify_order("100", &move_trigger_to(dec!(1.11000)))
-        .await
-        .unwrap_err();
+    let request = ModifyOrderRequest {
+        stop_price: Some(dec!(1.06)),
+        ..ModifyOrderRequest::default()
+    };
+    let result = adapter.modify_order("100", &request).await.unwrap();
 
-    assert!(
-        matches!(err, GatewayError::UnsupportedOperation { .. }),
-        "got: {err:?}"
+    assert_eq!(result.order.id, "102");
+    assert_eq!(
+        modified_order_body(&server).await["order"],
+        json!({
+            "type": "STOP_LOSS",
+            "tradeID": "99",
+            "price": "1.06",
+            "timeInForce": "GTD",
+            "gtdTime": "2027-01-29T00:00:00.000000000Z",
+            "triggerCondition": "MID"
+        })
     );
-    let requests = server.received_requests().await.unwrap();
-    assert!(requests.iter().all(|r| r.method.as_str() != "PUT"));
+}
+
+#[tokio::test]
+async fn moving_the_take_profit_of_a_trade_changes_only_its_price() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_exchange(&server, attached_exit("TAKE_PROFIT")).await;
+
+    adapter
+        .modify_order("100", &move_trigger_to(dec!(1.25)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        modified_order_body(&server).await["order"],
+        json!({
+            "type": "TAKE_PROFIT",
+            "tradeID": "99",
+            "price": "1.25",
+            "timeInForce": "GTD",
+            "gtdTime": "2027-01-29T00:00:00.000000000Z",
+            "triggerCondition": "MID"
+        })
+    );
+}
+
+/// An exit closes its whole trade, so a new size cannot be honoured, and the wrong
+/// price field names no price to move to.
+#[tokio::test]
+async fn an_attached_exit_refuses_a_change_other_than_its_own_price() {
+    let price = Some(dec!(1.06));
+    let base = ModifyOrderRequest::default();
+    for (order_type, request) in [
+        ("STOP_LOSS", base.clone()),
+        ("STOP_LOSS", move_trigger_to(dec!(1.06))),
+        (
+            "TAKE_PROFIT",
+            ModifyOrderRequest {
+                stop_price: price,
+                ..base.clone()
+            },
+        ),
+        (
+            "STOP_LOSS",
+            ModifyOrderRequest {
+                stop_price: price,
+                quantity: Some(dec!(1)),
+                ..base.clone()
+            },
+        ),
+        (
+            "STOP_LOSS",
+            ModifyOrderRequest {
+                stop_price: price,
+                take_profit: price,
+                ..base
+            },
+        ),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        mount_modify_exchange(&server, attached_exit(order_type)).await;
+
+        let err = adapter.modify_order("100", &request).await.unwrap_err();
+
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "{order_type} {request:?} got: {err:?}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "PUT"));
+    }
+}
+
+/// The replacement would drop the guarantee.
+#[tokio::test]
+async fn a_guaranteed_stop_cannot_be_modified() {
+    // OANDA's older form of the same order.
+    let mut flagged = attached_exit("STOP_LOSS");
+    flagged["guaranteed"] = json!(true);
+    for stop in [attached_exit("GUARANTEED_STOP_LOSS"), flagged] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&base_url);
+        mount_modify_exchange(&server, stop.clone()).await;
+
+        let request = ModifyOrderRequest {
+            stop_price: Some(dec!(1.06)),
+            ..ModifyOrderRequest::default()
+        };
+        let result = adapter.modify_order("100", &request).await;
+
+        assert!(
+            matches!(result, Err(GatewayError::UnsupportedOperation { .. })),
+            "{stop} got: {result:?}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "PUT"));
+    }
+}
+
+/// Mount a modify that OANDA accepts, after which it does not answer for the new order.
+async fn mount_modify_without_read_back(
+    server: &wiremock::MockServer,
+    current: serde_json::Value,
+    response: serde_json::Value,
+) {
+    let original = "/v3/accounts/test-account-123/orders/100";
+    mount_json(server, "GET", original, 200, json!({"order": current})).await;
+    mount_json(server, "PUT", original, 201, response).await;
+    mount_json(
+        server,
+        "GET",
+        "/v3/accounts/test-account-123/orders/102",
+        503,
+        json!({"errorMessage": "Unavailable"}),
+    )
+    .await;
+}
+
+/// An error would hide the id of an order that is live.
+#[tokio::test]
+async fn a_modify_succeeds_when_only_reading_the_new_order_back_fails() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    let entry = oanda_order_json(&json!({"id": "100", "clientExtensions": {"id": "entry-1"}}));
+    mount_modify_without_read_back(
+        &server,
+        entry,
+        json!({"orderCreateTransaction": {
+            "id": "102",
+            "type": "LIMIT_ORDER",
+            "time": "2026-12-31T09:00:00.000000000Z"
+        }}),
+    )
+    .await;
+
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.11)),
+        quantity: Some(dec!(5000)),
+        ..ModifyOrderRequest::default()
+    };
+    let result = adapter.modify_order("100", &request).await.unwrap();
+
+    assert_eq!(result.previous_order_id.as_deref(), Some("100"));
+    let order = result.order;
+    assert_eq!(order.id, "102");
+    assert_eq!(order.status, OrderStatus::Open);
+    assert_eq!(order.client_order_id.as_deref(), Some("entry-1"));
+    assert_eq!(order.symbol, "EUR_USD");
+    assert_eq!(order.quantity, dec!(5000));
+    assert_eq!(order.limit_price, Some(dec!(1.11)));
+    assert_eq!(order.created_at.to_rfc3339(), "2026-12-31T09:00:00+00:00");
+}
+
+/// A stop moved past the current price has already closed the trade.
+#[tokio::test]
+async fn a_moved_stop_that_filled_at_once_is_filled_even_if_it_cannot_be_read_back() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_without_read_back(
+        &server,
+        attached_exit("STOP_LOSS"),
+        json!({
+            "orderCreateTransaction": {"id": "102", "type": "STOP_LOSS_ORDER"},
+            "orderFillTransaction": {
+                "id": "103",
+                "type": "ORDER_FILL",
+                "orderID": "102",
+                "instrument": "EUR_USD",
+                "units": "-1",
+                "price": "1.05748",
+                "tradesClosed": [{"tradeID": "99"}]
+            }
+        }),
+    )
+    .await;
+
+    let request = ModifyOrderRequest {
+        stop_price: Some(dec!(1.06)),
+        ..ModifyOrderRequest::default()
+    };
+    let order = adapter.modify_order("100", &request).await.unwrap().order;
+
+    assert_eq!(order.id, "102");
+    assert_eq!(order.status, OrderStatus::Filled);
+    assert_eq!(order.side, Side::Sell);
+    assert_eq!(order.filled_quantity, dec!(1));
+    assert_eq!(order.average_fill_price, Some(dec!(1.05748)));
+}
+
+#[tokio::test]
+async fn a_replacement_cancelled_at_once_is_not_reported_as_live() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_without_read_back(
+        &server,
+        oanda_order_json(&json!({"id": "100"})),
+        json!({
+            "orderCreateTransaction": {"id": "102", "type": "LIMIT_ORDER"},
+            "replacingOrderCancelTransaction": {"id": "103", "type": "ORDER_CANCEL"}
+        }),
+    )
+    .await;
+
+    let order = adapter
+        .modify_order("100", &move_trigger_to(dec!(1.11)))
+        .await
+        .unwrap()
+        .order;
+
+    assert_eq!(order.id, "102");
+    assert_eq!(order.status, OrderStatus::Cancelled);
 }
 
 /// OANDA refuses a stop-loss that has both a price and a distance.
