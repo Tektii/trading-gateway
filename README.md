@@ -378,7 +378,7 @@ Supported event patterns: `quote`, `trade`, `candle_1m`, `candle_5m`, `candle_1h
 
 Subscriptions decide what your strategy receives. The gateway follows your broker's order events whatever you subscribe to, because it places stop-losses and take-profits when it hears of a fill. With no subscriptions at all, nothing is held back: your strategy receives those order events too, but a real broker sends it no market data.
 
-On Alpaca, one gateway serves prices for stocks or for crypto, not both. If `SUBSCRIPTIONS` asks for prices and names both, the gateway does not start: run a separate gateway for each. A symbol counts as crypto if it contains `/`, as in `BTC/USD`, or has six or more characters and ends in `USD`, `USDT`, `USDC`, `BTC` or `ETH`.
+On Alpaca, one gateway serves prices for stocks or for crypto, not both. If `SUBSCRIPTIONS` asks for prices and names both, the gateway does not start: run a separate gateway for each. A symbol counts as crypto if it contains `/`, as in `BTC/USD`, or has six or more characters and ends in `USD`, `USDT`, `USDC`, `BTC` or `ETH`. In `SUBSCRIPTIONS`, write crypto with the slash: Alpaca refuses a price subscription to `BTCUSD`.
 
 ### Reconnection
 
