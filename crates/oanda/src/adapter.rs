@@ -1750,6 +1750,13 @@ impl TradingAdapter for OandaAdapter {
         &self,
         request: &tektii_gateway_core::models::OrderRequest,
     ) -> GatewayResult<OrderHandle> {
+        if request.oco_group_id.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: "OCO groups are not supported on OANDA: the orders would not be linked"
+                    .to_string(),
+                field: Some("oco_group_id".to_string()),
+            });
+        }
         self.check_circuit_breaker().await?;
 
         // A reduce-only market order naming a trade is a close of that trade,

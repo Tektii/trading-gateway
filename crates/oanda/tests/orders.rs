@@ -1,5 +1,7 @@
 mod helpers;
 
+use std::sync::Arc;
+
 use helpers::{
     oanda_account_json, oanda_ioc_cancel_json, oanda_market_fill_json, oanda_order_json,
     oanda_pending_order_json, oanda_reject_json, test_adapter,
@@ -15,6 +17,7 @@ use tektii_gateway_core::models::{
 use tektii_gateway_core::websocket::messages::{
     AccountEventType, OrderEventType, TradeEventType, WsMessage,
 };
+use tektii_gateway_test_support::harness::spawn_test_gateway_with_adapter;
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 use tokio::sync::mpsc;
@@ -47,6 +50,31 @@ async fn submit_market_order_fill() {
     let handle = adapter.submit_order(&request).await.unwrap();
     assert_eq!(handle.id, "456");
     assert_eq!(handle.status, OrderStatus::Filled);
+}
+
+/// The gateway does not link orders on OANDA, so both orders of a pair could fill.
+#[tokio::test]
+async fn an_order_with_an_oco_group_is_refused_before_anything_is_sent() {
+    let (server, base_url) = start_mock_server().await;
+    let orders = "/v3/accounts/test-account-123/orders";
+    let filled = oanda_market_fill_json(&json!({}));
+    mount_json(&server, "POST", orders, 201, filled).await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    let order =
+        forex_order("EUR_USD", Side::Buy, OrderType::Market, dec!(10000)).with_oco_group("pair");
+    let response = reqwest::Client::new()
+        .post(format!("{}/orders", gateway.base_url()))
+        .json(&order)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("oco_group_id"), "{body}");
+    let sent = server.received_requests().await.unwrap();
+    assert!(sent.is_empty(), "nothing goes to OANDA: {sent:?}");
 }
 
 #[tokio::test]

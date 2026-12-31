@@ -12,7 +12,7 @@ use tektii_gateway_core::models::{
 ///
 /// Saxo has strong native bracket order support via related orders:
 /// - Bracket orders: Supported for ALL instruments via entry + SL + TP related orders
-/// - OCO orders: Supported (two entry orders, one cancels other)
+/// - OCO orders: Not supported: the gateway does not link orders on Saxo
 /// - OTO orders: Supported via `IfDoneMaster`/Slave related orders
 /// - Trailing stops: Supported natively
 ///
@@ -34,7 +34,7 @@ impl ProviderCapabilities for SaxoCapabilities {
     }
 
     fn supports_oco_orders(&self, _symbol: &str) -> bool {
-        true
+        false
     }
 
     fn supports_oto_orders(&self, _symbol: &str) -> bool {
@@ -64,7 +64,6 @@ impl ProviderCapabilities for SaxoCapabilities {
             position_mode: PositionMode::Netting,
             features: vec![
                 "bracket_orders".to_string(),
-                "oco".to_string(),
                 "trailing_stop".to_string(),
                 "get_quote".to_string(),
                 "short_selling".to_string(),
