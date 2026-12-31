@@ -61,6 +61,17 @@ pub struct CloseAllPositionsParams {
     pub symbol: Option<String>,
 }
 
+/// Run a handler's work in its own task, so that it finishes even if the caller stops
+/// waiting: that ends the handler, and the broker may already have acted on the request.
+async fn run_to_completion<T: Send + 'static>(
+    action: &str,
+    work: impl Future<Output = Result<T, GatewayError>> + Send + 'static,
+) -> Result<T, GatewayError> {
+    tokio::spawn(work.in_current_span())
+        .await
+        .map_err(|e| GatewayError::internal(format!("{action} did not finish: {e}")))?
+}
+
 /// Get account information.
 ///
 /// Returns current balances, margin, equity, and buying power.
@@ -118,43 +129,46 @@ pub async fn submit_order(
     tracing::Span::current().record("symbol", &request.symbol);
     tracing::Span::current().record("correlation_id", &correlation_id);
 
-    let adapter = state.adapter();
+    run_to_completion("Submit", async move {
+        let adapter = state.adapter();
 
-    let start = std::time::Instant::now();
-    let result = adapter.submit_order(&request).await;
-    let elapsed = start.elapsed().as_secs_f64();
+        let start = std::time::Instant::now();
+        let result = adapter.submit_order(&request).await;
+        let elapsed = start.elapsed().as_secs_f64();
 
-    metrics::histogram!(
-        "gateway_order_submit_duration_seconds",
-        "platform" => platform.header_value(),
-    )
-    .record(elapsed);
+        metrics::histogram!(
+            "gateway_order_submit_duration_seconds",
+            "platform" => platform.header_value(),
+        )
+        .record(elapsed);
 
-    let mut handle = result?;
+        let mut handle = result?;
 
-    register_pending_exits(&state, &request, &handle.id).await;
+        register_pending_exits(&state, &request, &handle.id).await;
 
-    metrics::counter!(
-        "gateway_orders_submitted_total",
-        "platform" => platform.header_value(),
-    )
-    .increment(1);
+        metrics::counter!(
+            "gateway_orders_submitted_total",
+            "platform" => platform.header_value(),
+        )
+        .increment(1);
 
-    state.correlation_store().store(&handle.id, &correlation_id);
-    handle.correlation_id = Some(correlation_id);
+        state.correlation_store().store(&handle.id, &correlation_id);
+        handle.correlation_id = Some(correlation_id);
 
-    debug!(
-        correlation_id = handle.correlation_id.as_deref().unwrap_or(""),
-        order_id = %handle.id,
-        symbol = %request.symbol,
-        side = ?request.side,
-        order_type = ?request.order_type,
-        quantity = %request.quantity,
-        status = ?handle.status,
-        "Order submitted"
-    );
+        debug!(
+            correlation_id = handle.correlation_id.as_deref().unwrap_or(""),
+            order_id = %handle.id,
+            symbol = %request.symbol,
+            side = ?request.side,
+            order_type = ?request.order_type,
+            quantity = %request.quantity,
+            status = ?handle.status,
+            "Order submitted"
+        );
 
-    Ok((axum::http::StatusCode::CREATED, Json(handle)))
+        Ok((axum::http::StatusCode::CREATED, Json(handle)))
+    })
+    .await
 }
 
 /// Register attached SL/TP as pending exits when the platform relies on the
@@ -381,19 +395,15 @@ pub async fn modify_order(
         .map(|exits| exits.waiting_exits(&order_id))
         .unwrap_or_default();
 
-    // In its own task: a caller that stops waiting ends this handler, and the broker may
-    // already have replaced the order.
-    let modify = async move {
+    run_to_completion("Modify", async move {
         let result = state.adapter().modify_order(&order_id, &request).await?;
         if result.order.id != order_id {
             move_exits_to_replacement(&state, &order_id, &waiting_exits, &request, &result.order)
                 .await;
         }
         Ok(Json(result))
-    };
-    tokio::spawn(modify.in_current_span())
-        .await
-        .map_err(|e| GatewayError::internal(format!("Modify did not finish: {e}")))?
+    })
+    .await
 }
 
 /// Move the exits waiting on a modified order to the new order that replaced it,
@@ -669,50 +679,53 @@ pub async fn modify_position_exits(
     let platform = state.platform();
     tracing::Span::current().record("platform", platform.to_string());
 
-    let adapter = state.adapter();
-    adapter.get_position(&position_id).await?;
+    run_to_completion("Exit move", async move {
+        let adapter = state.adapter();
+        adapter.get_position(&position_id).await?;
 
-    let handler = state
-        .exit_handler_registry()
-        .get(&platform)
-        .ok_or_else(|| GatewayError::unsupported("exit management", platform.to_string()))?;
+        let handler = state
+            .exit_handler_registry()
+            .get(&platform)
+            .ok_or_else(|| GatewayError::unsupported("exit management", platform.to_string()))?;
 
-    let mut result = ModifyPositionExitsResult {
-        position_id: position_id.clone(),
-        stop_loss: None,
-        take_profit: None,
-    };
-
-    for (leg_type, new_price) in [
-        (ExitLegType::StopLoss, request.stop_loss),
-        (ExitLegType::TakeProfit, request.take_profit),
-    ] {
-        let Some(new_price) = new_price else {
-            continue;
+        let mut result = ModifyPositionExitsResult {
+            position_id: position_id.clone(),
+            stop_loss: None,
+            take_profit: None,
         };
 
-        let entry = handler
-            .live_exit_leg(&position_id, leg_type)
-            .ok_or_else(|| GatewayError::OrderNotModifiable {
-                order_id: position_id.clone(),
-                reason: format!("position has no resting {leg_type} leg to move"),
-            })?;
+        for (leg_type, new_price) in [
+            (ExitLegType::StopLoss, request.stop_loss),
+            (ExitLegType::TakeProfit, request.take_profit),
+        ] {
+            let Some(new_price) = new_price else {
+                continue;
+            };
 
-        let placement = match handler
-            .replace_exit_leg(&entry.placeholder_id, new_price, adapter.as_ref())
-            .await
-        {
-            Ok(placement) => placement,
-            Err(e) => return Err(unprotected_or(&state, &position_id, leg_type, e).await),
-        };
+            let entry = handler
+                .live_exit_leg(&position_id, leg_type)
+                .ok_or_else(|| GatewayError::OrderNotModifiable {
+                    order_id: position_id.clone(),
+                    reason: format!("position has no resting {leg_type} leg to move"),
+                })?;
 
-        match leg_type {
-            ExitLegType::StopLoss => result.stop_loss = Some(placement),
-            ExitLegType::TakeProfit => result.take_profit = Some(placement),
+            let placement = match handler
+                .replace_exit_leg(&entry.placeholder_id, new_price, adapter.as_ref())
+                .await
+            {
+                Ok(placement) => placement,
+                Err(e) => return Err(unprotected_or(&state, &position_id, leg_type, e).await),
+            };
+
+            match leg_type {
+                ExitLegType::StopLoss => result.stop_loss = Some(placement),
+                ExitLegType::TakeProfit => result.take_profit = Some(placement),
+            }
         }
-    }
 
-    Ok(Json(result))
+        Ok(Json(result))
+    })
+    .await
 }
 
 /// Convert a failed leg move into a `GatewayError`, broadcasting to connected

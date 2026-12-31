@@ -42,6 +42,7 @@ pub struct MockTradingAdapter {
     trades: Mutex<Vec<Trade>>,
     submitted_orders: Mutex<Vec<OrderRequest>>,
     submit_order_responses: Mutex<VecDeque<GatewayResult<OrderHandle>>>,
+    submit_order_delay: Duration,
     cancelled_orders: Mutex<Vec<String>>,
     cancel_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<CancelOrderResult>>>>,
     cancel_order_delay: Duration,
@@ -79,6 +80,7 @@ impl MockTradingAdapter {
             trades: Mutex::new(Vec::new()),
             submitted_orders: Mutex::new(Vec::new()),
             submit_order_responses: Mutex::new(VecDeque::new()),
+            submit_order_delay: Duration::ZERO,
             cancelled_orders: Mutex::new(Vec::new()),
             cancel_order_responses: Mutex::new(HashMap::new()),
             cancel_order_delay: Duration::ZERO,
@@ -247,6 +249,14 @@ impl MockTradingAdapter {
         self
     }
 
+    /// Make every `submit_order()` call take this long to answer. The order is recorded
+    /// at the start.
+    #[must_use]
+    pub const fn with_submit_order_delay(mut self, delay: Duration) -> Self {
+        self.submit_order_delay = delay;
+        self
+    }
+
     /// Enqueue a response for the next `cancel_order()` call on a specific order ID (FIFO).
     #[must_use]
     pub fn with_cancel_order_response(
@@ -399,6 +409,10 @@ impl TradingAdapter for MockTradingAdapter {
             .lock()
             .expect("lock")
             .push(request.clone());
+
+        if !self.submit_order_delay.is_zero() {
+            tokio::time::sleep(self.submit_order_delay).await;
+        }
 
         if let Some(response) = self
             .submit_order_responses

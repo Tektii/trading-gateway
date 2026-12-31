@@ -177,6 +177,50 @@ async fn parent_fill_places_synthesized_exits_with_derived_ids() {
     assert_eq!(limit.quantity, dec!(1));
 }
 
+/// A broker can take longer to answer than the caller waits.
+#[tokio::test]
+async fn caller_giving_up_on_the_submit_does_not_cost_the_order_its_exits() {
+    let adapter = Arc::new(
+        MockTradingAdapter::new(PLATFORM)
+            .with_bracket_strategy(BracketStrategy::PendingSlTp)
+            .with_submit_order_response(handle_with_id("parent-1"))
+            .with_submit_order_delay(Duration::from_millis(300)),
+    );
+    let gw = spawn_test_gateway_with_exit_management(Arc::clone(&adapter)).await;
+    let mut client = StrategyClient::connect(&gw).await;
+
+    let submit = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{}/orders", gw.base_url()))
+            .json(&order_with_exits_json())
+            .send(),
+    );
+    while adapter.submitted_orders().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    submit.abort();
+    assert!(submit.await.expect_err("no answer yet").is_cancelled());
+
+    let exit_handler = gw
+        .state
+        .exit_handler_registry()
+        .get(&PLATFORM)
+        .expect("exit handler registered for platform");
+    tokio::time::timeout(TIMEOUT, async {
+        while !exit_handler.has_pending_for_primary("parent-1") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the exits should be registered once the broker answers");
+
+    inject_fill_and_wait(&gw, &mut client, "parent-1").await;
+    let submitted = adapter.submitted_orders();
+    assert_eq!(submitted.len(), 3, "expected parent + SL + TP submissions");
+    assert!(submitted.iter().any(|o| o.stop_price == Some(dec!(90))));
+    assert!(submitted.iter().any(|o| o.limit_price == Some(dec!(120))));
+}
+
 #[tokio::test]
 async fn position_close_cancels_placed_exits() {
     let adapter = pending_sl_tp_adapter();
