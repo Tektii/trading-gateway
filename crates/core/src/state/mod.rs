@@ -71,9 +71,9 @@ pub struct OcoFillRecord {
     pub first_filled_qty: Decimal,
     pub symbol: String,
     pub side: Side,
-    /// How many orders had joined an OCO group by then. Those of this group are the
-    /// ones it filled for, whether or not they had ended.
-    joined: u64,
+    /// The next join number at the time. The orders of the group with a lower one are
+    /// those it filled for, whether or not they had ended.
+    next_join: u64,
 }
 
 /// A position as its fills add up.
@@ -100,9 +100,9 @@ pub struct StateManager {
     oco_groups: DashMap<String, HashSet<String>>,
     /// The group each order was submitted with, kept once the order has ended.
     submitted_oco_groups: DashMap<String, String>,
-    /// How many orders had joined an OCO group before each that did.
+    /// The number from [`Self::take_oco_join`] of each order that joined an OCO group.
     oco_joins: DashMap<String, u64>,
-    oco_join_count: AtomicU64,
+    next_oco_join: AtomicU64,
     /// Tracks first exit fill per OCO group for double-exit detection.
     oco_fills: DashMap<String, OcoFillRecord>,
     /// Orders of an OCO group that filled, were rejected or were replaced.
@@ -129,7 +129,7 @@ impl StateManager {
             oco_groups: DashMap::new(),
             submitted_oco_groups: DashMap::new(),
             oco_joins: DashMap::new(),
-            oco_join_count: AtomicU64::new(0),
+            next_oco_join: AtomicU64::new(0),
             oco_fills: DashMap::new(),
             ended_oco_orders: DashSet::new(),
             oco_replacements: DashMap::new(),
@@ -316,7 +316,7 @@ impl StateManager {
         }
 
         if let Some(group_id) = oco_group_id {
-            self.note_oco_join(&order.id);
+            self.note_oco_join(&order.id, self.take_oco_join());
             self.oco_groups
                 .entry(group_id)
                 .or_default()
@@ -474,7 +474,15 @@ impl StateManager {
     /// in the group index. Orders in the same group will be cancelled
     /// when one fills completely.
     pub fn add_to_oco_group(&self, order_id: &str, group_id: &str) {
-        self.note_oco_join(order_id);
+        self.add_submitted_to_oco_group(order_id, group_id, self.take_oco_join());
+    }
+
+    /// Add an order to an OCO group, as of when its submit began.
+    ///
+    /// `join` is from [`Self::take_oco_join`], called before the order was sent. A fill of
+    /// the group during the submit then counts as one of the same pair.
+    pub fn add_submitted_to_oco_group(&self, order_id: &str, group_id: &str, join: u64) {
+        self.note_oco_join(order_id, join);
         self.oco_groups
             .entry(group_id.to_string())
             .or_default()
@@ -487,10 +495,17 @@ impl StateManager {
         }
     }
 
-    fn note_oco_join(&self, order_id: &str) {
+    /// Take the number that says when an order joined its OCO group, relative to fills
+    /// and to other orders. One that is never used does no harm.
+    pub fn take_oco_join(&self) -> u64 {
+        self.next_oco_join.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn note_oco_join(&self, order_id: &str, join: u64) {
         self.oco_joins
             .entry(order_id.to_string())
-            .or_insert_with(|| self.oco_join_count.fetch_add(1, Ordering::SeqCst));
+            .and_modify(|earlier| *earlier = join.min(*earlier))
+            .or_insert(join);
     }
 
     /// Add the order that is to replace another to its OCO group.
@@ -589,7 +604,7 @@ impl StateManager {
             first_filled_qty: filled_qty,
             symbol: symbol.to_string(),
             side,
-            joined: self.oco_join_count.load(Ordering::SeqCst),
+            next_join: self.next_oco_join.load(Ordering::SeqCst),
         };
 
         match self.oco_fills.entry(group_id.to_string()) {
@@ -622,7 +637,11 @@ impl StateManager {
     /// One that was never seen to join is taken to have been, as it cannot be told to be
     /// of a later group.
     fn had_joined_at_fill(&self, fill: &OcoFillRecord, order_id: &str) -> bool {
-        let joined_later = |id: &str| self.oco_joins.get(id).is_some_and(|n| *n >= fill.joined);
+        let joined_later = |id: &str| {
+            self.oco_joins
+                .get(id)
+                .is_some_and(|join| *join >= fill.next_join)
+        };
         let mut order_id = order_id.to_string();
         while joined_later(&order_id) {
             let Some(original_id) = self.oco_order_replaced_by(&order_id) else {

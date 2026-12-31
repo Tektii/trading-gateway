@@ -845,6 +845,7 @@ impl TradingAdapter for AlpacaAdapter {
         self.check_circuit_breaker().await?;
 
         let oco_group_id = request.oco_group_id.clone();
+        let oco_join = self.state_manager.take_oco_join();
 
         let result = self.place_order_internal(request).await;
 
@@ -857,7 +858,11 @@ impl TradingAdapter for AlpacaAdapter {
         order.oco_group_id.clone_from(&oco_group_id);
 
         if let Some(group_id) = &oco_group_id {
-            self.state_manager.add_to_oco_group(&order.id, group_id);
+            self.state_manager
+                .add_submitted_to_oco_group(&order.id, group_id, oco_join);
+            let group_filled = self
+                .state_manager
+                .was_in_oco_group_at_fill(group_id, &order.id);
 
             // Asked only now that events find the group, so that none falls in between.
             let lookup = self.get_order(&order.id);
@@ -872,7 +877,8 @@ impl TradingAdapter for AlpacaAdapter {
                         "Could not check a new order of an OCO group"
                     );
                 });
-            self.make_up_for_missed_oco_event(current.as_ref().unwrap_or(&order))
+            let current = current.as_ref().unwrap_or(&order);
+            self.make_up_for_missed_oco_event(current, group_id, group_filled)
                 .await;
         }
 
@@ -1963,33 +1969,37 @@ impl AlpacaAdapter {
         }
         let current = current.unwrap_or_else(|_| replacement.clone());
 
-        if !self.make_up_for_missed_oco_event(&current).await
-            && group_filled
-            && let Err(e) = self.cancel_order_internal(&replacement.id).await
-        {
-            error!(
-                order_id = %replacement.id,
-                oco_group = %group_id,
-                error = %e,
-                "Failed to cancel the replacement of an OCO order after its group filled"
-            );
-        }
+        self.make_up_for_missed_oco_event(&current, group_id, group_filled)
+            .await;
     }
 
-    /// Cancel the rest of an order's OCO group if the order has filled or been rejected,
-    /// as its event may have come before it joined the group.
+    /// Do for an order that just joined its OCO group what an event before that could not.
     ///
-    /// Returns whether it had.
-    async fn make_up_for_missed_oco_event(&self, order: &Order) -> bool {
-        let event = match order.status {
-            OrderStatus::Filled => OrderEventType::OrderFilled,
-            OrderStatus::Rejected => OrderEventType::OrderRejected,
-            _ => return false,
+    /// If the order has filled or been rejected, the rest of the group is cancelled. If it
+    /// has not, but the group had already filled, the order itself is.
+    async fn make_up_for_missed_oco_event(
+        &self,
+        order: &Order,
+        group_id: &str,
+        group_filled: bool,
+    ) {
+        let missed = match order.status {
+            OrderStatus::Filled => Some(OrderEventType::OrderFilled),
+            OrderStatus::Rejected => Some(OrderEventType::OrderRejected),
+            _ => None,
         };
-        self.event_router
-            .cancel_oco_siblings(event, order, self)
-            .await;
-        true
+        if let Some(event) = missed {
+            self.event_router
+                .cancel_oco_siblings(event, order, self)
+                .await;
+        } else if group_filled && let Err(e) = self.cancel_order_internal(&order.id).await {
+            error!(
+                order_id = %order.id,
+                oco_group = %group_id,
+                error = %e,
+                "Failed to cancel an order that joined its OCO group after the group filled"
+            );
+        }
     }
 
     async fn send_modify(

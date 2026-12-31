@@ -196,6 +196,42 @@ async fn an_order_that_ended_before_its_submit_returned_cancels_the_other_order(
     }
 }
 
+/// The fill finds no order to cancel, as the other one has yet to join the pair. Its
+/// cancel can come too late, and it can also have filled by the time it joins.
+#[tokio::test]
+async fn an_order_whose_partner_filled_during_its_submit_is_cancelled() {
+    for both_during_submit in [false, true] {
+        let (server, adapter) = start().await;
+        submit(&server, &adapter, ORIGINAL, Duration::ZERO).await;
+        let status = if both_during_submit { "filled" } else { "new" };
+        let current = alpaca_order_json(&json!({ "id": PARTNER, "status": status }));
+        let by_id = format!("/v2/orders/{PARTNER}");
+        mount_json(&server, "GET", &by_id, 200, current).await;
+        let mut messages = adapter.event_router().broadcaster().subscribe();
+
+        let early_fills = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            send(&adapter, OrderEventType::OrderFilled, ORIGINAL).await;
+            if both_during_submit {
+                send(&adapter, OrderEventType::OrderFilled, PARTNER).await;
+            }
+        };
+        tokio::join!(
+            submit(&server, &adapter, PARTNER, Duration::from_millis(300)),
+            early_fills
+        );
+        let expected: &[&str] = if both_during_submit { &[] } else { &[PARTNER] };
+        assert_eq!(cancelled(&server).await, expected);
+
+        send(&adapter, OrderEventType::OrderFilled, PARTNER).await;
+        assert_eq!(
+            double_exit_alerts(&mut messages),
+            1,
+            "both during submit: {both_during_submit}"
+        );
+    }
+}
+
 /// Also when the replacement had to be looked up, as Alpaca's answer was lost.
 #[tokio::test]
 async fn a_fill_of_the_other_order_cancels_the_replacement() {
