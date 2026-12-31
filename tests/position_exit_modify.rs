@@ -355,6 +355,90 @@ async fn a_rejected_replacement_restores_the_original_exit() {
     assert_eq!(restored.position_id.as_deref(), Some(POSITION_ID));
 }
 
+/// The old stop is already cancelled when the caller leaves, so the move must finish.
+#[tokio::test]
+async fn caller_giving_up_on_the_move_does_not_leave_the_position_unprotected() {
+    let adapter = Arc::new(
+        adapter_with_open_position()
+            .with_submit_order_delay(Duration::from_millis(300))
+            .with_modify_order_response(
+                SL_ORDER_ID,
+                Err(GatewayError::unsupported("modify_order", "mock")),
+            )
+            .with_cancel_order_response(SL_ORDER_ID, cancelled(SL_ORDER_ID))
+            .with_submit_order_response(Err(GatewayError::OrderRejected {
+                reason: "stop price crosses the market".to_string(),
+                reject_code: None,
+                details: None,
+            }))
+            .with_submit_order_response(handle_with_id("sl-order-restored")),
+    );
+    let (gw, _client) = open_position_with_exits(Arc::clone(&adapter)).await;
+
+    let request = tokio::spawn(
+        reqwest::Client::new()
+            .patch(format!("{}/positions/{POSITION_ID}", gw.base_url()))
+            .json(&serde_json::json!({ "stop_loss": "95" }))
+            .send(),
+    );
+    // Entry, SL, TP, and the replacement the broker has yet to answer.
+    while adapter.submitted_orders().len() < 4 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    request.abort();
+    assert!(request.await.expect_err("no answer yet").is_cancelled());
+    assert_eq!(adapter.cancelled_orders(), vec![SL_ORDER_ID.to_string()]);
+
+    tokio::time::timeout(TIMEOUT, async {
+        while adapter.submitted_orders().len() < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the original stop should be restored after the replacement is rejected");
+    let submitted = adapter.submitted_orders();
+    let restored = submitted.last().expect("restored leg");
+    assert_eq!(restored.stop_price, Some(dec!(90)));
+}
+
+/// Nothing has started at the broker while the position is looked up, so an abandoned
+/// move must end there and not undo a later one.
+#[tokio::test]
+async fn a_move_abandoned_before_it_starts_does_not_undo_a_later_one() {
+    let adapter = Arc::new(
+        adapter_with_open_position()
+            .with_modify_order_response(SL_ORDER_ID, modify_result(SL_ORDER_ID))
+            .with_modify_order_response(SL_ORDER_ID, modify_result(SL_ORDER_ID)),
+    );
+    let (gw, _client) = open_position_with_exits(Arc::clone(&adapter)).await;
+
+    let (started, mut release) = adapter.hold_next_get_position();
+    let abandoned = tokio::spawn(
+        reqwest::Client::new()
+            .patch(format!("{}/positions/{POSITION_ID}", gw.base_url()))
+            .json(&serde_json::json!({ "stop_loss": "95" }))
+            .send(),
+    );
+    started.await.expect("position lookup started");
+    abandoned.abort();
+    assert!(abandoned.await.expect_err("no answer yet").is_cancelled());
+
+    let resp = patch_position(&gw, POSITION_ID, &serde_json::json!({ "stop_loss": "97" })).await;
+    assert_eq!(resp.status(), 200);
+
+    // Answer the first lookup, unless the gateway has already given up on it.
+    let _ = tokio::time::timeout(TIMEOUT, release.closed()).await;
+    let _ = release.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let stops: Vec<_> = adapter
+        .modified_orders()
+        .into_iter()
+        .map(|(_, change)| change.stop_price)
+        .collect();
+    assert_eq!(stops, vec![Some(dec!(97))]);
+}
+
 #[tokio::test]
 async fn a_failed_restore_reports_the_position_as_unprotected() {
     let adapter = Arc::new(

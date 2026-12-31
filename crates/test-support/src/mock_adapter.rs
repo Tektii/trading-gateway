@@ -19,7 +19,7 @@ use tektii_gateway_core::models::{
     OrderRequest, OrderStatus, OrderType, Position, PositionMode, Quote, Trade, TradeQueryParams,
     TradingPlatform,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::models::{test_account, test_order_handle};
 
@@ -42,6 +42,7 @@ pub struct MockTradingAdapter {
     trades: Mutex<Vec<Trade>>,
     submitted_orders: Mutex<Vec<OrderRequest>>,
     submit_order_responses: Mutex<VecDeque<GatewayResult<OrderHandle>>>,
+    submit_order_delay: Duration,
     cancelled_orders: Mutex<Vec<String>>,
     cancel_order_responses: Mutex<HashMap<String, VecDeque<GatewayResult<CancelOrderResult>>>>,
     cancel_order_delay: Duration,
@@ -56,6 +57,7 @@ pub struct MockTradingAdapter {
     first_order_listing_empty: Mutex<bool>,
     first_position_listing_empty: Mutex<bool>,
     position_gate: Option<Arc<Semaphore>>,
+    held_position_lookup: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// How many times orders were listed.
     order_listings: AtomicUsize,
 }
@@ -79,6 +81,7 @@ impl MockTradingAdapter {
             trades: Mutex::new(Vec::new()),
             submitted_orders: Mutex::new(Vec::new()),
             submit_order_responses: Mutex::new(VecDeque::new()),
+            submit_order_delay: Duration::ZERO,
             cancelled_orders: Mutex::new(Vec::new()),
             cancel_order_responses: Mutex::new(HashMap::new()),
             cancel_order_delay: Duration::ZERO,
@@ -92,6 +95,7 @@ impl MockTradingAdapter {
             first_order_listing_empty: Mutex::new(false),
             first_position_listing_empty: Mutex::new(false),
             position_gate: None,
+            held_position_lookup: Mutex::new(None),
             order_listings: AtomicUsize::new(0),
         }
     }
@@ -189,6 +193,15 @@ impl MockTradingAdapter {
         self
     }
 
+    /// Hold the next `get_position()` call. The receiver says when it has started; it
+    /// answers once the sender is used, which closes early if the call is dropped.
+    pub fn hold_next_get_position(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.held_position_lookup.lock().expect("lock") = Some((started_tx, release_rx));
+        (started_rx, release_tx)
+    }
+
     /// Make `get_positions()` return an error instead of querying stored positions.
     #[must_use]
     pub fn with_get_positions_error(self, error: GatewayError) -> Self {
@@ -244,6 +257,14 @@ impl MockTradingAdapter {
             .lock()
             .expect("lock")
             .push_back(response);
+        self
+    }
+
+    /// Make every `submit_order()` call take this long to answer. The order is recorded
+    /// at the start.
+    #[must_use]
+    pub const fn with_submit_order_delay(mut self, delay: Duration) -> Self {
+        self.submit_order_delay = delay;
         self
     }
 
@@ -399,6 +420,10 @@ impl TradingAdapter for MockTradingAdapter {
             .lock()
             .expect("lock")
             .push(request.clone());
+
+        if !self.submit_order_delay.is_zero() {
+            tokio::time::sleep(self.submit_order_delay).await;
+        }
 
         if let Some(response) = self
             .submit_order_responses
@@ -627,6 +652,12 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_position(&self, position_id: &str) -> GatewayResult<Position> {
+        let held = self.held_position_lookup.lock().expect("lock").take();
+        if let Some((started, release)) = held {
+            let _ = started.send(());
+            let _ = release.await;
+        }
+
         self.positions
             .lock()
             .expect("lock")
