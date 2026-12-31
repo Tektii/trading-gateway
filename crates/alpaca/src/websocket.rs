@@ -15,7 +15,6 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpStream;
@@ -31,8 +30,7 @@ use tektii_gateway_core::models::{
 };
 use tektii_gateway_core::websocket::error::WebSocketError;
 use tektii_gateway_core::websocket::messages::{
-    ConnectionEventType, EventAckMessage, InternalTradingEvent, OrderContext, OrderEventType,
-    WsMessage,
+    ConnectionEventType, EventAckMessage, OrderEventType, WsMessage,
 };
 use tektii_gateway_core::websocket::provider::{
     Credentials, EventStream, ProviderConfig, ProviderEvent, ProviderStream, WebSocketProvider,
@@ -245,9 +243,9 @@ struct AlpacaTradingStreamMessage {
 struct AlpacaTradingOrderUpdate {
     event: String,
     order: AlpacaTradingOrderInfo,
-    /// Current position quantity after this fill event (used for position synthesis).
+    /// The position after this fill: negative when short, and less any fee that was
+    /// taken from the coins bought.
     #[serde(default)]
-    #[allow(dead_code)]
     position_qty: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
@@ -501,30 +499,6 @@ fn parse_trading_event(update: &AlpacaTradingOrderUpdate) -> WsMessage {
         order,
         parent_order_id: None,
         timestamp,
-    }
-}
-
-/// Parse a trading stream event into an `InternalTradingEvent` with position
-/// context for the `EventRouter`.
-///
-/// Used when events need to flow through the internal event pipeline (e.g.,
-/// for position synthesis from fill events with `position_qty`).
-#[allow(dead_code)]
-fn parse_internal_trading_event(
-    update: &AlpacaTradingOrderUpdate,
-    platform: TradingPlatform,
-) -> InternalTradingEvent {
-    let message = parse_trading_event(update);
-
-    let context = update.position_qty.as_ref().map(|pq| {
-        let position_qty = Decimal::from_str(pq).unwrap_or(Decimal::ZERO);
-        OrderContext::new().with_position_qty(position_qty)
-    });
-
-    if let Some(ctx) = context {
-        InternalTradingEvent::with_context(message, ctx, platform)
-    } else {
-        InternalTradingEvent::new(message, platform)
     }
 }
 
@@ -1102,8 +1076,10 @@ fn process_trading_stream_text(
                             // update may follow immediately, and by then the
                             // link is nowhere on the wire.
                             record_bracket_legs(bracket_links, &update.order);
-                            let ws_msg = parse_trading_event(&update);
-                            let _ = tx.send(ws_msg.into());
+                            let position_qty =
+                                update.position_qty.as_deref().and_then(|q| q.parse().ok());
+                            let event = ProviderEvent::live(parse_trading_event(&update));
+                            let _ = tx.send(event.with_position_qty(position_qty));
                         }
                         Err(e) => {
                             warn!(

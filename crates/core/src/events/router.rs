@@ -446,6 +446,22 @@ impl EventRouter {
         order: &Order,
         parent_order_id: Option<&str>,
     ) {
+        self.handle_order_event_with_position(event, order, parent_order_id, None)
+            .await;
+    }
+
+    /// [`Self::handle_order_event`], for a provider that sends the size of the position
+    /// with a fill.
+    ///
+    /// `position_qty` is the signed net position after the fill. Without it the fills
+    /// are added up.
+    pub async fn handle_order_event_with_position(
+        &self,
+        event: OrderEventType,
+        order: &Order,
+        parent_order_id: Option<&str>,
+        position_qty: Option<Decimal>,
+    ) {
         Self::log_order_event(event, order);
 
         self.update_state_for_order_event(event, order);
@@ -456,7 +472,7 @@ impl EventRouter {
             if let Some(adapter) = self.adapter.get() {
                 let _applying = self.fill_lock.lock().await;
                 let change = self
-                    .route_fill_to_exit_handler(order, adapter.as_ref())
+                    .route_fill_to_exit_handler(order, position_qty, adapter.as_ref())
                     .await;
                 // After the exits: if this order was itself an exit, it must be off the
                 // list of those a closed position still needs cancelled.
@@ -880,6 +896,7 @@ impl EventRouter {
     async fn route_fill_to_exit_handler(
         &self,
         order: &Order,
+        provider_qty: Option<Decimal>,
         adapter: &dyn TradingAdapter,
     ) -> Option<PositionChange> {
         info!(
@@ -889,7 +906,7 @@ impl EventRouter {
             "Routing fill to exit handler"
         );
 
-        let change = self.count_fill(order, None);
+        let change = self.count_fill(order, provider_qty);
         let results = self
             .exit_handler
             .handle_fill(
@@ -1749,7 +1766,7 @@ impl EventRouter {
                         if Self::is_fill_event(event_type) {
                             let _applying = self.fill_lock.lock().await;
                             let change = self
-                                .route_fill_to_exit_handler(&order, adapter.as_ref())
+                                .route_fill_to_exit_handler(&order, None, adapter.as_ref())
                                 .await;
                             if let Some(change) = change {
                                 // The sync below replaces the positions, so none is announced.

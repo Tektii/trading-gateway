@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -786,7 +787,12 @@ impl ProviderRegistry {
                             }
                         } => {
                             if let Some(envelope) = msg {
-                                let ProviderEvent { msg: event, engine_event_id, stream: changed } = envelope;
+                                let ProviderEvent {
+                                    msg: event,
+                                    engine_event_id,
+                                    stream: changed,
+                                    position_qty,
+                                } = envelope;
 
                                 if let (Some(changed), WsMessage::Connection { event, .. }) =
                                     (changed, &event)
@@ -852,6 +858,7 @@ impl ProviderRegistry {
                                 let Routed { tracked_parent, already_reported } =
                                     Self::route_event_through_router(
                                         &event,
+                                        position_qty,
                                         platform,
                                         &event_routers,
                                     ).await;
@@ -1252,6 +1259,7 @@ impl ProviderRegistry {
     /// For an order event, returns what the broadcast needs to know about it.
     async fn route_event_through_router(
         event: &WsMessage,
+        position_qty: Option<Decimal>,
         platform: TradingPlatform,
         event_routers: &Arc<RwLock<HashMap<TradingPlatform, Arc<EventRouter>>>>,
     ) -> Routed {
@@ -1284,7 +1292,12 @@ impl ProviderRegistry {
                 };
 
                 router
-                    .handle_order_event(*event_type, order, parent_order_id.as_deref())
+                    .handle_order_event_with_position(
+                        *event_type,
+                        order,
+                        parent_order_id.as_deref(),
+                        position_qty,
+                    )
                     .await;
 
                 return routed;

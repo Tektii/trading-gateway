@@ -1075,9 +1075,10 @@ impl InstrumentSubscription {
 ///
 /// # Position Event Synthesis
 ///
-/// When Alpaca sends a fill event with `position_qty`, we capture it in `context`
-/// and pass it to `EventRouter`. The router uses `StateManager` to determine if
-/// this is a `PositionOpened`/Modified/Closed event and broadcasts accordingly.
+/// A `position_qty` in `context` is passed to `EventRouter`. The router uses
+/// `StateManager` to determine if this is a `PositionOpened`/Modified/Closed event and
+/// broadcasts accordingly. The size that Alpaca sends with a fill does not come this
+/// way: it is in `ProviderEvent::position_qty`, and counted before this event is made.
 #[derive(Debug, Clone)]
 pub struct InternalTradingEvent {
     /// The WebSocket message to broadcast.
