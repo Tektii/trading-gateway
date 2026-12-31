@@ -679,10 +679,12 @@ pub async fn modify_position_exits(
     let platform = state.platform();
     tracing::Span::current().record("platform", platform.to_string());
 
+    // Not part of the task: nothing has started yet, and a move whose caller has left
+    // must not land after a newer one.
+    state.adapter().get_position(&position_id).await?;
+
     run_to_completion("Exit move", async move {
         let adapter = state.adapter();
-        adapter.get_position(&position_id).await?;
-
         let handler = state
             .exit_handler_registry()
             .get(&platform)

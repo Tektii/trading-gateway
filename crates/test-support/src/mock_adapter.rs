@@ -19,7 +19,7 @@ use tektii_gateway_core::models::{
     OrderRequest, OrderStatus, OrderType, Position, PositionMode, Quote, Trade, TradeQueryParams,
     TradingPlatform,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::models::{test_account, test_order_handle};
 
@@ -57,6 +57,7 @@ pub struct MockTradingAdapter {
     first_order_listing_empty: Mutex<bool>,
     first_position_listing_empty: Mutex<bool>,
     position_gate: Option<Arc<Semaphore>>,
+    held_position_lookup: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// How many times orders were listed.
     order_listings: AtomicUsize,
 }
@@ -94,6 +95,7 @@ impl MockTradingAdapter {
             first_order_listing_empty: Mutex::new(false),
             first_position_listing_empty: Mutex::new(false),
             position_gate: None,
+            held_position_lookup: Mutex::new(None),
             order_listings: AtomicUsize::new(0),
         }
     }
@@ -189,6 +191,15 @@ impl MockTradingAdapter {
     pub fn with_position_gate(mut self, gate: Arc<Semaphore>) -> Self {
         self.position_gate = Some(gate);
         self
+    }
+
+    /// Hold the next `get_position()` call. The receiver says when it has started; it
+    /// answers once the sender is used, which closes early if the call is dropped.
+    pub fn hold_next_get_position(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.held_position_lookup.lock().expect("lock") = Some((started_tx, release_rx));
+        (started_rx, release_tx)
     }
 
     /// Make `get_positions()` return an error instead of querying stored positions.
@@ -641,6 +652,12 @@ impl TradingAdapter for MockTradingAdapter {
     }
 
     async fn get_position(&self, position_id: &str) -> GatewayResult<Position> {
+        let held = self.held_position_lookup.lock().expect("lock").take();
+        if let Some((started, release)) = held {
+            let _ = started.send(());
+            let _ = release.await;
+        }
+
         self.positions
             .lock()
             .expect("lock")

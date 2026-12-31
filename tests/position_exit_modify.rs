@@ -401,6 +401,44 @@ async fn caller_giving_up_on_the_move_does_not_leave_the_position_unprotected() 
     assert_eq!(restored.stop_price, Some(dec!(90)));
 }
 
+/// Nothing has started at the broker while the position is looked up, so an abandoned
+/// move must end there and not undo a later one.
+#[tokio::test]
+async fn a_move_abandoned_before_it_starts_does_not_undo_a_later_one() {
+    let adapter = Arc::new(
+        adapter_with_open_position()
+            .with_modify_order_response(SL_ORDER_ID, modify_result(SL_ORDER_ID))
+            .with_modify_order_response(SL_ORDER_ID, modify_result(SL_ORDER_ID)),
+    );
+    let (gw, _client) = open_position_with_exits(Arc::clone(&adapter)).await;
+
+    let (started, mut release) = adapter.hold_next_get_position();
+    let abandoned = tokio::spawn(
+        reqwest::Client::new()
+            .patch(format!("{}/positions/{POSITION_ID}", gw.base_url()))
+            .json(&serde_json::json!({ "stop_loss": "95" }))
+            .send(),
+    );
+    started.await.expect("position lookup started");
+    abandoned.abort();
+    assert!(abandoned.await.expect_err("no answer yet").is_cancelled());
+
+    let resp = patch_position(&gw, POSITION_ID, &serde_json::json!({ "stop_loss": "97" })).await;
+    assert_eq!(resp.status(), 200);
+
+    // Answer the first lookup, unless the gateway has already given up on it.
+    let _ = tokio::time::timeout(TIMEOUT, release.closed()).await;
+    let _ = release.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let stops: Vec<_> = adapter
+        .modified_orders()
+        .into_iter()
+        .map(|(_, change)| change.stop_price)
+        .collect();
+    assert_eq!(stops, vec![Some(dec!(97))]);
+}
+
 #[tokio::test]
 async fn a_failed_restore_reports_the_position_as_unprotected() {
     let adapter = Arc::new(
