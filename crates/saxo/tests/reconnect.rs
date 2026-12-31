@@ -363,3 +363,25 @@ async fn the_stream_and_the_adapter_refresh_the_token_together() {
         "Bearer second-token"
     );
 }
+
+/// A 24-hour token from Saxo's developer portal comes with no refresh token.
+#[tokio::test]
+async fn a_stream_with_no_refresh_token_comes_back_after_20_minutes() {
+    let saxo = Saxo::start().await;
+    let credentials = SaxoCredentials {
+        refresh_token: None,
+        ..saxo.credentials()
+    };
+    let provider = SaxoWebSocketProvider::new(&credentials, TradingPlatform::SaxoSim).unwrap();
+    let (mut events, socket) = saxo.connect(&provider).await;
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20 * 60)).await;
+    tokio::time::resume();
+    drop(socket);
+    assert_ended(&mut events).await;
+
+    let (events, socket) = tokio::join!(provider.reconnect(), timeout(TIMEOUT, saxo.accept()));
+    let mut events = events.expect("the stream did not come back");
+    assert_live(&mut events, &mut socket.unwrap()).await;
+}

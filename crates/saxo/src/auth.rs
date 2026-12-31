@@ -24,7 +24,8 @@ pub(crate) const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
 struct TokenState {
     access_token: SecretBox<String>,
     refresh_token: Option<SecretBox<String>>,
-    expires_at: Instant,
+    /// `None` with no refresh token: the token is used until Saxo refuses it.
+    expires_at: Option<Instant>,
 }
 
 /// Saxo Bank OAuth2 auth manager.
@@ -65,8 +66,16 @@ impl SaxoAuth {
                 _ => SAXO_SIM_TOKEN_URL.to_string(),
             });
 
-        // Default token validity: assume 20 minutes if we don't know the real expiry
-        let expires_at = Instant::now() + Duration::from_secs(1200);
+        let refresh_token = credentials
+            .refresh_token_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| SecretBox::new(Box::new(s.to_string())));
+
+        // The real expiry is not known. Assume 20 minutes, Saxo's usual, if the token can
+        // be renewed. A developer portal token cannot, and lasts 24 hours.
+        let expires_at = refresh_token
+            .is_some()
+            .then(|| Instant::now() + Duration::from_secs(1200));
 
         Ok(Self {
             token_url,
@@ -75,19 +84,17 @@ impl SaxoAuth {
             http_client: reqwest::Client::new(),
             state: Mutex::new(TokenState {
                 access_token,
-                refresh_token: credentials
-                    .refresh_token_str()
-                    .map(|s| SecretBox::new(Box::new(s.to_string()))),
+                refresh_token,
                 expires_at,
             }),
         })
     }
 
-    /// Get a valid access token, refreshing if near expiry.
+    /// Get an access token, refreshing if near expiry. With no refresh token, this is
+    /// always the token given at startup.
     ///
     /// # Errors
     ///
-    /// Returns `SaxoError::TokenExpired` if the token is expired and no refresh token exists.
     /// Returns `SaxoError::TokenRefreshFailed` if the refresh request fails.
     pub async fn access_token(&self) -> Result<String, SaxoError> {
         let (token, _) = self.token_lasting(EXPIRY_BUFFER).await?;
@@ -95,14 +102,17 @@ impl SaxoAuth {
     }
 
     /// As [`Self::access_token`], refreshing a token that expires within `lasting`.
-    /// Also returns when the token expires.
+    /// Also returns when the token expires, if that is known.
     pub(crate) async fn token_lasting(
         &self,
         lasting: Duration,
-    ) -> Result<(String, Instant), SaxoError> {
+    ) -> Result<(String, Option<Instant>), SaxoError> {
         let mut state = self.state.lock().await;
 
-        if state.expires_at > Instant::now() + lasting {
+        if state
+            .expires_at
+            .is_none_or(|expires_at| expires_at > Instant::now() + lasting)
+        {
             return Ok((state.access_token.expose_secret().clone(), state.expires_at));
         }
 
@@ -121,7 +131,7 @@ impl SaxoAuth {
             .refresh_token
             .map(|t| SecretBox::new(Box::new(t)))
             .or_else(|| Some(SecretBox::new(Box::new(refresh_token))));
-        state.expires_at = Instant::now() + Duration::from_secs(new_state.expires_in);
+        state.expires_at = Some(Instant::now() + Duration::from_secs(new_state.expires_in));
 
         Ok((state.access_token.expose_secret().clone(), state.expires_at))
     }
@@ -148,14 +158,14 @@ impl SaxoAuth {
             .refresh_token
             .map(|t| SecretBox::new(Box::new(t)))
             .or_else(|| Some(SecretBox::new(Box::new(refresh_token))));
-        state.expires_at = Instant::now() + Duration::from_secs(new_state.expires_in);
+        state.expires_at = Some(Instant::now() + Duration::from_secs(new_state.expires_in));
 
         Ok(state.access_token.expose_secret().clone())
     }
 
     #[cfg(test)]
     pub(crate) async fn expire_in(&self, left: Duration) {
-        self.state.lock().await.expires_at = Instant::now() + left;
+        self.state.lock().await.expires_at = Some(Instant::now() + left);
     }
 
     /// Exchange a refresh token for a new access token.
@@ -299,18 +309,29 @@ mod tests {
         assert!(matches!(result, Err(SaxoError::TokenRefreshFailed { .. })));
     }
 
-    #[tokio::test]
-    async fn access_token_returns_token_expired_without_refresh_token() {
+    /// The token may be good for 24 hours, and only Saxo knows when it expires.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_refresh_token_the_access_token_is_used_until_saxo_refuses_it() {
         let mut creds = test_credentials("http://localhost:9999");
         creds.refresh_token = None;
         let auth = SaxoAuth::new(&creds, TradingPlatform::SaxoSim).unwrap();
 
-        {
-            let mut state = auth.state.lock().await;
-            state.expires_at = Instant::now();
-        }
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(auth.access_token().await.unwrap(), "initial-token");
 
-        let result = auth.access_token().await;
-        assert!(matches!(result, Err(SaxoError::TokenExpired)));
+        // What a 401 leads to.
+        let refused = auth.force_refresh().await;
+        assert!(matches!(refused, Err(SaxoError::TokenExpired)));
+    }
+
+    /// `SAXO_REFRESH_TOKEN=` with nothing after it.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_refresh_token_counts_as_none() {
+        let mut creds = test_credentials("http://localhost:9999");
+        creds.refresh_token = Some(SecretBox::new(Box::new(String::new())));
+        let auth = SaxoAuth::new(&creds, TradingPlatform::SaxoSim).unwrap();
+
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(auth.access_token().await.unwrap(), "initial-token");
     }
 }
