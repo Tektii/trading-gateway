@@ -8,37 +8,18 @@ use tektii_gateway_core::models::{
     AssetClass, Capabilities, OrderRequest, OrderType, PositionMode, RateLimits,
 };
 
-/// Check if a symbol represents a cryptocurrency.
+/// The currencies Alpaca prices crypto in.
+pub(crate) const CRYPTO_QUOTES: [&str; 5] = ["USD", "USDT", "USDC", "BTC", "ETH"];
+
+/// Whether a symbol is a crypto pair, such as `BTC/USD` or `BTCUSD`, and not a stock.
 ///
-/// Determines asset class from the symbol string by checking common crypto
-/// quote currencies and separators used by Alpaca.
-///
-/// # Arguments
-///
-/// * `symbol` - The trading symbol
-///
-/// # Returns
-///
-/// `true` if the symbol appears to be a cryptocurrency, `false` otherwise.
-///
-/// # Examples
-///
-/// ```ignore
-/// assert!(is_crypto_symbol("BTCUSDT"));
-/// assert!(is_crypto_symbol("BTC/USD"));
-/// assert!(!is_crypto_symbol("AAPL"));
-/// ```
+/// Without a slash, only the length tells a pair from a stock such as `FBTC` or `BTC`:
+/// Alpaca's shortest pairs have six characters, and stocks that end alike have fewer.
 #[must_use]
 pub fn is_crypto_symbol(symbol: &str) -> bool {
-    let symbol_upper = symbol.to_uppercase();
-    symbol_upper.ends_with("USD")
-        || symbol_upper.ends_with("USDT")
-        || symbol_upper.ends_with("USDC")
-        || symbol_upper.ends_with("BTC")
-        || symbol_upper.ends_with("ETH")
-        || symbol_upper.contains("/USD")
-        || symbol_upper.contains("/BTC")
-        || symbol_upper.contains("/ETH")
+    let symbol = symbol.to_uppercase();
+    symbol.contains('/')
+        || (symbol.len() >= 6 && CRYPTO_QUOTES.iter().any(|quote| symbol.ends_with(quote)))
 }
 
 /// Alpaca provider capabilities.
@@ -145,6 +126,24 @@ mod tests {
         assert!(!is_crypto_symbol("AAPL"));
         assert!(!is_crypto_symbol("MSFT"));
         assert!(!is_crypto_symbol("GOOG"));
+    }
+
+    #[test]
+    fn is_crypto_true_for_every_quote_currency_with_or_without_a_slash() {
+        for symbol in [
+            "BTC/USD", "BTCUSD", "SKYUSD", "ETHUSDT", "DOTUSDC", "LTCBTC", "LINK/BTC",
+        ] {
+            assert!(is_crypto_symbol(symbol), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn is_crypto_false_for_stocks_named_after_a_coin() {
+        for symbol in [
+            "SOLV", "ETHA", "BTCS", "FBTC", "GBTC", "FETH", "BTC", "ETH", "USD", "FUSD",
+        ] {
+            assert!(!is_crypto_symbol(symbol), "{symbol}");
+        }
     }
 
     fn order_request(
