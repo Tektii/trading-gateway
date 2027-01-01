@@ -57,6 +57,14 @@ The helper returns a full-precision quantity. The mock provider used in
 backtests accepts it as-is; real brokers (Alpaca, Oanda) require it
 rounded to the instrument's lot size before submitting.
 
+Order events
+------------
+The strategy changes state when the gateway accepts an order, so it trades
+without order events. ``STOP_LOSS_PCT`` and ``TAKE_PROFIT_PCT`` do need them:
+include ``order_update`` in the gateway's ``SUBSCRIPTIONS`` when you set either.
+Without it, the strategy cannot know that its stop-loss or take-profit closed
+the position, and a later exit would sell a position it no longer holds.
+
 Local run
 ---------
     pip install -e .
