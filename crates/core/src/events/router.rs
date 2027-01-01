@@ -1469,6 +1469,7 @@ impl EventRouter {
         if adapter.market_waits_for_strategy() {
             return waiting;
         }
+        self.state_manager.start_first_connection();
         let _applying = self.fill_lock.lock().await;
         let read = tokio::time::timeout(
             FIRST_LOAD_LIMIT,
@@ -1655,7 +1656,7 @@ impl EventRouter {
         // An exit that fails below raises its own alert, so only these are repeated.
         let failed_before = self.exit_handler.get_failed_entries();
 
-        let order_ids = self.state_manager.get_all_order_ids();
+        let order_ids = self.state_manager.start_reconnection();
         let order_count = order_ids.len();
         info!(
             tracked_orders = order_count,

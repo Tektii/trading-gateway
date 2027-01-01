@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::State;
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -11,13 +12,18 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use tektii_gateway_core::adapter::TradingAdapter;
+use tektii_gateway_core::adapter::{AdapterRegistry, BracketStrategy, TradingAdapter};
+use tektii_gateway_core::api::extractors::ValidatedJson;
+use tektii_gateway_core::api::routes;
+use tektii_gateway_core::api::state::GatewayState;
 use tektii_gateway_core::config::ReconnectionConfig;
 use tektii_gateway_core::correlation::CorrelationStore;
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::events::router::EventRouter;
-use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
-use tektii_gateway_core::models::{Order, OrderHandle, OrderStatus, Side, TradingPlatform};
+use tektii_gateway_core::exit_management::{ExitHandler, ExitHandlerRegistry, ExitHandling};
+use tektii_gateway_core::models::{
+    Order, OrderHandle, OrderRequest, OrderStatus, Position, Side, TradingPlatform,
+};
 use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::subscription::filter::SubscriptionFilter;
 use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
@@ -28,7 +34,7 @@ use tektii_gateway_core::websocket::provider::ProviderEvent;
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::mock_provider::MockWebSocketProvider;
-use tektii_gateway_test_support::models::{test_order, test_order_request};
+use tektii_gateway_test_support::models::{test_order, test_order_request, test_position};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
 const SYMBOL: &str = "BTCUSD";
@@ -76,13 +82,22 @@ struct Fixture {
     exits: Arc<ExitHandler>,
     adapter: Arc<MockTradingAdapter>,
     correlation: Arc<CorrelationStore>,
-    _registry: Arc<ProviderRegistry>,
+    state: GatewayState,
 }
 
 impl Fixture {
     /// `adapter` holds the orders as the broker reports them after the disconnect.
     async fn new(adapter: MockTradingAdapter, subscriptions: &[InstrumentSubscription]) -> Self {
-        let adapter = Arc::new(adapter.with_empty_account_first());
+        Self::start(adapter.with_empty_account_first(), subscriptions, false).await
+    }
+
+    /// `submit_first` submits an entry before the broker's stream first connects.
+    async fn start(
+        adapter: MockTradingAdapter,
+        subscriptions: &[InstrumentSubscription],
+        submit_first: bool,
+    ) -> Self {
+        let adapter = Arc::new(adapter);
         let exits = Arc::new(ExitHandler::with_defaults(PLATFORM));
         let router = Arc::new(EventRouter::new(
             Arc::new(StateManager::new()),
@@ -119,6 +134,20 @@ impl Fixture {
         connections.add_connection(connection).await;
         registry.register_strategy_connection(id).await;
 
+        let exit_registry = ExitHandlerRegistry::new();
+        exit_registry.register(PLATFORM, Arc::clone(&exits));
+        let state = GatewayState::new(
+            AdapterRegistry::new(Arc::clone(&adapter) as Arc<dyn TradingAdapter>, PLATFORM),
+            connections,
+            Arc::clone(&registry),
+            Arc::new(exit_registry),
+            Arc::clone(&correlation),
+            None,
+        );
+        if submit_first {
+            submit(state.clone()).await;
+        }
+
         let provider = MockWebSocketProvider::new(true);
         let (next_stream, reconnected) = MockWebSocketProvider::make_event_stream();
         provider.push_reconnect_result(Ok(reconnected));
@@ -136,7 +165,7 @@ impl Fixture {
             exits,
             adapter,
             correlation,
-            _registry: registry,
+            state,
         }
     }
 
@@ -155,6 +184,11 @@ impl Fixture {
         request.quantity = dec!(10);
         request.stop_loss = Some(dec!(40000));
         self.exits.register(ENTRY, &request).expect("register stop");
+    }
+
+    /// Submit an entry with a stop-loss, as `POST /orders` does.
+    async fn submit(&self) {
+        submit(self.state.clone()).await;
     }
 
     /// Drop the broker stream, and return what the strategy was sent up to
@@ -198,6 +232,15 @@ impl Fixture {
         }
         received
     }
+}
+
+async fn submit(state: GatewayState) {
+    let request = OrderRequest {
+        stop_loss: Some(dec!(40000)),
+        ..OrderRequest::market(SYMBOL, Side::Buy, dec!(10))
+    };
+    let submitted = routes::submit_order(State(state), ValidatedJson(request)).await;
+    assert!(submitted.is_ok(), "the broker accepts the order");
 }
 
 /// The event, status and filled quantity of each order event.
@@ -482,4 +525,144 @@ async fn exits_of_a_closed_position_are_cancelled_before_its_fill_is_reported() 
     }
 
     assert_eq!(f.adapter.cancelled_orders(), ["stop-1"]);
+}
+
+/// The broker's stream says nothing of the order, not even that it was accepted.
+#[tokio::test]
+async fn an_order_placed_while_disconnected_is_reported_and_gets_its_stop() {
+    // Some brokers already call a market order filled in their answer to the submit.
+    for status in [OrderStatus::Open, OrderStatus::Filled] {
+        let entry = OrderHandle {
+            status,
+            ..accepted(ENTRY).unwrap()
+        };
+        let broker = MockTradingAdapter::new(PLATFORM)
+            .with_bracket_strategy(BracketStrategy::PendingSlTp)
+            .with_order(order(ENTRY, OrderStatus::Filled, dec!(10)))
+            .with_submit_order_response(Ok(entry))
+            .with_submit_order_response(accepted("stop-1"));
+        let mut f = Fixture::new(broker, &[]).await;
+        f.submit().await;
+
+        let received = f.reconnect().await;
+
+        assert_eq!(
+            order_events(&received),
+            [(OrderEventType::OrderFilled, OrderStatus::Filled, dec!(10))],
+            "{status:?}"
+        );
+        let submitted = f.adapter.submitted_orders();
+        let [_, stop] = submitted.as_slice() else {
+            panic!("{status:?}: expected the entry and its stop, got {submitted:?}");
+        };
+        assert_eq!(stop.side, Side::Sell);
+        assert_eq!(stop.quantity, dec!(10));
+        assert_eq!(stop.stop_price, Some(dec!(40000)));
+    }
+}
+
+/// A broker can report a fill before it answers the submit.
+#[tokio::test]
+async fn a_fill_that_arrives_before_the_submit_returns_is_reported_once() {
+    for (event, status, filled) in [
+        (OrderEventType::OrderFilled, OrderStatus::Filled, dec!(10)),
+        (
+            OrderEventType::OrderPartiallyFilled,
+            OrderStatus::PartiallyFilled,
+            dec!(4),
+        ),
+    ] {
+        let fill = order(ENTRY, status, filled);
+        let broker = MockTradingAdapter::new(PLATFORM)
+            .with_bracket_strategy(BracketStrategy::PendingSlTp)
+            .with_order(fill.clone())
+            .with_submit_order_response(accepted(ENTRY))
+            .with_submit_order_response(accepted("stop-1"))
+            .with_submit_order_delay(QUIET);
+        let mut f = Fixture::new(broker, &[]).await;
+        let submitting = tokio::spawn(submit(f.state.clone()));
+        while f.adapter.submitted_orders().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let message = WsMessage::Order {
+            event,
+            order: fill,
+            parent_order_id: None,
+            timestamp: Utc::now(),
+        };
+        let stream = f.stream.as_ref().expect("connected");
+        stream.send(message.into()).expect("stream open");
+        let (first, _) = timeout(Duration::from_secs(5), f.strategy.recv())
+            .await
+            .expect("timed out before the fill")
+            .expect("strategy channel closed");
+        assert_eq!(order_events(&[first]), [(event, status, filled)]);
+        assert!(!submitting.is_finished(), "the fill came first");
+        submitting.await.expect("submit");
+
+        let received = f.reconnect().await;
+
+        assert!(received.is_empty(), "{status:?}: {received:?}");
+        assert_eq!(f.adapter.submitted_orders().len(), 2, "entry and one stop");
+    }
+}
+
+/// Its fill was missed when the stream came up, and nothing tells of it until the next
+/// reconnect. A stop placed then would open a position nobody asked for.
+#[tokio::test]
+async fn no_stop_is_placed_late_for_a_position_that_has_closed() {
+    for before_first_connection in [true, false] {
+        let held = Position {
+            symbol: SYMBOL.to_string(),
+            quantity: dec!(10),
+            ..test_position()
+        };
+        let broker = MockTradingAdapter::new(PLATFORM)
+            .with_bracket_strategy(BracketStrategy::PendingSlTp)
+            .with_order(order(ENTRY, OrderStatus::Filled, dec!(10)))
+            .with_position(held)
+            .with_submit_order_response(accepted(ENTRY))
+            .with_submit_order_response(accepted("stop-1"));
+        let mut f = if before_first_connection {
+            Fixture::start(broker, &[], true).await
+        } else {
+            let mut f = Fixture::new(broker.with_submit_order_delay(QUIET), &[]).await;
+            let submitting = tokio::spawn(submit(f.state.clone()));
+            while f.adapter.submitted_orders().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            f.reconnect().await;
+            assert!(!submitting.is_finished(), "the lookup came first");
+            submitting.await.expect("submit");
+            f
+        };
+
+        let stream = f.stream.as_ref().unwrap_or(&f.next_stream);
+        let close = Order {
+            side: Side::Sell,
+            ..order("close-1", OrderStatus::Filled, dec!(10))
+        };
+        let message = WsMessage::Order {
+            event: OrderEventType::OrderFilled,
+            order: close,
+            parent_order_id: None,
+            timestamp: Utc::now(),
+        };
+        stream.send(message.into()).expect("stream open");
+        let (told, _) = timeout(Duration::from_secs(5), f.strategy.recv())
+            .await
+            .expect("timed out before the close")
+            .expect("strategy channel closed");
+        assert_eq!(order_events(&[told]).len(), 1);
+        f.adapter.set_positions(vec![]);
+
+        f.router.reconcile_after_reconnect().await;
+
+        let submitted = f.adapter.submitted_orders();
+        assert_eq!(
+            submitted.len(),
+            1,
+            "before the first connection: {before_first_connection}, {submitted:?}"
+        );
+    }
 }
