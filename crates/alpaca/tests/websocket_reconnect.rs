@@ -17,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -29,13 +29,17 @@ use helpers::{alpaca_order_json, alpaca_position_json, test_adapter};
 use tektii_gateway_alpaca::AlpacaWebSocketProvider;
 use tektii_gateway_core::config::ReconnectionConfig;
 use tektii_gateway_core::correlation::CorrelationStore;
-use tektii_gateway_core::models::TradingPlatform;
+use tektii_gateway_core::events::router::EventRouter;
+use tektii_gateway_core::exit_management::ExitHandler;
+use tektii_gateway_core::models::{OrderHandle, OrderStatus, OrderType, TradingPlatform};
+use tektii_gateway_core::state::StateManager;
 use tektii_gateway_core::subscription::filter::SubscriptionFilter;
 use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
 use tektii_gateway_core::websocket::error::WebSocketError;
-use tektii_gateway_core::websocket::messages::{ConnectionEventType, WsMessage};
+use tektii_gateway_core::websocket::messages::{ConnectionEventType, PositionEventType, WsMessage};
 use tektii_gateway_core::websocket::provider::{Credentials, ProviderConfig, WebSocketProvider};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
+use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::models::test_order_request;
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 
@@ -666,6 +670,119 @@ async fn a_filled_crypto_entry_gets_its_stop_with_no_subscriptions() {
 #[tokio::test]
 async fn a_filled_crypto_entry_gets_its_stop_with_only_quotes_subscribed() {
     assert_a_filled_crypto_entry_gets_its_stop(&["quote"]).await;
+}
+
+/// Alpaca takes its crypto fee from the coins bought, so selling all that is held sells
+/// less than was bought. The position closes, and its stop goes, all the same.
+#[tokio::test]
+async fn selling_all_that_the_crypto_fee_left_closes_the_position() {
+    use PositionEventType::{PositionClosed, PositionModified, PositionOpened};
+
+    let placed = |id: &str| {
+        Ok(OrderHandle {
+            id: id.to_string(),
+            client_order_id: None,
+            correlation_id: None,
+            status: OrderStatus::Open,
+        })
+    };
+    let broker = Arc::new(
+        MockTradingAdapter::new(PLATFORM)
+            .with_submit_order_response(placed("stop-1"))
+            .with_submit_order_response(placed("stop-2"))
+            .with_submit_order_response(placed("stop-3")),
+    );
+    let exits = Arc::new(ExitHandler::with_defaults(PLATFORM));
+    let (events, mut messages) = broadcast::channel(16);
+    let router = Arc::new(EventRouter::new(
+        Arc::new(StateManager::new()),
+        exits.clone(),
+        events,
+        PLATFORM,
+    ));
+    let registry = registry(&Arc::new(WsConnectionManager::new()));
+    registry
+        .register_event_router(PLATFORM, router, broker.clone())
+        .await
+        .expect("register router");
+    let server = AlpacaServer::start().await;
+    let provider = server.provider();
+    let (stream, mut streams) = tokio::join!(provider.connect(config()), server.accept_both());
+    registry
+        .register_provider(
+            PLATFORM,
+            Box::new(provider),
+            stream.expect("connect"),
+            config().symbols,
+            config().event_types,
+        )
+        .await
+        .expect("register");
+
+    for entry_id in ["buy-1", "buy-2"] {
+        let mut entry = test_order_request();
+        entry.symbol = "BTC/USD".to_string();
+        entry.quantity = dec!(2);
+        entry.stop_loss = Some(dec!(90000));
+        exits.register(entry_id, &entry).expect("register the exit");
+    }
+
+    let mut changes = Vec::new();
+    for (id, side, ordered, filled, held) in [
+        ("buy-1", "buy", "2", "2", "1.995"),
+        ("sell-1", "sell", "1.995", "1.995", "0"),
+        ("buy-2", "buy", "2", "1", "0.9975"),
+        ("buy-2", "buy", "2", "2", "1.995"),
+        ("sell-2", "sell", "1.995", "1.995", "0"),
+    ] {
+        let (event, status) = if filled == ordered {
+            ("fill", "filled")
+        } else {
+            ("partial_fill", "partially_filled")
+        };
+        send_binary_json(
+            &mut streams.orders,
+            &json!({"stream": "trade_updates", "data": {
+                "event": event, "position_qty": held, "order": {
+                    "id": id, "symbol": "BTC/USD", "side": side, "type": "market",
+                    "qty": ordered, "filled_qty": filled, "filled_avg_price": "100000",
+                    "status": status, "time_in_force": "gtc",
+                },
+            }}),
+        )
+        .await;
+        let change = timeout(TIMEOUT, async {
+            loop {
+                if let WsMessage::Position {
+                    event, position, ..
+                } = messages.recv().await.expect("message")
+                {
+                    return (event, position.quantity);
+                }
+            }
+        })
+        .await
+        .expect("the fill changed no position");
+        changes.push(change);
+    }
+
+    assert_eq!(
+        changes,
+        [
+            (PositionOpened, dec!(1.995)),
+            (PositionClosed, dec!(0)),
+            (PositionOpened, dec!(0.9975)),
+            (PositionModified, dec!(1.995)),
+            (PositionClosed, dec!(0)),
+        ]
+    );
+    let stops = broker.submitted_orders();
+    let stops: Vec<_> = stops.iter().map(|o| (o.order_type, o.quantity)).collect();
+    assert_eq!(
+        stops,
+        [dec!(1.995), dec!(0.9975), dec!(0.9975)].map(|quantity| (OrderType::Stop, quantity))
+    );
+    assert_eq!(broker.cancelled_orders(), ["stop-1", "stop-2", "stop-3"]);
 }
 
 /// Many Alpaca plans allow one market data socket, which another program may need.

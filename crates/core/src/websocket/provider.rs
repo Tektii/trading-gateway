@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretBox};
 use tokio::sync::mpsc;
 
@@ -147,6 +148,11 @@ pub struct ProviderEvent {
     /// Set when `msg` says that this one stream was lost, came back or stopped.
     /// The registry decides from it what to tell strategies.
     pub stream: Option<ProviderStream>,
+
+    /// The signed size of the position after the fill that `msg` reports, from a
+    /// provider that sends it. It can differ from what the fills add up to, as when a
+    /// fee is taken from the coins bought.
+    pub position_qty: Option<Decimal>,
 }
 
 impl ProviderEvent {
@@ -158,7 +164,15 @@ impl ProviderEvent {
             msg,
             engine_event_id: None,
             stream: None,
+            position_qty: None,
         }
+    }
+
+    /// Add the signed size of the position after the fill.
+    #[must_use]
+    pub const fn with_position_qty(mut self, position_qty: Option<Decimal>) -> Self {
+        self.position_qty = position_qty;
+        self
     }
 
     /// Report a change to a stream the provider reconnects by itself:
@@ -181,6 +195,7 @@ impl ProviderEvent {
             },
             engine_event_id: None,
             stream: Some(stream),
+            position_qty: None,
         }
     }
 
@@ -193,6 +208,7 @@ impl ProviderEvent {
             msg,
             engine_event_id: Some(engine_event_id),
             stream: None,
+            position_qty: None,
         }
     }
 }
