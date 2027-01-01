@@ -287,13 +287,12 @@ class RsiMomentumStrategy:
         self._zone = Zone.UNKNOWN
         self._state = StrategyState.FLAT
         self._warmed_up = False
-        # Quantity of the open position, set on entry and sold in full on exit.
-        # Kept after an exit, so that an exit which fails later can restore it.
-        self._position_qty: Decimal | None = None
-        # The latest entry and exit, to tell their events from those of the
-        # bracket SL/TP orders.
-        self._entry_order_id: str | None = None
-        self._exit_order_id: str | None = None
+        # Quantity held, counting each order in full once it is accepted. Sold
+        # in full on exit. Zero while flat.
+        self._position_qty = Decimal(0)
+        # Our own orders that no event has ended yet, with the quantity counted
+        # for each. Tells their events from those of the bracket SL/TP orders.
+        self._open_orders: dict[str, Decimal] = {}
 
     async def warm_up(self, symbol: str) -> None:
         """Seed the Wilder RSI state from historical bars for ``symbol``.
@@ -414,23 +413,16 @@ class RsiMomentumStrategy:
         except OrderRejectedError as err:
             log.warning("order rejected code=%s message=%s", err.code, err.message)
             return  # rejected: stay FLAT
-        ended_with = await self._filled_if_ended(handle)
-        if ended_with == 0:
-            return  # ended by the broker, nothing bought: stay FLAT
-        if ended_with is not None:
-            quantity = ended_with
-        # Submit accepted — go LONG without waiting for a fill, and record the
-        # quantity so the exit can sell the whole position.
-        self._state = StrategyState.LONG
-        self._position_qty = quantity
-        self._entry_order_id = handle.id
-        log.info("order accepted id=%s status=%s -> LONG", handle.id, handle.status)
+        # Submit accepted — count it as bought without waiting for a fill.
+        counted = await self._count_order(handle, quantity)
+        self._set_position(self._position_qty + counted)
+        log.info("order accepted id=%s status=%s -> %s", handle.id, handle.status, self._state.name)
 
     async def _exit_long(self, *, symbol: str, rsi: Decimal) -> None:
         quantity = self._position_qty
         # A LONG position always has a recorded quantity; guard against selling
-        # an unknown size.
-        if quantity is None:
+        # nothing.
+        if quantity <= 0:
             log.error("exit requested on %s with no tracked quantity; staying LONG", symbol)
             return
         log.info(
@@ -446,31 +438,32 @@ class RsiMomentumStrategy:
         except OrderRejectedError as err:
             log.warning("order rejected code=%s message=%s", err.code, err.message)
             return  # rejected: stay LONG, keep the remembered quantity
-        ended_with = await self._filled_if_ended(handle)
-        if ended_with is not None and ended_with < quantity:
-            self._position_qty = quantity - ended_with
-            return  # ended by the broker: stay LONG with the unsold part
-        # Submit accepted — go FLAT.
-        self._state = StrategyState.FLAT
-        self._exit_order_id = handle.id
-        log.info("order accepted id=%s status=%s -> FLAT", handle.id, handle.status)
+        # Submit accepted — count it as sold.
+        counted = await self._count_order(handle, quantity)
+        self._set_position(self._position_qty - counted)
+        log.info("order accepted id=%s status=%s -> %s", handle.id, handle.status, self._state.name)
 
-    async def _filled_if_ended(self, handle: OrderHandle) -> Decimal | None:
-        """How much filled of an order that the broker ended at once, or None
-        if the order is live or filled.
+    def _set_position(self, quantity: Decimal) -> None:
+        self._position_qty = quantity
+        self._state = StrategyState.LONG if quantity > 0 else StrategyState.FLAT
+
+    async def _count_order(self, handle: OrderHandle, quantity: Decimal) -> Decimal:
+        """Record an accepted order and return the quantity to count for it: all
+        of it, unless the broker has already ended the order.
 
         The gateway accepts such an order, so nothing is raised. Its status does
         not say how much filled, and no order event may follow to say so.
         """
-        if handle.status not in ("REJECTED", "CANCELLED", "EXPIRED"):
-            return None
-        log.warning("order ended at once id=%s status=%s", handle.id, handle.status)
-        try:
-            order = await self._gw.get_order(handle.id)
-        except TektiiError as err:
-            log.warning("order lookup failed, assuming nothing filled: %s", err)
-            return Decimal(0)
-        return Decimal(order.filled_quantity)
+        if handle.status in ("REJECTED", "CANCELLED", "EXPIRED"):
+            log.warning("order ended at once id=%s status=%s", handle.id, handle.status)
+            try:
+                quantity = Decimal((await self._gw.get_order(handle.id)).filled_quantity)
+            except TektiiError as err:
+                # An order event, if one comes, still corrects this.
+                log.warning("order lookup failed, assuming nothing filled: %s", err)
+                quantity = Decimal(0)
+        self._open_orders[handle.id] = quantity
+        return quantity
 
     def on_order(self, event: OrderEvent) -> None:
         """Correct the state when an accepted order does not fill in full, or
@@ -482,32 +475,24 @@ class RsiMomentumStrategy:
             event.event, order.id, order.symbol, order.side,
             order.quantity, order.filled_quantity, order.status,
         )
-        ended_early = event.event in ("ORDER_REJECTED", "ORDER_CANCELLED", "ORDER_EXPIRED")
         filled = Decimal(order.filled_quantity)
-        if order.id == self._entry_order_id:
-            if ended_early and self._position_qty is not None:
-                # Only the part that filled was bought, if any. The exit may
-                # already be on its way: then stay FLAT.
-                self._position_qty = filled or None
-                if not filled:
-                    self._state = StrategyState.FLAT
-                log.warning("entry ended early, filled=%s -> %s", filled, self._state.name)
-        elif order.id == self._exit_order_id:
-            if (
-                ended_early
-                and self._state == StrategyState.FLAT
-                and self._position_qty is not None
-                and self._position_qty > filled
-            ):
-                # The part that was not sold is still held.
-                self._state = StrategyState.LONG
-                self._position_qty -= filled
-                log.warning("exit ended early -> LONG")
+        if order.id in self._open_orders:
+            if event.event == "ORDER_FILLED":
+                del self._open_orders[order.id]
+            elif event.event in ("ORDER_REJECTED", "ORDER_CANCELLED", "ORDER_EXPIRED"):
+                # Take back the part that was counted but did not fill.
+                unfilled = self._open_orders.pop(order.id) - filled
+                self._set_position(
+                    self._position_qty + (unfilled if order.side == "SELL" else -unfilled)
+                )
+                log.info("order ended early -> %s qty=%s", self._state.name, self._position_qty)
         elif event.event == "ORDER_FILLED" and order.side == "SELL":
-            # Not our exit, so a bracket SL or TP closed the position.
-            log.info("position closed by fill (likely bracket SL/TP) -> FLAT")
-            self._state = StrategyState.FLAT
-            self._position_qty = None
+            # Not our exit, so a bracket SL or TP sold. That closes the position,
+            # unless an order of ours is still open.
+            self._set_position(
+                self._position_qty - filled if self._open_orders else Decimal(0)
+            )
+            log.info("bracket SL/TP filled -> %s qty=%s", self._state.name, self._position_qty)
 
     async def run(self) -> None:
         log.info(
