@@ -93,6 +93,7 @@ from tektii import (
     ConnectionEvent,
     ErrorEvent,
     OrderEvent,
+    OrderHandle,
     OrderRejectedError,
     TektiiError,
 )
@@ -413,6 +414,11 @@ class RsiMomentumStrategy:
         except OrderRejectedError as err:
             log.warning("order rejected code=%s message=%s", err.code, err.message)
             return  # rejected: stay FLAT
+        ended_with = await self._filled_if_ended(handle)
+        if ended_with == 0:
+            return  # ended by the broker, nothing bought: stay FLAT
+        if ended_with is not None:
+            quantity = ended_with
         # Submit accepted — go LONG without waiting for a fill, and record the
         # quantity so the exit can sell the whole position.
         self._state = StrategyState.LONG
@@ -440,10 +446,31 @@ class RsiMomentumStrategy:
         except OrderRejectedError as err:
             log.warning("order rejected code=%s message=%s", err.code, err.message)
             return  # rejected: stay LONG, keep the remembered quantity
+        ended_with = await self._filled_if_ended(handle)
+        if ended_with is not None and ended_with < quantity:
+            self._position_qty = quantity - ended_with
+            return  # ended by the broker: stay LONG with the unsold part
         # Submit accepted — go FLAT.
         self._state = StrategyState.FLAT
         self._exit_order_id = handle.id
         log.info("order accepted id=%s status=%s -> FLAT", handle.id, handle.status)
+
+    async def _filled_if_ended(self, handle: OrderHandle) -> Decimal | None:
+        """How much filled of an order that the broker ended at once, or None
+        if the order is live or filled.
+
+        The gateway accepts such an order, so nothing is raised. Its status does
+        not say how much filled, and no order event may follow to say so.
+        """
+        if handle.status not in ("REJECTED", "CANCELLED", "EXPIRED"):
+            return None
+        log.warning("order ended at once id=%s status=%s", handle.id, handle.status)
+        try:
+            order = await self._gw.get_order(handle.id)
+        except TektiiError as err:
+            log.warning("order lookup failed, assuming nothing filled: %s", err)
+            return Decimal(0)
+        return Decimal(order.filled_quantity)
 
     def on_order(self, event: OrderEvent) -> None:
         """Correct the state when an accepted order does not fill in full, or
@@ -458,16 +485,19 @@ class RsiMomentumStrategy:
         ended_early = event.event in ("ORDER_REJECTED", "ORDER_CANCELLED", "ORDER_EXPIRED")
         filled = Decimal(order.filled_quantity)
         if order.id == self._entry_order_id:
-            if ended_early and self._state == StrategyState.LONG:
-                # Only the part that filled is held, if any.
-                self._state = StrategyState.LONG if filled else StrategyState.FLAT
+            if ended_early and self._position_qty is not None:
+                # Only the part that filled was bought, if any. The exit may
+                # already be on its way: then stay FLAT.
                 self._position_qty = filled or None
-                log.warning("entry ended early -> %s", self._state.name)
+                if not filled:
+                    self._state = StrategyState.FLAT
+                log.warning("entry ended early, filled=%s -> %s", filled, self._state.name)
         elif order.id == self._exit_order_id:
             if (
                 ended_early
                 and self._state == StrategyState.FLAT
                 and self._position_qty is not None
+                and self._position_qty > filled
             ):
                 # The part that was not sold is still held.
                 self._state = StrategyState.LONG

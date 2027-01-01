@@ -609,6 +609,127 @@ async def test_exit_that_ends_early_goes_back_to_long(
     assert strat._position_qty == left
 
 
+def _mock_order_ended_at_submit(
+    respx_mock: respx.MockRouter, status: str, filled: str | None
+) -> None:
+    """The gateway accepts the order, but the broker has already ended it.
+    ``filled=None`` makes the order lookup fail.
+    """
+    _mock_capabilities(respx_mock)
+    respx_mock.post("/v1/orders").mock(
+        return_value=httpx.Response(201, json={"id": "ord_1", "status": status})
+    )
+    lookup = (
+        httpx.Response(404, json={"code": "ORDER_NOT_FOUND", "message": "gone"})
+        if filled is None
+        else httpx.Response(
+            200,
+            json=_order_event("ORDER_CANCELLED", "BUY", filled=filled).order.model_dump(
+                mode="json"
+            ),
+        )
+    )
+    respx_mock.get("/v1/orders/ord_1").mock(return_value=lookup)
+
+
+@pytest.mark.parametrize("status", ["CANCELLED", "REJECTED", "EXPIRED"])
+@pytest.mark.parametrize(
+    ("filled", "state", "quantity"),
+    [
+        ("0", StrategyState.FLAT, None),
+        (None, StrategyState.FLAT, None),
+        ("40.00", StrategyState.LONG, Decimal("40.00")),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock(base_url="http://localhost:8080")
+async def test_entry_ended_at_submit_holds_only_what_filled(
+    respx_mock: respx.MockRouter,
+    status: str,
+    filled: str | None,
+    state: StrategyState,
+    quantity: Decimal | None,
+) -> None:
+    """The broker can end a market order at once, for example when it cannot
+    fill in full. Without order events, the submit answer is the only sign.
+    """
+    respx_mock.get("/v1/account").mock(return_value=httpx.Response(200, json=_account()))
+    _mock_order_ended_at_submit(respx_mock, status, filled)
+    async with AsyncTradingGateway(base_url="http://localhost:8080") as gw:
+        strat = RsiMomentumStrategy(gw, _config())
+        await strat._enter_long(
+            symbol="EUR/USD", entry_ref=Decimal("85"), rsi=Decimal("25")
+        )
+
+    assert strat._state == state
+    assert strat._position_qty == quantity
+
+
+@pytest.mark.parametrize("status", ["CANCELLED", "REJECTED", "EXPIRED"])
+@pytest.mark.parametrize(
+    ("filled", "left"),
+    [("0", Decimal("100.00")), (None, Decimal("100.00")), ("40.00", Decimal("60.00"))],
+)
+@pytest.mark.asyncio
+@respx.mock(base_url="http://localhost:8080")
+async def test_exit_ended_at_submit_stays_long(
+    respx_mock: respx.MockRouter, status: str, filled: str | None, left: Decimal
+) -> None:
+    """An exit that the broker ends at once leaves the unsold part held. Its
+    order event, if one follows, must not count the sold part twice.
+    """
+    _mock_order_ended_at_submit(respx_mock, status, filled)
+    async with AsyncTradingGateway(base_url="http://localhost:8080") as gw:
+        strat = RsiMomentumStrategy(gw, _config())
+        strat._state = StrategyState.LONG
+        strat._position_qty = Decimal("100.00")
+        await strat._exit_long(symbol="EUR/USD", rsi=Decimal("75"))
+        strat.on_order(_order_event("ORDER_CANCELLED", "SELL", filled=filled or "0"))
+
+    assert strat._state == StrategyState.LONG
+    assert strat._position_qty == left
+
+
+@pytest.mark.parametrize(
+    ("entry_filled", "state", "quantity"),
+    [("0", StrategyState.FLAT, None), ("40.00", StrategyState.LONG, Decimal("40.00"))],
+)
+@pytest.mark.asyncio
+@respx.mock(base_url="http://localhost:8080")
+async def test_entry_that_ends_after_the_exit_was_accepted(
+    respx_mock: respx.MockRouter,
+    entry_filled: str,
+    state: StrategyState,
+    quantity: Decimal | None,
+) -> None:
+    """An entry can end early once the exit is already on its way. If the exit
+    then fails, only the part of the entry that filled is held.
+    """
+    async with AsyncTradingGateway(base_url="http://localhost:8080") as gw:
+        strat = await _round_trip(gw, respx_mock, _config())
+        strat.on_order(
+            _order_event("ORDER_CANCELLED", "BUY", order_id="buy_1", filled=entry_filled)
+        )
+        assert strat._state == StrategyState.FLAT
+        strat.on_order(_order_event("ORDER_REJECTED", "SELL", order_id="sell_1", filled="0"))
+
+    assert strat._state == state
+    assert strat._position_qty == quantity
+
+
+@pytest.mark.asyncio
+@respx.mock(base_url="http://localhost:8080")
+async def test_exit_that_sold_everything_before_it_ended_stays_flat(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Nothing is left to hold, so there is no position to go back to."""
+    async with AsyncTradingGateway(base_url="http://localhost:8080") as gw:
+        strat = await _round_trip(gw, respx_mock, _config())
+        strat.on_order(_order_event("ORDER_CANCELLED", "SELL", order_id="sell_1"))
+
+    assert strat._state == StrategyState.FLAT
+
+
 @pytest.mark.asyncio
 @respx.mock(base_url="http://localhost:8080")
 async def test_cancelled_bracket_legs_do_not_change_state(
