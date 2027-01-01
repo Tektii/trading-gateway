@@ -24,7 +24,7 @@ use tektii_gateway_core::websocket::messages::{
 };
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::mock_exit_handler::MockExitHandler;
-use tektii_gateway_test_support::models::{test_order, test_position};
+use tektii_gateway_test_support::models::{test_order, test_order_request, test_position};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
 
@@ -78,6 +78,46 @@ async fn an_order_that_ended_between_its_lookup_and_the_listing_is_looked_up_nex
         })
         .collect();
     assert_eq!(events, [OrderEventType::OrderFilled]);
+}
+
+/// As above, for an entry with a stop to place. By the next lookup its position may have
+/// closed too, and the stop would open a new one.
+#[tokio::test]
+async fn an_entry_that_ended_between_its_lookup_and_the_listing_gets_no_stop_later() {
+    let state_manager = Arc::new(StateManager::new());
+    let exits = Arc::new(ExitHandler::with_defaults(PLATFORM));
+    let router = EventRouter::new(
+        Arc::clone(&state_manager),
+        Arc::clone(&exits) as Arc<dyn ExitHandling>,
+        broadcast::channel(64).0,
+        PLATFORM,
+    );
+    let mut request = test_order_request();
+    request.stop_loss = Some(dec!(90));
+    exits.register("order-1", &request).expect("register stop");
+    let open = Order {
+        id: "order-1".into(),
+        status: OrderStatus::Open,
+        ..test_order()
+    };
+    state_manager.upsert_order(&open);
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(open.clone())
+        .with_empty_order_listing_first();
+    let broker = Arc::new(broker);
+    let adapter = Arc::clone(&broker) as Arc<dyn TradingAdapter>;
+    assert!(router.set_adapter(adapter).is_ok());
+
+    router.reconcile_after_reconnect().await;
+    broker.set_order(Order {
+        status: OrderStatus::Filled,
+        filled_quantity: dec!(1),
+        ..open
+    });
+    router.reconcile_after_reconnect().await;
+
+    let submitted = broker.submitted_orders();
+    assert!(submitted.is_empty(), "{submitted:?}");
 }
 
 #[tokio::test]

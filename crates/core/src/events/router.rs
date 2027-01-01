@@ -1689,6 +1689,7 @@ impl EventRouter {
         let failed_before = self.exit_handler.get_failed_entries();
 
         let order_ids = self.state_manager.start_reconnection();
+        let looked_up = order_ids.clone();
         let order_count = order_ids.len();
         info!(
             tracked_orders = order_count,
@@ -1704,7 +1705,6 @@ impl EventRouter {
         // Orders whose OCO group is now to be cancelled, once it is known which others
         // of the group ended too.
         let mut ended_oco_orders = Vec::new();
-        let mut not_looked_up = Vec::new();
         // Orders that filled by an unknown amount, to ask about again at the next try.
         let mut unknown_fills = Vec::new();
 
@@ -1735,7 +1735,6 @@ impl EventRouter {
                 );
                 errors += 1;
                 missed.extend(cached.and_then(|c| self.report_unknown(&c, LOOKUP_FAILED)));
-                not_looked_up.push(order_id);
                 continue;
             };
 
@@ -1840,7 +1839,6 @@ impl EventRouter {
                         "Failed to query order during reconciliation"
                     );
                     missed.extend(cached.and_then(|c| self.report_unknown(&c, LOOKUP_FAILED)));
-                    not_looked_up.push(order_id);
                 }
             }
         }
@@ -1884,9 +1882,10 @@ impl EventRouter {
                 .iter()
                 .any(|position| limit_close::closes(&change.symbol, exit_side, position))
         });
-        // If one of these filled, the next lookup may find that long after its position
-        // closed, and its exits would then be placed for nothing.
-        for id in not_looked_up {
+        // If one of these filled unseen, the next lookup may find that long after its
+        // position closed, and its exits would then be placed for nothing. Those that are
+        // still open are listed, so the sync tracks them again.
+        for id in looked_up {
             if self.exit_handler.has_pending_for_primary(&id) {
                 self.state_manager.forget_order(&id);
             }
