@@ -1629,11 +1629,13 @@ impl EventRouter {
     /// Only one reconciliation runs at a time — concurrent reconnect signals
     /// are skipped with a warning.
     pub async fn reconcile_after_reconnect(&self) {
+        self.state_manager.start_reconnection();
         self.try_reconcile(true).await;
     }
 
     /// Reconcile state after a stream that the provider reconnects by itself came back
-    /// (see `ProviderStream`), as [`Self::reconcile_after_reconnect`] does.
+    /// (see `ProviderStream`), as [`Self::reconcile_after_reconnect`] does. The caller has
+    /// called [`StateManager::start_reconnection`].
     ///
     /// Returns whether the state is now in sync. If not, the caller can try again, with
     /// `first_try` unset so that strategies are not told twice of what the last one found.
@@ -1688,7 +1690,7 @@ impl EventRouter {
         // An exit that fails below raises its own alert, so only these are repeated.
         let failed_before = self.exit_handler.get_failed_entries();
 
-        let order_ids = self.state_manager.start_reconnection();
+        let order_ids = self.state_manager.get_all_order_ids();
         let looked_up = order_ids.clone();
         let order_count = order_ids.len();
         info!(

@@ -190,9 +190,10 @@ impl CatchUp {
 
     /// Look up what the stream missed, now that it is back. Returns whether it can be.
     fn stream_returned(&mut self) -> bool {
-        if self.router.is_none() {
+        let Some(router) = &self.router else {
             return false;
-        }
+        };
+        router.state_manager().start_reconnection();
         self.stream_is_up = true;
         self.retry_at = None;
         self.backoff.on_disconnect();

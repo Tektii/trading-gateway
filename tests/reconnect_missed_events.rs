@@ -1032,6 +1032,32 @@ async fn an_order_submitted_during_the_lookup_is_found_by_the_next_one() {
     assert_eq!(f.told().await, ["OrderFilled new", "BrokerReconnected"]);
 }
 
+/// The stream was up when it was submitted and still is, so its event is yet to come.
+#[tokio::test]
+async fn an_order_submitted_before_a_retry_and_accepted_after_it_is_tracked() {
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Filled, dec!(10)))
+        .with_get_order_delay(Duration::from_millis(50))
+        .with_get_orders_error(unavailable())
+        .with_submit_order_delay(QUIET)
+        .with_submit_order_response(accepted("new"));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+    let listings = f.adapter.order_listings();
+    let connections = f.router.state_manager().connections();
+
+    f.lose_transactions();
+    f.restore_transactions();
+    while f.router.state_manager().connections() == connections {
+        tokio::task::yield_now().await;
+    }
+    f.submit().await;
+
+    assert_eq!(f.adapter.order_listings() - listings, 2, "tried again");
+    assert!(f.router.state_manager().get_order("new").is_some());
+}
+
 #[tokio::test]
 async fn an_order_that_could_not_be_looked_up_is_looked_up_next_time() {
     let broker = entry_filled().with_get_order_error(unavailable());

@@ -366,15 +366,13 @@ impl StateManager {
         self.orders.retain(|_, order| !order.only_submitted);
     }
 
-    /// Note that the stream is back, and return the orders to look up.
-    #[must_use]
-    pub fn start_reconnection(&self) -> Vec<String> {
+    /// Note that the stream is back. Any number of lookups can follow.
+    pub fn start_reconnection(&self) {
         let _ended = self
             .ended_orders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.connections.fetch_add(1, Ordering::SeqCst);
-        self.get_all_order_ids()
     }
 
     /// Track an order that the provider has just accepted.
