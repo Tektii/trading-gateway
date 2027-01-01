@@ -3,30 +3,35 @@
 //! The real provider runs behind the real `ProviderRegistry`, against a local
 //! server whose streams stay open until the test drops or refuses them.
 
+mod helpers;
+
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Json, Router};
 use futures_util::{StreamExt, stream};
+use helpers::oanda_order_json;
+use serde_json::{Value, json};
+use tektii_gateway_core::adapter::TradingAdapter;
 use tektii_gateway_core::config::ReconnectionConfig;
 use tektii_gateway_core::correlation::CorrelationStore;
 use tektii_gateway_core::models::TradingPlatform;
 use tektii_gateway_core::subscription::filter::SubscriptionFilter;
 use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManager};
 use tektii_gateway_core::websocket::messages::{
-    ConnectionEventType, DataStalenessEventType, WsMessage,
+    ConnectionEventType, DataStalenessEventType, OrderEventType, WsMessage,
 };
 use tektii_gateway_core::websocket::provider::{ProviderConfig, WebSocketProvider};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
-use tektii_gateway_oanda::{OandaCredentials, OandaWebSocketProvider};
-use tokio::sync::{Notify, mpsc};
+use tektii_gateway_oanda::{OandaAdapter, OandaCredentials, OandaWebSocketProvider};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const PLATFORM: TradingPlatform = TradingPlatform::OandaPractice;
@@ -79,7 +84,46 @@ async fn serve(State(endpoint): State<Arc<Endpoint>>) -> Response {
     Body::from_stream(stream::iter([first]).chain(until_cut)).into_response()
 }
 
+/// The account over REST: one order, open until `filled` is set.
+fn account(filled: &Arc<AtomicBool>) -> Router {
+    let order = |filled: bool| {
+        let state = if filled { "FILLED" } else { "PENDING" };
+        oanda_order_json(&json!({"state": state, "fillingTransactionID": "456"}))
+    };
+    let (listed, looked_up) = (Arc::clone(filled), Arc::clone(filled));
+    let fill = json!({
+        "id": "456",
+        "type": "ORDER_FILL",
+        "orderID": "123",
+        "instrument": SYMBOL,
+        "units": "10000",
+        "price": "1.09990",
+        "tradeOpened": {"tradeID": "801"},
+    });
+    let answer = |body: Value| get(move || async move { Json(body) });
+    Router::new()
+        .route(
+            "/orders",
+            get(move || async move {
+                let filled = listed.load(Ordering::SeqCst);
+                let open = if filled { vec![] } else { vec![order(false)] };
+                Json(json!({"orders": open}))
+            }),
+        )
+        .route(
+            "/orders/123",
+            get(move || async move {
+                Json(json!({"order": order(looked_up.load(Ordering::SeqCst))}))
+            }),
+        )
+        .route("/transactions/456", answer(json!({"transaction": fill})))
+        .route("/openPositions", answer(json!({"positions": []})))
+        .route("/openTrades", answer(json!({"trades": []})))
+}
+
 struct Gateway {
+    /// Set when the open order fills.
+    filled: Arc<AtomicBool>,
     prices: Arc<Endpoint>,
     transactions: Arc<Endpoint>,
     registry: Arc<ProviderRegistry>,
@@ -94,7 +138,9 @@ impl Gateway {
         price_endpoint.answer_with(prices);
         let transaction_endpoint = Endpoint::new(HEARTBEAT_LINE);
         transaction_endpoint.answer_with(transactions);
+        let filled = Arc::new(AtomicBool::new(false));
         let app = Router::new()
+            .nest("/v3/accounts/acc", account(&filled))
             .route(
                 "/v3/accounts/acc/pricing/stream",
                 get(serve).with_state(Arc::clone(&price_endpoint)),
@@ -124,6 +170,13 @@ impl Gateway {
         let credentials = OandaCredentials::new("test-token", "acc")
             .with_rest_url(&url)
             .with_stream_url(&url);
+        let adapter =
+            Arc::new(OandaAdapter::new(&credentials, broadcast::channel(16).0, PLATFORM).unwrap());
+        let router = adapter.event_router();
+        registry
+            .register_event_router(PLATFORM, router, adapter as Arc<dyn TradingAdapter>)
+            .await
+            .unwrap();
         let provider = OandaWebSocketProvider::new(&credentials, PLATFORM);
         let symbols = vec![SYMBOL.to_string()];
         let event_types = vec!["quote".to_string()];
@@ -143,6 +196,7 @@ impl Gateway {
             .unwrap();
 
         Self {
+            filled,
             prices: price_endpoint,
             transactions: transaction_endpoint,
             registry,
@@ -158,6 +212,10 @@ impl Gateway {
             .expect("strategy channel open");
         match message {
             WsMessage::QuoteData { .. } => "QUOTE",
+            WsMessage::Order {
+                event: OrderEventType::OrderFilled,
+                ..
+            } => "ORDER_FILLED",
             WsMessage::Connection { event, .. } => match event {
                 ConnectionEventType::BrokerDisconnected => "BROKER_DISCONNECTED",
                 ConnectionEventType::BrokerReconnected => "BROKER_RECONNECTED",
@@ -224,6 +282,19 @@ async fn a_lost_transaction_stream_is_reported_without_calling_prices_stale() {
     assert_eq!(gateway.next().await, "BROKER_DISCONNECTED");
     assert_eq!(gateway.next().await, "BROKER_RECONNECTED");
     assert!(gateway.stale().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_fill_missed_while_the_transaction_stream_was_down_is_reported_before_its_return() {
+    let mut gateway = Gateway::start(200, 200).await;
+    gateway.settle().await;
+
+    gateway.transactions.cut();
+    gateway.filled.store(true, Ordering::SeqCst);
+
+    assert_eq!(gateway.next().await, "BROKER_DISCONNECTED");
+    assert_eq!(gateway.next().await, "ORDER_FILLED");
+    assert_eq!(gateway.next().await, "BROKER_RECONNECTED");
 }
 
 #[tokio::test]

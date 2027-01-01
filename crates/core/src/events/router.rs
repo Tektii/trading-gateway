@@ -1621,12 +1621,22 @@ impl EventRouter {
     /// The missed events are sent BEFORE the Connected event so strategies
     /// can process missed fills before resuming normal operation.
     ///
-    /// Not called when a stream the provider reconnects by itself comes back (see
-    /// `ProviderStream`), so OANDA orders are not looked up then.
-    ///
     /// Only one reconciliation runs at a time — concurrent reconnect signals
     /// are skipped with a warning.
     pub async fn reconcile_after_reconnect(&self) {
+        self.reconcile_once(false).await;
+    }
+
+    /// Reconcile state after a stream that the provider reconnects by itself came back
+    /// (see `ProviderStream`), as [`Self::reconcile_after_reconnect`] does.
+    ///
+    /// Returns whether the state is now in sync. The caller tries again if not, so an
+    /// order that could not be looked up is then not reported as unknown.
+    pub(crate) async fn try_reconcile(&self) -> bool {
+        self.reconcile_once(true).await
+    }
+
+    async fn reconcile_once(&self, retried_on_failure: bool) -> bool {
         if self
             .reconciling
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1636,7 +1646,7 @@ impl EventRouter {
                 platform = ?self.platform,
                 "Reconciliation already in progress, skipping duplicate signal"
             );
-            return;
+            return false;
         }
 
         // Ensure the flag is cleared on all exit paths
@@ -1644,27 +1654,36 @@ impl EventRouter {
 
         let Some(adapter) = self.adapter.get() else {
             error!("Cannot reconcile: no adapter set. Call set_adapter() first.");
-            return;
+            return false;
         };
 
         self.reported_orders.clear();
         let mut missed = Vec::new();
-        let synced = self.reconcile(adapter, &mut missed).await;
+        let mut not_looked_up = Vec::new();
+        let synced = self
+            .reconcile(adapter, &mut missed, &mut not_looked_up)
+            .await;
+        if synced || !retried_on_failure {
+            missed.append(&mut not_looked_up);
+        }
         for message in missed {
             self.send_missed(message).await;
         }
         if synced {
             self.handle_connection_event(ConnectionEventType::Connected, None);
         }
+        synced
     }
 
     /// Bring the gateway's state up to date with the broker, adding what the strategies
-    /// must be told to `missed`. Returns whether it got to the end.
+    /// must be told to `missed`, and to `not_looked_up` for an order the broker gave no
+    /// answer about. Returns whether it got to the end.
     #[allow(clippy::too_many_lines)]
     async fn reconcile(
         &self,
         adapter: &Arc<dyn TradingAdapter>,
         missed: &mut Vec<WsMessage>,
+        not_looked_up: &mut Vec<WsMessage>,
     ) -> bool {
         // A position may have closed during the disconnect. Started first, as the
         // steps below give up when the broker does not answer.
@@ -1716,7 +1735,7 @@ impl EventRouter {
                     "Timed out querying order during reconciliation (5s)"
                 );
                 errors += 1;
-                missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
+                not_looked_up.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 continue;
             };
 
@@ -1816,7 +1835,7 @@ impl EventRouter {
                         error = %e,
                         "Failed to query order during reconciliation"
                     );
-                    missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
+                    not_looked_up.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
                 }
             }
         }
