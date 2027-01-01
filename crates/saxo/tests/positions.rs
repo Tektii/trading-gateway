@@ -1,6 +1,8 @@
 mod helpers;
 
-use helpers::{close_request, saxo_order_response_json, saxo_position_json, test_adapter};
+use helpers::{
+    close_request, saxo_order_response_json, saxo_position_json, sent_order, test_adapter,
+};
 use rust_decimal_macros::dec;
 use serde_json::json;
 use tektii_gateway_core::adapter::TradingAdapter;
@@ -188,5 +190,7 @@ async fn close_position_success() {
         .await
         .unwrap();
     assert_eq!(handle.id, "CLOSE-1");
-    assert_eq!(handle.status, OrderStatus::Filled);
+    let sent = sent_order(&server).await;
+    assert_eq!(sent["OrderDuration"]["DurationType"], "DayOrder");
+    assert_eq!(handle.status, OrderStatus::Open, "Saxo has not filled it");
 }

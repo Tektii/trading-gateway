@@ -728,7 +728,7 @@ mod tests {
             manual_order: false,
             account_key: "acc123".to_string(),
             order_duration: SaxoOrderDuration {
-                duration_type: "FillOrKill".to_string(),
+                duration_type: "DayOrder".to_string(),
             },
             order_price: None,
             stop_limit_price: None,
@@ -741,7 +741,7 @@ mod tests {
         assert_eq!(json["Uic"], 21);
         assert_eq!(json["AssetType"], "FxSpot");
         assert_eq!(json["ManualOrder"], false);
-        assert_eq!(json["OrderDuration"]["DurationType"], "FillOrKill");
+        assert_eq!(json["OrderDuration"]["DurationType"], "DayOrder");
         assert_eq!(json["ExternalReference"], "my-order-1");
         assert!(json.get("OrderPrice").is_none());
     }

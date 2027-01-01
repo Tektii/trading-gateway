@@ -856,12 +856,23 @@ impl SaxoAdapter {
         let info = self.resolve_symbol(&request.symbol)?;
         let saxo_type = Self::to_saxo_order_type(request.order_type);
 
-        let duration = if request.order_type == tektii_gateway_core::models::OrderType::Market {
-            SaxoOrderDuration {
-                duration_type: "FillOrKill".to_string(),
+        // Whatever was asked for: Saxo refuses a market order sent as `FillOrKill`.
+        let time_in_force = match request.order_type {
+            tektii_gateway_core::models::OrderType::Market => {
+                if matches!(
+                    request.time_in_force,
+                    tektii_gateway_core::models::TimeInForce::Ioc
+                        | tektii_gateway_core::models::TimeInForce::Fok
+                ) {
+                    warn!(
+                        symbol = %request.symbol,
+                        time_in_force = ?request.time_in_force,
+                        "Saxo market order sent as a day order — it may wait instead of being cancelled"
+                    );
+                }
+                tektii_gateway_core::models::TimeInForce::Day
             }
-        } else {
-            Self::to_saxo_duration(request.time_in_force)
+            _ => request.time_in_force,
         };
 
         // Saxo's docs say the reverse, but an order filled on SIM showed that `OrderPrice` is
@@ -893,7 +904,7 @@ impl SaxoAdapter {
             order_type: saxo_type.to_string(),
             manual_order: false,
             account_key: self.account_key.clone(),
-            order_duration: duration,
+            order_duration: Self::to_saxo_duration(time_in_force),
             order_price: order_price.and_then(|d| d.to_f64()),
             stop_limit_price: stop_limit_price.and_then(|d| d.to_f64()),
             trailing_stop_distance_to_market: trailing_stop_distance,
@@ -1078,17 +1089,12 @@ impl TradingAdapter for SaxoAdapter {
 
         let resp = result.map_err(GatewayError::from)?;
 
-        let status = if request.order_type == tektii_gateway_core::models::OrderType::Market {
-            tektii_gateway_core::models::OrderStatus::Filled
-        } else {
-            tektii_gateway_core::models::OrderStatus::Open
-        };
-
         Ok(OrderHandle {
             id: resp.order_id,
             client_order_id: request.client_order_id.clone(),
             correlation_id: None,
-            status,
+            // Accepted, not filled: the order's events report the fill.
+            status: tektii_gateway_core::models::OrderStatus::Open,
         })
     }
 
@@ -1394,9 +1400,7 @@ impl TradingAdapter for SaxoAdapter {
             order_type: "Market".to_string(),
             manual_order: false,
             account_key: self.account_key.clone(),
-            order_duration: SaxoOrderDuration {
-                duration_type: "FillOrKill".to_string(),
-            },
+            order_duration: Self::to_saxo_duration(tektii_gateway_core::models::TimeInForce::Day),
             order_price: None,
             stop_limit_price: None,
             trailing_stop_distance_to_market: None,
@@ -1421,7 +1425,8 @@ impl TradingAdapter for SaxoAdapter {
             id: resp.order_id,
             client_order_id: None,
             correlation_id: None,
-            status: tektii_gateway_core::models::OrderStatus::Filled,
+            // Accepted, not filled: the order's events report the fill.
+            status: tektii_gateway_core::models::OrderStatus::Open,
         })
     }
 

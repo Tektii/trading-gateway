@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use helpers::{
     forex_order, saxo_order_json, saxo_order_response_json, saxo_precheck_error_json,
-    saxo_precheck_ok_json, test_adapter, test_adapter_with_precheck,
+    saxo_precheck_ok_json, sent_order, test_adapter, test_adapter_with_precheck,
 };
 use rust_decimal_macros::dec;
 use serde_json::json;
@@ -35,7 +35,9 @@ async fn submit_market_order() {
     let request = forex_order("EURUSD:FxSpot", Side::Buy, OrderType::Market, dec!(100000));
     let handle = adapter.submit_order(&request).await.unwrap();
     assert_eq!(handle.id, "ORD-1");
-    assert_eq!(handle.status, OrderStatus::Filled);
+    let sent = sent_order(&server).await;
+    assert_eq!(sent["OrderDuration"]["DurationType"], "DayOrder");
+    assert_eq!(handle.status, OrderStatus::Open, "Saxo has not filled it");
 }
 
 /// The gateway does not link orders on Saxo, so both orders of a pair could fill.
