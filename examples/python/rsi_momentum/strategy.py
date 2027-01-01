@@ -58,6 +58,14 @@ The helper returns a full-precision quantity. The mock provider used in
 backtests accepts it as-is; real brokers (Alpaca, Oanda) require it
 rounded to the instrument's lot size before submitting.
 
+Order events
+------------
+The strategy changes state when the gateway accepts an order, so it trades
+without order events. ``STOP_LOSS_PCT`` and ``TAKE_PROFIT_PCT`` do need them:
+include ``order_update`` in the gateway's ``SUBSCRIPTIONS`` when you set either.
+Without it, the strategy cannot know that its stop-loss or take-profit closed
+the position, and a later exit would sell a position it no longer holds.
+
 Local run
 ---------
     pip install -e .
@@ -148,17 +156,14 @@ class Config:
 
 
 class StrategyState(Enum):
-    """Where the strategy is in its single-position lifecycle.
-
-    Using an enum instead of `has_position: bool + pending_order: bool`
-    avoids the ambiguous state where both are set (rejected order races,
-    cancel-before-ack) and makes the transitions explicit.
+    """Single-position lifecycle. Transitions are driven by a successful
+    order submit, because order events arrive only if the gateway's
+    subscription includes ``order_update``. When they do arrive, ``on_order``
+    uses them to correct the state.
     """
 
     FLAT = auto()
-    PENDING_ENTRY = auto()
     LONG = auto()
-    PENDING_EXIT = auto()
 
 
 class Zone(Enum):
@@ -281,9 +286,13 @@ class RsiMomentumStrategy:
         self._zone = Zone.UNKNOWN
         self._state = StrategyState.FLAT
         self._warmed_up = False
-        # Quantity of the open position, set on a clean entry submit and sold
-        # in full on exit. None while flat.
+        # Quantity of the open position, set on entry and sold in full on exit.
+        # Kept after an exit, so that an exit which fails later can restore it.
         self._position_qty: Decimal | None = None
+        # The latest entry and exit, to tell their events from those of the
+        # bracket SL/TP orders.
+        self._entry_order_id: str | None = None
+        self._exit_order_id: str | None = None
 
     async def warm_up(self, symbol: str) -> None:
         """Seed the Wilder RSI state from historical bars for ``symbol``.
@@ -389,7 +398,6 @@ class RsiMomentumStrategy:
         sl, tp = bracket_prices(
             entry_ref, self._cfg.stop_loss_pct, self._cfg.take_profit_pct
         )
-        self._state = StrategyState.PENDING_ENTRY
         log.info(
             "oversold on %s rsi=%s: submitting BUY qty=%s sl=%s tp=%s",
             symbol, rsi, quantity, sl, tp,
@@ -402,13 +410,15 @@ class RsiMomentumStrategy:
                 stop_loss=sl,
                 take_profit=tp,
             )
-            # Submit accepted — record the quantity so the exit can sell the
-            # whole position.
-            self._position_qty = quantity
-            log.info("order accepted id=%s status=%s", handle.id, handle.status)
         except OrderRejectedError as err:
             log.warning("order rejected code=%s message=%s", err.code, err.message)
-            self._state = StrategyState.FLAT
+            return  # rejected: stay FLAT
+        # Submit accepted — go LONG without waiting for a fill, and record the
+        # quantity so the exit can sell the whole position.
+        self._state = StrategyState.LONG
+        self._position_qty = quantity
+        self._entry_order_id = handle.id
+        log.info("order accepted id=%s status=%s -> LONG", handle.id, handle.status)
 
     async def _exit_long(self, *, symbol: str, rsi: Decimal) -> None:
         quantity = self._position_qty
@@ -417,7 +427,6 @@ class RsiMomentumStrategy:
         if quantity is None:
             log.error("exit requested on %s with no tracked quantity; staying LONG", symbol)
             return
-        self._state = StrategyState.PENDING_EXIT
         log.info(
             "overbought on %s rsi=%s: submitting SELL qty=%s",
             symbol, rsi, quantity,
@@ -428,36 +437,47 @@ class RsiMomentumStrategy:
                 side="sell",
                 quantity=quantity,
             )
-            log.info("order accepted id=%s status=%s", handle.id, handle.status)
         except OrderRejectedError as err:
             log.warning("order rejected code=%s message=%s", err.code, err.message)
-            self._state = StrategyState.LONG
+            return  # rejected: stay LONG, keep the remembered quantity
+        # Submit accepted — go FLAT.
+        self._state = StrategyState.FLAT
+        self._exit_order_id = handle.id
+        log.info("order accepted id=%s status=%s -> FLAT", handle.id, handle.status)
 
     def on_order(self, event: OrderEvent) -> None:
+        """Correct the state when an accepted order does not fill in full, or
+        when a bracket SL/TP closes the position.
+        """
         order = event.order
         log.info(
             "order %s id=%s symbol=%s side=%s qty=%s filled=%s status=%s",
             event.event, order.id, order.symbol, order.side,
             order.quantity, order.filled_quantity, order.status,
         )
-        # Bracket SL/TP child orders are managed by the gateway — we only
-        # drive our own state from the parent entry/exit orders.
-        if event.event == "ORDER_FILLED":
-            if order.side == "BUY" and self._state == StrategyState.PENDING_ENTRY:
-                self._state = StrategyState.LONG
-            elif order.side == "SELL" and self._state in (
-                StrategyState.PENDING_EXIT, StrategyState.LONG
+        ended_early = event.event in ("ORDER_REJECTED", "ORDER_CANCELLED", "ORDER_EXPIRED")
+        filled = Decimal(order.filled_quantity)
+        if order.id == self._entry_order_id:
+            if ended_early and self._state == StrategyState.LONG:
+                # Only the part that filled is held, if any.
+                self._state = StrategyState.LONG if filled else StrategyState.FLAT
+                self._position_qty = filled or None
+                log.warning("entry ended early -> %s", self._state.name)
+        elif order.id == self._exit_order_id:
+            if (
+                ended_early
+                and self._state == StrategyState.FLAT
+                and self._position_qty is not None
             ):
-                # SELL fills also arrive when the bracket SL or TP closes
-                # the position — treat either as "we're flat again."
-                self._state = StrategyState.FLAT
-                self._position_qty = None
-        elif event.event in ("ORDER_REJECTED", "ORDER_CANCELLED", "ORDER_EXPIRED"):
-            if self._state == StrategyState.PENDING_ENTRY:
-                self._state = StrategyState.FLAT
-                self._position_qty = None
-            elif self._state == StrategyState.PENDING_EXIT:
+                # The part that was not sold is still held.
                 self._state = StrategyState.LONG
+                self._position_qty -= filled
+                log.warning("exit ended early -> LONG")
+        elif event.event == "ORDER_FILLED" and order.side == "SELL":
+            # Not our exit, so a bracket SL or TP closed the position.
+            log.info("position closed by fill (likely bracket SL/TP) -> FLAT")
+            self._state = StrategyState.FLAT
+            self._position_qty = None
 
     async def run(self) -> None:
         log.info(
