@@ -175,15 +175,15 @@ impl CatchUp {
     fn start(&mut self) -> bool {
         self.retry_at = None;
         self.backoff.on_disconnect();
-        self.look_up()
+        self.look_up(true)
     }
 
-    fn look_up(&mut self) -> bool {
+    fn look_up(&mut self, first_try: bool) -> bool {
         let Some(router) = self.router.clone() else {
             return false;
         };
         self.lookup
-            .spawn(async move { router.try_reconcile().await });
+            .spawn(async move { router.try_reconcile(first_try).await });
         true
     }
 
@@ -213,7 +213,7 @@ impl CatchUp {
         if let Some(retry_at) = self.retry_at {
             tokio::time::sleep_until(retry_at).await;
             self.retry_at = None;
-            self.look_up();
+            self.look_up(false);
         }
         let Some(result) = self.lookup.join_next().await else {
             return pending().await;
@@ -894,7 +894,7 @@ impl ProviderRegistry {
                                 Some(event) => Some(event),
                                 None => stream.recv().await,
                             }
-                        }, if !(closed && catch_up.is_running()) => {
+                        }, if !(closed && waiting.is_empty() && catch_up.is_running()) => {
                             if let Some(envelope) = msg {
                                 if catch_up.holds(&envelope) {
                                     catch_up.held.push_back(envelope);

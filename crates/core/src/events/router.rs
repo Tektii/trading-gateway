@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::stream::StreamExt;
 
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -131,6 +131,9 @@ pub struct EventRouter {
 
     /// What the last reconciliation told the strategies about each order.
     reported_orders: DashMap<String, ReportedOrder>,
+
+    /// Orders the last reconciliation told the strategies it could not look up.
+    unknown_orders: DashSet<String>,
 
     /// Count of order events processed.
     order_events_processed: AtomicU64,
@@ -291,6 +294,7 @@ impl EventRouter {
             adapter: OnceLock::new(),
             strategies: OnceLock::new(),
             reported_orders: DashMap::new(),
+            unknown_orders: DashSet::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -321,6 +325,7 @@ impl EventRouter {
             adapter: OnceLock::new(),
             strategies: OnceLock::new(),
             reported_orders: DashMap::new(),
+            unknown_orders: DashSet::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -1624,19 +1629,15 @@ impl EventRouter {
     /// Only one reconciliation runs at a time — concurrent reconnect signals
     /// are skipped with a warning.
     pub async fn reconcile_after_reconnect(&self) {
-        self.reconcile_once(false).await;
+        self.try_reconcile(true).await;
     }
 
     /// Reconcile state after a stream that the provider reconnects by itself came back
     /// (see `ProviderStream`), as [`Self::reconcile_after_reconnect`] does.
     ///
-    /// Returns whether the state is now in sync. The caller tries again if not, so an
-    /// order that could not be looked up is then not reported as unknown.
-    pub(crate) async fn try_reconcile(&self) -> bool {
-        self.reconcile_once(true).await
-    }
-
-    async fn reconcile_once(&self, retried_on_failure: bool) -> bool {
+    /// Returns whether the state is now in sync. If not, the caller can try again, with
+    /// `first_try` unset so that strategies are not told twice of what the last one found.
+    pub(crate) async fn try_reconcile(&self, first_try: bool) -> bool {
         if self
             .reconciling
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1657,15 +1658,12 @@ impl EventRouter {
             return false;
         };
 
-        self.reported_orders.clear();
-        let mut missed = Vec::new();
-        let mut not_looked_up = Vec::new();
-        let synced = self
-            .reconcile(adapter, &mut missed, &mut not_looked_up)
-            .await;
-        if synced || !retried_on_failure {
-            missed.append(&mut not_looked_up);
+        if first_try {
+            self.reported_orders.clear();
+            self.unknown_orders.clear();
         }
+        let mut missed = Vec::new();
+        let synced = self.reconcile(adapter, &mut missed).await;
         for message in missed {
             self.send_missed(message).await;
         }
@@ -1676,14 +1674,12 @@ impl EventRouter {
     }
 
     /// Bring the gateway's state up to date with the broker, adding what the strategies
-    /// must be told to `missed`, and to `not_looked_up` for an order the broker gave no
-    /// answer about. Returns whether it got to the end.
+    /// must be told to `missed`. Returns whether it got to the end.
     #[allow(clippy::too_many_lines)]
     async fn reconcile(
         &self,
         adapter: &Arc<dyn TradingAdapter>,
         missed: &mut Vec<WsMessage>,
-        not_looked_up: &mut Vec<WsMessage>,
     ) -> bool {
         // A position may have closed during the disconnect. Started first, as the
         // steps below give up when the broker does not answer.
@@ -1735,7 +1731,7 @@ impl EventRouter {
                     "Timed out querying order during reconciliation (5s)"
                 );
                 errors += 1;
-                not_looked_up.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
+                missed.extend(cached.and_then(|c| self.not_looked_up(&c)));
                 continue;
             };
 
@@ -1835,7 +1831,7 @@ impl EventRouter {
                         error = %e,
                         "Failed to query order during reconciliation"
                     );
-                    not_looked_up.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
+                    missed.extend(cached.and_then(|c| self.not_looked_up(&c)));
                 }
             }
         }
@@ -1943,6 +1939,13 @@ impl EventRouter {
         }
     }
 
+    /// The message for an order that could not be looked up, unless one was sent before.
+    fn not_looked_up(&self, order: &CachedOrder) -> Option<WsMessage> {
+        self.unknown_orders
+            .insert(order.order_id.clone())
+            .then(|| self.unknown_order(order, LOOKUP_FAILED))
+    }
+
     /// The message for an order that the gateway cannot tell the fate of.
     fn unknown_order(&self, order: &CachedOrder, what: &str) -> WsMessage {
         // Kept: the new stream may still bring the event that settles it.
@@ -1982,13 +1985,15 @@ impl EventRouter {
     /// Whether the last reconciliation already told strategies of this event.
     ///
     /// The new stream is open before the orders are looked up, so a change in between
-    /// is found by the lookup and then arrives on the stream as well.
+    /// is found by the lookup and then arrives on the stream as well. A fill larger than
+    /// the lookup found is news: OANDA does not give what a cancelled order had filled.
     pub(crate) fn is_already_reported(&self, event: OrderEventType, order: &Order) -> bool {
         self.reported_orders.get(&order.id).is_some_and(|reported| {
-            if event == OrderEventType::OrderPartiallyFilled {
-                order.filled_quantity <= reported.filled
-            } else {
-                event.ends_order() && reported.ended
+            let same_fill = order.filled_quantity <= reported.filled;
+            match event {
+                OrderEventType::OrderPartiallyFilled => same_fill,
+                OrderEventType::OrderFilled => reported.ended && same_fill,
+                _ => event.ends_order() && reported.ended,
             }
         })
     }

@@ -696,6 +696,9 @@ impl Fixture {
                 WsMessage::Connection { event, .. } => format!("{event:?}"),
                 WsMessage::Order { event, order, .. } => format!("{event:?} {}", order.id),
                 WsMessage::QuoteData { .. } => "Quote".to_string(),
+                WsMessage::Error { details, .. } => {
+                    format!("Unknown {}", details.unwrap()["order_id"].as_str().unwrap())
+                }
                 other => panic!("unexpected message {other:?}"),
             });
         }
@@ -783,16 +786,11 @@ async fn prices_pass_and_order_events_wait_while_missed_orders_are_looked_up() {
     );
 }
 
-/// The strategy is not told that the broker is back, nor that an order is lost, while the
-/// gateway is still to ask again.
 #[tokio::test]
 async fn a_lookup_that_failed_is_tried_again_before_the_broker_is_called_back() {
     for broker in [
         entry_filled().with_get_orders_error(unavailable()),
         entry_filled().with_get_positions_error(unavailable()),
-        entry_filled()
-            .with_get_order_error(unavailable())
-            .with_get_orders_error(unavailable()),
     ] {
         let mut f = Fixture::new(broker, &[]).await;
         f.track(ENTRY).await;
@@ -811,7 +809,66 @@ async fn a_lookup_that_failed_is_tried_again_before_the_broker_is_called_back() 
             ]
         );
         assert_eq!(f.adapter.order_listings() - listings, 2);
+
+        // The first try found this fill. The stream can bring it after the second.
+        let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+        f.send(order_message(OrderEventType::OrderFilled, filled));
+        assert!(f.told().await.is_empty(), "the fill was reported");
     }
+}
+
+/// The stream may stop for good before the order can be looked up again, so the strategy
+/// is told at once that its fate is unknown, but not at every try.
+#[tokio::test]
+async fn an_order_that_cannot_be_looked_up_is_reported_once_as_unknown() {
+    let broker = entry_filled()
+        .with_get_order_error(unavailable())
+        .with_get_order_error(unavailable())
+        .with_get_orders_error(unavailable())
+        .with_get_positions_error(unavailable());
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "Unknown entry-1",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+/// OANDA fills part of an order and cancels the rest, and then reports the order as
+/// cancelled without saying that any of it filled.
+#[tokio::test]
+async fn a_fill_that_the_lookup_did_not_find_is_not_taken_for_a_repeat() {
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Cancelled, dec!(0)))
+        .with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(4));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    let cancelled = order(ENTRY, OrderStatus::Cancelled, dec!(4));
+    f.send(order_message(OrderEventType::OrderCancelled, cancelled));
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderCancelled entry-1",
+            "BrokerReconnected",
+            "OrderFilled entry-1"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -861,8 +918,12 @@ async fn a_provider_lost_during_the_lookup_is_reconnected_after_it() {
     let mut f = Fixture::new(broker, &[]).await;
     f.track(ENTRY).await;
 
-    f.lose_transactions();
-    f.restore_transactions();
+    for _ in 0..2 {
+        f.lose_transactions();
+        f.restore_transactions();
+    }
+    let new = order("new", OrderStatus::Open, dec!(0));
+    f.send(order_message(OrderEventType::OrderCreated, new));
     f.stream = None;
 
     assert_eq!(
@@ -872,6 +933,10 @@ async fn a_provider_lost_during_the_lookup_is_reconnected_after_it() {
             "OrderFilled entry-1",
             "BrokerReconnected",
             "BrokerDisconnected",
+            "BrokerReconnected",
+            "OrderCreated new",
+            "BrokerDisconnected",
+            "Unknown new",
             "BrokerReconnected"
         ]
     );
