@@ -784,13 +784,26 @@ async def test_exit_that_fails_after_the_next_entry_adds_to_the_position(
     assert strat._position_qty == entered + Decimal("100.00")
 
 
+@pytest.mark.parametrize("entry_completes", [False, True])
+@pytest.mark.parametrize(
+    ("sold", "state", "left"),
+    [
+        ("40.00", StrategyState.LONG, Decimal("60.00")),
+        # A broker that takes its fee from the units bought leaves less to sell.
+        ("99.75", StrategyState.FLAT, Decimal(0)),
+    ],
+)
 @pytest.mark.asyncio
 @respx.mock(base_url="http://localhost:8080")
-async def test_partly_filled_entry_outlives_its_first_bracket_fill(
+async def test_bracket_fill_takes_off_only_what_it_sold(
     respx_mock: respx.MockRouter,
+    entry_completes: bool,
+    sold: str,
+    state: StrategyState,
+    left: Decimal,
 ) -> None:
     """Each partial fill of an entry can have its own stop-loss. When the first
-    one sells, the rest of the entry is still on its way.
+    one sells, the rest of the entry is still held or on its way.
     """
     respx_mock.get("/v1/account").mock(return_value=httpx.Response(200, json=_account()))
     _mock_capabilities(respx_mock)
@@ -802,13 +815,12 @@ async def test_partly_filled_entry_outlives_its_first_bracket_fill(
         await strat._enter_long(
             symbol="EUR/USD", entry_ref=Decimal("85"), rsi=Decimal("25")
         )
-        strat.on_order(
-            _order_event("ORDER_PARTIALLY_FILLED", "BUY", order_id="buy_1", filled="40.00")
-        )
-        strat.on_order(_order_event("ORDER_FILLED", "SELL", order_id="sl_1", filled="40.00"))
+        entry_event = "ORDER_FILLED" if entry_completes else "ORDER_PARTIALLY_FILLED"
+        strat.on_order(_order_event(entry_event, "BUY", order_id="buy_1", filled=sold))
+        strat.on_order(_order_event("ORDER_FILLED", "SELL", order_id="sl_1", filled=sold))
 
-    assert strat._state == StrategyState.LONG
-    assert strat._position_qty == Decimal("60.00")
+    assert strat._state == state
+    assert strat._position_qty == left
 
 
 @pytest.mark.asyncio

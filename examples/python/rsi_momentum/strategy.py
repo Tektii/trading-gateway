@@ -103,6 +103,10 @@ from tektii import (
 # of the provider's history.
 WARMUP_MARGIN_BARS = 5
 
+# A position counts as closed when a bracket SL/TP leaves less than this share
+# of it — more than a broker's fee, less than a real part of the position.
+BRACKET_FEE_TOLERANCE = Decimal("0.01")
+
 log = logging.getLogger("rsi_momentum")
 
 
@@ -487,11 +491,14 @@ class RsiMomentumStrategy:
                 )
                 log.info("order ended early -> %s qty=%s", self._state.name, self._position_qty)
         elif event.event == "ORDER_FILLED" and order.side == "SELL":
-            # Not our exit, so a bracket SL or TP sold. That closes the position,
-            # unless an order of ours is still open.
-            self._set_position(
-                self._position_qty - filled if self._open_orders else Decimal(0)
-            )
+            # Not our exit, so a bracket SL or TP sold. An entry that filled in
+            # parts can have several, so take off only what this one sold.
+            left = self._position_qty - filled
+            # Some brokers take their fee from the units bought, so the last SL
+            # or TP sells a little less than was counted. That is no position.
+            if 0 < left < self._position_qty * BRACKET_FEE_TOLERANCE:
+                left = Decimal(0)
+            self._set_position(left)
             log.info("bracket SL/TP filled -> %s qty=%s", self._state.name, self._position_qty)
 
     async def run(self) -> None:
