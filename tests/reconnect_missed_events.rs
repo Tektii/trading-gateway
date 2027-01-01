@@ -886,30 +886,77 @@ async fn missed_events_are_sent_while_the_other_stream_is_still_down() {
     }
 }
 
+/// Another drop during the lookup is the same outage: the strategy must not act as if the
+/// broker were back before the orders of the second gap are looked up.
 #[tokio::test]
-async fn a_stream_lost_during_the_lookup_is_reported_after_it_and_looked_up_again() {
+async fn a_stream_lost_again_during_the_lookup_is_looked_up_again_before_its_return() {
     let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
     let mut f = Fixture::new(broker, &[]).await;
     f.track(ENTRY).await;
     assert!(f.told().await.is_empty(), "the first load is over");
     let listings = f.adapter.order_listings();
 
-    for _ in 0..2 {
-        f.lose_transactions();
-        f.restore_transactions();
-    }
+    f.lose_transactions();
+    f.restore_transactions();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    f.lose_transactions();
+    assert_eq!(
+        f.told().await,
+        ["BrokerDisconnected", "OrderFilled entry-1"]
+    );
+
+    f.restore_transactions();
+    assert_eq!(f.told().await, ["BrokerReconnected"]);
+    assert_eq!(f.adapter.order_listings() - listings, 2);
+}
+
+#[tokio::test]
+async fn a_stream_lost_and_back_during_the_lookup_is_one_outage() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+    let listings = f.adapter.order_listings();
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    f.lose_transactions();
+    f.restore_transactions();
 
     assert_eq!(
         f.told().await,
         [
             "BrokerDisconnected",
             "OrderFilled entry-1",
-            "BrokerReconnected",
-            "BrokerDisconnected",
             "BrokerReconnected"
         ]
     );
     assert_eq!(f.adapter.order_listings() - listings, 2);
+}
+
+#[tokio::test]
+async fn an_event_from_before_what_the_lookup_found_is_not_sent_after_it() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let created = order(ENTRY, OrderStatus::Open, dec!(0));
+    f.send(order_message(OrderEventType::OrderCreated, created));
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+    assert!(f.router.state_manager().get_order(ENTRY).is_none());
 }
 
 #[tokio::test]
@@ -931,9 +978,6 @@ async fn a_provider_lost_during_the_lookup_is_reconnected_after_it() {
         [
             "BrokerDisconnected",
             "OrderFilled entry-1",
-            "BrokerReconnected",
-            "BrokerDisconnected",
-            "BrokerReconnected",
             "OrderCreated new",
             "BrokerDisconnected",
             "Unknown new",

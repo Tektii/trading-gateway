@@ -26,6 +26,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::adapter::TradingAdapter;
+use crate::circuit_breaker::without_counting_failures;
 use crate::config::ReconnectionConfig;
 use crate::correlation::CorrelationStore;
 use crate::events::router::EventRouter;
@@ -145,8 +146,8 @@ impl StreamOutage {
 
 /// The lookup of what happened to orders while the transaction stream was down.
 ///
-/// It runs beside the event loop, so that prices still reach strategies. Everything else
-/// is held until it ends: it and the stream can both bring the same event.
+/// It runs beside the event loop, so that prices still reach strategies. Other events
+/// are held until it ends: it and the stream can both bring the same one.
 struct CatchUp {
     /// `None` when the platform has no router, and so nothing to look up.
     router: Option<Arc<EventRouter>>,
@@ -154,6 +155,12 @@ struct CatchUp {
     held: VecDeque<ProviderEvent>,
     backoff: ReconnectionHandler,
     retry_at: Option<tokio::time::Instant>,
+    /// Whether the next lookup is the first since strategies were last told that the
+    /// broker is back.
+    first_try: bool,
+    stream_is_up: bool,
+    /// The stream was lost and came back during the lookup, which may have missed that.
+    look_up_again: bool,
 }
 
 impl CatchUp {
@@ -168,23 +175,51 @@ impl CatchUp {
                 ..config.clone()
             }),
             retry_at: None,
+            first_try: true,
+            stream_is_up: true,
+            look_up_again: false,
         }
     }
 
-    /// Start the lookup now that the stream is back. Returns whether there is one.
-    fn start(&mut self) -> bool {
+    /// Note that the stream is down. Its return starts the next lookup.
+    fn stream_lost(&mut self) {
+        self.stream_is_up = false;
+        self.look_up_again = false;
         self.retry_at = None;
-        self.backoff.on_disconnect();
-        self.look_up(true)
     }
 
-    fn look_up(&mut self, first_try: bool) -> bool {
-        let Some(router) = self.router.clone() else {
+    /// Look up what the stream missed, now that it is back. Returns whether it can be.
+    fn stream_returned(&mut self) -> bool {
+        if self.router.is_none() {
             return false;
-        };
-        self.lookup
-            .spawn(async move { router.try_reconcile(first_try).await });
+        }
+        self.stream_is_up = true;
+        self.retry_at = None;
+        self.backoff.on_disconnect();
+        if self.is_running() {
+            self.look_up_again = true;
+        } else {
+            self.look_up();
+        }
         true
+    }
+
+    /// Note that the whole provider was reconnected, which looks up orders as well.
+    fn provider_reconnected(&mut self) {
+        self.stream_lost();
+        self.first_try = true;
+    }
+
+    fn look_up(&mut self) {
+        let Some(router) = self.router.clone() else {
+            return;
+        };
+        let first_try = std::mem::take(&mut self.first_try);
+        // The adapter's breaker stops all trading until it is reset by hand, and this
+        // can fail many times over in one outage.
+        self.lookup.spawn(without_counting_failures(async move {
+            router.try_reconcile(first_try).await
+        }));
     }
 
     fn is_running(&self) -> bool {
@@ -193,27 +228,22 @@ impl CatchUp {
 
     /// Whether an event must wait for the lookup to end.
     fn holds(&self, event: &ProviderEvent) -> bool {
-        let is_price = event.stream.map_or_else(
-            || {
-                matches!(
-                    event.msg,
-                    WsMessage::QuoteData { .. } | WsMessage::Candle { .. }
-                )
-            },
-            |stream| stream == ProviderStream::Prices,
+        let is_price = matches!(
+            event.msg,
+            WsMessage::QuoteData { .. } | WsMessage::Candle { .. }
         );
-        self.is_running() && !is_price
+        self.is_running() && event.stream.is_none() && !is_price
     }
 
-    /// Wait for the lookup to end, starting it first if it is to be tried again.
-    /// Returns whether it succeeded. If not, it is tried again at the next call.
+    /// Wait for the lookup to end, starting it first if it is to be tried again. Returns
+    /// whether strategies can be told that the stream is back.
     ///
     /// Can be dropped and called again without losing anything.
     async fn ended(&mut self) -> bool {
         if let Some(retry_at) = self.retry_at {
             tokio::time::sleep_until(retry_at).await;
             self.retry_at = None;
-            self.look_up(false);
+            self.look_up();
         }
         let Some(result) = self.lookup.join_next().await else {
             return pending().await;
@@ -222,6 +252,13 @@ impl CatchUp {
             error!(error = %e, "Lookup of missed orders stopped");
             false
         });
+        if !self.stream_is_up {
+            return false;
+        }
+        if std::mem::take(&mut self.look_up_again) {
+            self.retry_at = Some(tokio::time::Instant::now());
+            return false;
+        }
         if !synced && let Some(delay) = self.backoff.next_backoff() {
             warn!(
                 delay_ms = delay.as_millis(),
@@ -229,6 +266,7 @@ impl CatchUp {
             );
             self.retry_at = Some(tokio::time::Instant::now() + delay);
         }
+        self.first_try = synced;
         synced
     }
 }
@@ -873,10 +911,13 @@ impl ProviderRegistry {
                             info!(platform = %platform, "Platform task received shutdown signal");
                             break 'outer;
                         }
-                        // Not tried again before the events held last time are handled.
-                        synced = catch_up.ended(), if waiting.is_empty() => {
+                        // Not tried again before the events held last time are handled, nor
+                        // once the provider is lost: reconnecting it looks up orders too.
+                        back = catch_up.ended(),
+                            if waiting.is_empty() && (!closed || catch_up.is_running()) =>
+                        {
                             waiting = std::mem::take(&mut catch_up.held);
-                            if synced {
+                            if back {
                                 Self::apply_stream_change(
                                     ProviderStream::Transactions,
                                     ConnectionEventType::BrokerReconnected,
@@ -912,12 +953,13 @@ impl ProviderRegistry {
                                     (changed, &event)
                                 {
                                     if changed == ProviderStream::Transactions {
-                                        catch_up.retry_at = None;
-                                        let back = *event == ConnectionEventType::BrokerReconnected
-                                            && outage.lock().await.down.contains(&changed);
-                                        // Strategies are told that it is back once they
-                                        // have been told what it missed.
-                                        if back && catch_up.start() {
+                                        if *event != ConnectionEventType::BrokerReconnected {
+                                            catch_up.stream_lost();
+                                        } else if outage.lock().await.down.contains(&changed)
+                                            && catch_up.stream_returned()
+                                        {
+                                            // Strategies are told that it is back once they
+                                            // have been told what it missed.
                                             continue;
                                         }
                                     }
@@ -1114,7 +1156,7 @@ impl ProviderRegistry {
                                     }
                                 }
                             } else if catch_up.is_running() {
-                                // Reconnecting looks up orders too: one at a time.
+                                // Only one lookup runs at a time.
                                 closed = true;
                             } else {
                                 warn!(platform = %platform, "Platform stream closed");
@@ -1263,7 +1305,7 @@ impl ProviderRegistry {
 
                             stream = new_stream;
                             *outage.lock().await = StreamOutage::default();
-                            catch_up.retry_at = None;
+                            catch_up.provider_reconnected();
 
                             // Trigger reconciliation (catches fills during gap)
                             let router = {
@@ -1418,6 +1460,11 @@ impl ProviderRegistry {
                     tracked_parent: router.parent_order_id_for(&order.id, order.status),
                     already_reported: router.is_already_reported(*event_type, order),
                 };
+                // Older than what the reconciliation found, so it would undo that.
+                let is_fill = matches!(event_type, OrderEventType::OrderPartiallyFilled);
+                if routed.already_reported && !is_fill && !event_type.ends_order() {
+                    return routed;
+                }
 
                 router
                     .handle_order_event_with_position(

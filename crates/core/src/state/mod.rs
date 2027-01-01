@@ -163,6 +163,13 @@ impl StateManager {
         self.load_from_provider(orders, positions);
     }
 
+    /// Go on tracking orders that [`Self::sync_from_provider`] dropped.
+    pub fn keep_orders(&self, orders: Vec<CachedOrder>) {
+        for order in orders {
+            self.orders.entry(order.order_id.clone()).or_insert(order);
+        }
+    }
+
     /// Add provider data to what is cached (on the first connection).
     ///
     /// Nothing is cleared: a strategy can place orders before the gateway connects,

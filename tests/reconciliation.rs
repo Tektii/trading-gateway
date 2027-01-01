@@ -46,6 +46,40 @@ fn setup() -> (
     (router, rx, state_manager)
 }
 
+/// An order can end after it is looked up and before the open orders are listed. If its
+/// event is missed too, only the next lookup can find it.
+#[tokio::test]
+async fn an_order_that_ended_between_its_lookup_and_the_listing_is_looked_up_next_time() {
+    let (router, mut rx, state_manager) = setup();
+    let order = |status, filled_quantity| Order {
+        id: "order-1".into(),
+        status,
+        filled_quantity,
+        ..test_order()
+    };
+    let open = order(OrderStatus::Open, Decimal::ZERO);
+    state_manager.upsert_order(&open);
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(open)
+        .with_empty_order_listing_first();
+    let broker = Arc::new(broker);
+    let adapter = Arc::clone(&broker) as Arc<dyn TradingAdapter>;
+    assert!(router.set_adapter(adapter).is_ok());
+
+    router.reconcile_after_reconnect().await;
+    broker.set_order(order(OrderStatus::Filled, dec!(1)));
+    router.reconcile_after_reconnect().await;
+
+    let messages = std::iter::from_fn(|| rx.try_recv().ok());
+    let events: Vec<_> = messages
+        .filter_map(|message| match message {
+            WsMessage::Order { event, .. } => Some(event),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events, [OrderEventType::OrderFilled]);
+}
+
 #[tokio::test]
 async fn missed_fill_detected_and_state_updated() {
     let (router, mut rx, state_manager) = setup();

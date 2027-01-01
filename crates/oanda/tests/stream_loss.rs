@@ -84,13 +84,15 @@ async fn serve(State(endpoint): State<Arc<Endpoint>>) -> Response {
     Body::from_stream(stream::iter([first]).chain(until_cut)).into_response()
 }
 
-/// The account over REST: one order, open until `filled` is set.
-fn account(filled: &Arc<AtomicBool>) -> Router {
+/// The account over REST: one order, open until `filled` is set. The next `refusals`
+/// requests for its positions are refused.
+fn account(filled: &Arc<AtomicBool>, refusals: &Arc<AtomicU16>) -> Router {
     let order = |filled: bool| {
         let state = if filled { "FILLED" } else { "PENDING" };
         oanda_order_json(&json!({"state": state, "fillingTransactionID": "456"}))
     };
     let (listed, looked_up) = (Arc::clone(filled), Arc::clone(filled));
+    let refusals = Arc::clone(refusals);
     let fill = json!({
         "id": "456",
         "type": "ORDER_FILL",
@@ -117,13 +119,25 @@ fn account(filled: &Arc<AtomicBool>) -> Router {
             }),
         )
         .route("/transactions/456", answer(json!({"transaction": fill})))
-        .route("/openPositions", answer(json!({"positions": []})))
+        .route(
+            "/openPositions",
+            get(move || async move {
+                let one_less = |left: u16| left.checked_sub(1);
+                let refused =
+                    refusals.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+                match refused {
+                    Ok(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    Err(_) => Json(json!({"positions": []})).into_response(),
+                }
+            }),
+        )
         .route("/openTrades", answer(json!({"trades": []})))
 }
 
 struct Gateway {
     /// Set when the open order fills.
     filled: Arc<AtomicBool>,
+    refusals: Arc<AtomicU16>,
     prices: Arc<Endpoint>,
     transactions: Arc<Endpoint>,
     registry: Arc<ProviderRegistry>,
@@ -139,8 +153,9 @@ impl Gateway {
         let transaction_endpoint = Endpoint::new(HEARTBEAT_LINE);
         transaction_endpoint.answer_with(transactions);
         let filled = Arc::new(AtomicBool::new(false));
+        let refusals = Arc::new(AtomicU16::new(0));
         let app = Router::new()
-            .nest("/v3/accounts/acc", account(&filled))
+            .nest("/v3/accounts/acc", account(&filled, &refusals))
             .route(
                 "/v3/accounts/acc/pricing/stream",
                 get(serve).with_state(Arc::clone(&price_endpoint)),
@@ -158,7 +173,10 @@ impl Gateway {
             Arc::clone(&manager),
             SubscriptionFilter::new(&[]),
             CancellationToken::new(),
-            ReconnectionConfig::default(),
+            ReconnectionConfig {
+                initial_backoff: Duration::from_millis(1),
+                ..ReconnectionConfig::default()
+            },
             Arc::new(CorrelationStore::new()),
         ));
         let (tx, strategy) = mpsc::channel(1024);
@@ -197,6 +215,7 @@ impl Gateway {
 
         Self {
             filled,
+            refusals,
             prices: price_endpoint,
             transactions: transaction_endpoint,
             registry,
@@ -288,6 +307,22 @@ async fn a_lost_transaction_stream_is_reported_without_calling_prices_stale() {
 async fn a_fill_missed_while_the_transaction_stream_was_down_is_reported_before_its_return() {
     let mut gateway = Gateway::start(200, 200).await;
     gateway.settle().await;
+
+    gateway.transactions.cut();
+    gateway.filled.store(true, Ordering::SeqCst);
+
+    assert_eq!(gateway.next().await, "BROKER_DISCONNECTED");
+    assert_eq!(gateway.next().await, "ORDER_FILLED");
+    assert_eq!(gateway.next().await, "BROKER_RECONNECTED");
+}
+
+/// The adapter's circuit breaker opens at three failures, stops all trading, and needs a
+/// manual reset. Trying one lookup again and again must not open it.
+#[tokio::test]
+async fn a_lookup_that_oanda_keeps_refusing_does_not_open_the_circuit_breaker() {
+    let mut gateway = Gateway::start(200, 200).await;
+    gateway.settle().await;
+    gateway.refusals.store(5, Ordering::SeqCst);
 
     gateway.transactions.cut();
     gateway.filled.store(true, Ordering::SeqCst);

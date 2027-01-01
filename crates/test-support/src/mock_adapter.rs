@@ -135,6 +135,12 @@ impl MockTradingAdapter {
         self
     }
 
+    /// Change what `get_order()` and `get_orders()` return for an order.
+    pub fn set_order(&self, order: Order) {
+        let mut orders = self.orders.lock().expect("lock");
+        orders.insert(order.id.clone(), order);
+    }
+
     /// Add a position that `get_positions()` will return.
     #[must_use]
     pub fn with_position(self, position: Position) -> Self {

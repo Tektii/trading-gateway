@@ -1704,6 +1704,7 @@ impl EventRouter {
         // Orders whose OCO group is now to be cancelled, once it is known which others
         // of the group ended too.
         let mut ended_oco_orders = Vec::new();
+        let mut still_working = Vec::new();
 
         // Bounded to 10 concurrent requests to avoid overwhelming the broker API
         let fetch_results: Vec<_> =
@@ -1759,6 +1760,9 @@ impl EventRouter {
                         .state_manager
                         .get_order(&order_id)
                         .is_some_and(|c| c.replaced);
+                    if !provider_order.status.is_terminal() {
+                        still_working.push(order_id.clone());
+                    }
                     let changes = Self::missed_changes(cached.as_ref(), &provider_order);
                     if changes.is_empty() {
                         continue;
@@ -1873,7 +1877,15 @@ impl EventRouter {
                 .iter()
                 .any(|position| limit_close::closes(&change.symbol, exit_side, position))
         });
+        // One that ended after it was looked up is not listed. Kept, it is settled by its
+        // event or, if the stream was lost again first, by the next lookup.
+        still_working.retain(|id| !open_orders.iter().any(|order| order.id == *id));
+        let unlisted: Vec<_> = still_working
+            .iter()
+            .filter_map(|id| self.state_manager.get_order(id))
+            .collect();
         self.sync_state_from_provider(open_orders, positions);
+        self.state_manager.keep_orders(unlisted);
         for (change, side) in closed {
             self.cancel_exits_of_closed_position(&change.symbol, side, &change.id)
                 .await;
@@ -1987,13 +1999,15 @@ impl EventRouter {
     /// The new stream is open before the orders are looked up, so a change in between
     /// is found by the lookup and then arrives on the stream as well. A fill larger than
     /// the lookup found is news: OANDA does not give what a cancelled order had filled.
+    /// So is a change to an order that is still working, but not that it was created.
     pub(crate) fn is_already_reported(&self, event: OrderEventType, order: &Order) -> bool {
         self.reported_orders.get(&order.id).is_some_and(|reported| {
             let same_fill = order.filled_quantity <= reported.filled;
             match event {
                 OrderEventType::OrderPartiallyFilled => same_fill,
                 OrderEventType::OrderFilled => reported.ended && same_fill,
-                _ => event.ends_order() && reported.ended,
+                OrderEventType::OrderCreated | OrderEventType::BracketOrderCreated => true,
+                _ => reported.ended,
             }
         })
     }
