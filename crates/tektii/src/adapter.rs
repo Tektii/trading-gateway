@@ -316,6 +316,7 @@ impl TradingAdapter for TektiiAdapter {
     async fn submit_order(&self, request: &OrderRequest) -> GatewayResult<OrderHandle> {
         // Preserve oco_group_id from request (engine doesn't track this)
         let oco_group_id = request.oco_group_id.clone();
+        let oco_join = self.state_manager.take_oco_join();
 
         // Convert request to engine format (validates unsupported features)
         let engine_request = conversions::order_request_to_engine(request)?;
@@ -338,7 +339,8 @@ impl TradingAdapter for TektiiAdapter {
         let handle = conversions::engine_order_handle_to_api(&engine_handle);
 
         if let Some(ref group_id) = oco_group_id {
-            self.state_manager.add_to_oco_group(&handle.id, group_id);
+            self.state_manager
+                .add_submitted_to_oco_group(&handle.id, group_id, oco_join);
         }
 
         Ok(handle)

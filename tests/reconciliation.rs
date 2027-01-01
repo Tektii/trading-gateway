@@ -864,3 +864,27 @@ async fn an_oco_group_id_can_be_used_again_once_its_pair_is_over() {
         );
     }
 }
+
+/// The fill then found no order to cancel, so none is left whose end clears its record.
+#[tokio::test]
+async fn an_oco_group_id_can_be_used_again_after_a_fill_of_its_last_order() {
+    let (router, mut rx, adapter) = setup_pair(MockTradingAdapter::new(PLATFORM)).await;
+    let send = async |event, id, status| {
+        let order = pair_order(id, status);
+        router.handle_order_event(event, &order, None).await;
+    };
+    let (cancelled, filled) = (OrderEventType::OrderCancelled, OrderEventType::OrderFilled);
+    send(cancelled, "stop", OrderStatus::Cancelled).await;
+    send(filled, "target", OrderStatus::Filled).await;
+    for id in ["stop-2", "target-2"] {
+        router.state_manager().add_to_oco_group(id, "pair");
+        send(OrderEventType::OrderCreated, id, OrderStatus::Open).await;
+    }
+
+    send(filled, "stop-2", OrderStatus::Filled).await;
+    assert_eq!(double_exits(&mut rx), [[""; 2]; 0]);
+    assert_eq!(adapter.cancelled_orders(), ["target-2"]);
+
+    send(filled, "target-2", OrderStatus::Filled).await;
+    assert_eq!(double_exits(&mut rx), [["stop-2", "target-2"]]);
+}

@@ -7,6 +7,7 @@ mod helpers;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -24,9 +25,13 @@ use tektii_gateway_core::websocket::provider::WebSocketProvider;
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
 use tektii_gateway_tektii::TektiiWebSocketProvider;
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
+use tektii_gateway_test_support::oco::double_exits_after_a_fill_during_the_submit;
 use tektii_gateway_test_support::websocket::MockWsServer;
+use tektii_gateway_test_support::wiremock_helpers::start_mock_server;
 use tektii_protocol::rest::{OrderEventType, OrderStatus};
 use tektii_protocol::websocket::ServerMessage;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 const PLATFORM: TradingPlatform = TradingPlatform::Tektii;
 /// How long the stream must stay silent before nothing more is expected.
@@ -127,4 +132,27 @@ async fn only_a_fill_of_the_second_leg_is_a_double_exit() {
     assert_eq!(alerts[0]["first_fill"]["order_id"], "stop");
     assert_eq!(alerts[0]["second_fill"]["order_id"], "target");
     assert_eq!(adapter.cancelled_orders(), ["target"]);
+}
+
+/// The second leg joins the group only once the engine has answered its submit.
+#[tokio::test]
+async fn a_fill_during_the_submit_of_the_second_leg_counts_towards_a_double_exit() {
+    let (server, base_url) = start_mock_server().await;
+    for (id, delay) in [("stop", 0), ("target", 300)] {
+        let handle = helpers::engine_order_handle_json(&json!({ "id": id }));
+        let answer = ResponseTemplate::new(200).set_body_json(handle);
+        Mock::given(method("POST"))
+            .and(path("/api/v1/orders"))
+            .respond_with(answer.set_delay(Duration::from_millis(delay)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let adapter = Arc::new(helpers::test_adapter(&base_url));
+    let router = adapter.event_router();
+
+    let alerts =
+        double_exits_after_a_fill_during_the_submit(adapter, router, ["stop", "target"]).await;
+
+    assert_eq!(alerts, 1);
 }

@@ -341,6 +341,7 @@ impl TradingAdapter for BinanceCoinFuturesAdapter {
     async fn submit_order(&self, order: &OrderRequest) -> GatewayResult<OrderHandle> {
         self.check_circuit_breaker().await?;
         let oco_group_id = order.oco_group_id.clone();
+        let oco_join = self.state_manager.take_oco_join();
         let side = match order.side {
             Side::Buy => "BUY",
             Side::Sell => "SELL",
@@ -394,7 +395,8 @@ impl TradingAdapter for BinanceCoinFuturesAdapter {
         let order_id = o.order_id.to_string();
 
         if let Some(ref group_id) = oco_group_id {
-            self.state_manager.add_to_oco_group(&order_id, group_id);
+            self.state_manager
+                .add_submitted_to_oco_group(&order_id, group_id, oco_join);
         }
 
         Ok(OrderHandle {

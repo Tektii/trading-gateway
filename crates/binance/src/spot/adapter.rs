@@ -314,6 +314,7 @@ impl TradingAdapter for BinanceSpotAdapter {
         self.check_circuit_breaker().await?;
 
         let oco_group_id = order.oco_group_id.clone();
+        let oco_join = self.state_manager.take_oco_join();
 
         let binance_side = match order.side {
             Side::Buy => "BUY",
@@ -378,7 +379,8 @@ impl TradingAdapter for BinanceSpotAdapter {
         let order_id = binance_order.order_id.to_string();
 
         if let Some(ref group_id) = oco_group_id {
-            self.state_manager.add_to_oco_group(&order_id, group_id);
+            self.state_manager
+                .add_submitted_to_oco_group(&order_id, group_id, oco_join);
         }
 
         Ok(OrderHandle {

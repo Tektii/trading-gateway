@@ -14,6 +14,7 @@
 //! | [`mock_provider`] | `MockWebSocketProvider` — fake broker WS stream with event injection |
 //! | [`mock_state`] | `test_gateway_state()` — minimal `GatewayState` with no-op adapter |
 //! | [`models`] | Test fixture factories (`test_order()`, `test_position()`, etc.) |
+//! | [`oco`] | Checks of an OCO pair that apply to every adapter |
 //! | [`harness`] | `TestGateway` — spins up a full gateway (REST + WS) for e2e tests |
 //! | [`websocket`] | `MockWsServer` — single-client mock WebSocket server |
 //! | [`wiremock_helpers`] | Convenience functions for adapter wiremock tests |
@@ -31,6 +32,7 @@ pub mod mock_price_source;
 pub mod mock_provider;
 pub mod mock_state;
 pub mod models;
+pub mod oco;
 pub mod websocket;
 pub mod wiremock_helpers;
 

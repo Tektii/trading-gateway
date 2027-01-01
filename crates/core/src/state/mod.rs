@@ -75,8 +75,9 @@ pub struct OcoFillRecord {
     pub first_filled_qty: Decimal,
     pub symbol: String,
     pub side: Side,
-    /// The orders in the group at the time, whether or not they had ended.
-    pub group_order_ids: HashSet<String>,
+    /// The next join number at the time. The orders of the group with a lower one are
+    /// those it filled for, whether or not they had ended.
+    next_join: u64,
 }
 
 /// A position as its fills add up.
@@ -103,6 +104,9 @@ pub struct StateManager {
     oco_groups: DashMap<String, HashSet<String>>,
     /// The group each order was submitted with, kept once the order has ended.
     submitted_oco_groups: DashMap<String, String>,
+    /// The number from [`Self::take_oco_join`] of each order that joined an OCO group.
+    oco_joins: DashMap<String, u64>,
+    next_oco_join: AtomicU64,
     /// Tracks first exit fill per OCO group for double-exit detection.
     oco_fills: DashMap<String, OcoFillRecord>,
     /// Orders of an OCO group that filled, were rejected or were replaced.
@@ -130,6 +134,8 @@ impl StateManager {
             position_by_symbol: DashMap::new(),
             oco_groups: DashMap::new(),
             submitted_oco_groups: DashMap::new(),
+            oco_joins: DashMap::new(),
+            next_oco_join: AtomicU64::new(0),
             oco_fills: DashMap::new(),
             ended_oco_orders: DashSet::new(),
             oco_replacements: DashMap::new(),
@@ -318,6 +324,7 @@ impl StateManager {
         }
 
         if let Some(group_id) = oco_group_id {
+            self.note_oco_join(&order.id, self.take_oco_join());
             self.oco_groups
                 .entry(group_id)
                 .or_default()
@@ -544,6 +551,15 @@ impl StateManager {
     /// in the group index. Orders in the same group will be cancelled
     /// when one fills completely.
     pub fn add_to_oco_group(&self, order_id: &str, group_id: &str) {
+        self.add_submitted_to_oco_group(order_id, group_id, self.take_oco_join());
+    }
+
+    /// Add an order to an OCO group, as of when its submit began.
+    ///
+    /// `join` is from [`Self::take_oco_join`], called before the order was sent. A fill of
+    /// the group during the submit then counts as one of the same pair.
+    pub fn add_submitted_to_oco_group(&self, order_id: &str, group_id: &str, join: u64) {
+        self.note_oco_join(order_id, join);
         self.oco_groups
             .entry(group_id.to_string())
             .or_default()
@@ -554,6 +570,19 @@ impl StateManager {
         if let Some(mut entry) = self.orders.get_mut(order_id) {
             entry.oco_group_id = Some(group_id.to_string());
         }
+    }
+
+    /// Take the number that says when an order joined its OCO group, relative to fills
+    /// and to other orders. One that is never used does no harm.
+    pub fn take_oco_join(&self) -> u64 {
+        self.next_oco_join.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn note_oco_join(&self, order_id: &str, join: u64) {
+        self.oco_joins
+            .entry(order_id.to_string())
+            .and_modify(|earlier| *earlier = join.min(*earlier))
+            .or_insert(join);
     }
 
     /// Add the order that is to replace another to its OCO group.
@@ -637,7 +666,8 @@ impl StateManager {
     ///
     /// Returns `None` if this is the first fill for the group (normal case).
     /// Returns `Some(previous_record)` if a fill was already recorded,
-    /// indicating a double-exit has occurred.
+    /// indicating a double-exit has occurred. A fill recorded before this order joined
+    /// is of an earlier group of the same ID, and this one takes its place.
     pub fn record_oco_fill(
         &self,
         group_id: &str,
@@ -646,22 +676,22 @@ impl StateManager {
         symbol: &str,
         side: Side,
     ) -> Option<OcoFillRecord> {
-        let mut group_order_ids = self
-            .oco_groups
-            .get(group_id)
-            .map(|orders| orders.clone())
-            .unwrap_or_default();
-        group_order_ids.insert(order_id.to_string());
         let new_record = OcoFillRecord {
             first_filled_order_id: order_id.to_string(),
             first_filled_qty: filled_qty,
             symbol: symbol.to_string(),
             side,
-            group_order_ids,
+            next_join: self.next_oco_join.load(Ordering::SeqCst),
         };
 
         match self.oco_fills.entry(group_id.to_string()) {
-            dashmap::mapref::entry::Entry::Occupied(existing) => Some(existing.get().clone()),
+            dashmap::mapref::entry::Entry::Occupied(mut existing) => {
+                if self.had_joined_at_fill(existing.get(), order_id) {
+                    return Some(existing.get().clone());
+                }
+                existing.insert(new_record);
+                None
+            }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 vacant.insert(new_record);
                 None
@@ -669,14 +699,34 @@ impl StateManager {
         }
     }
 
-    /// Whether an OCO group filled while this order was in it.
+    /// Whether an OCO group filled while this order, one of the group, was in it.
     ///
     /// Not so for a fill still recorded from an earlier group of the same ID.
     #[must_use]
     pub fn was_in_oco_group_at_fill(&self, group_id: &str, order_id: &str) -> bool {
         self.oco_fills
             .get(group_id)
-            .is_some_and(|fill| fill.group_order_ids.contains(order_id))
+            .is_some_and(|fill| self.had_joined_at_fill(&fill, order_id))
+    }
+
+    /// Whether an order was in its group at a fill, itself or as the order it replaced.
+    ///
+    /// One that was never seen to join is taken to have been, as it cannot be told to be
+    /// of a later group.
+    fn had_joined_at_fill(&self, fill: &OcoFillRecord, order_id: &str) -> bool {
+        let joined_later = |id: &str| {
+            self.oco_joins
+                .get(id)
+                .is_some_and(|join| *join >= fill.next_join)
+        };
+        let mut order_id = order_id.to_string();
+        while joined_later(&order_id) {
+            let Some(original_id) = self.oco_order_replaced_by(&order_id) else {
+                return false;
+            };
+            order_id = original_id;
+        }
+        true
     }
 
     /// Forget the fill of a group that has no order left, now that one ended unfilled.

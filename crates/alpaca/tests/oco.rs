@@ -1,6 +1,6 @@
-//! Modifying one order of an OCO pair.
+//! Submitting and modifying the orders of an OCO pair.
 //!
-//! Alpaca puts the change on a new order with a new id. That order takes the place of
+//! Alpaca puts a modify on a new order with a new id. That order takes the place of
 //! the original in the pair, so that a fill of either side still cancels the other.
 
 mod helpers;
@@ -17,6 +17,7 @@ use tektii_gateway_core::models::{ModifyOrderRequest, Order, OrderRequest, Order
 use tektii_gateway_core::websocket::messages::{OrderEventType, WsErrorCode, WsMessage};
 use tektii_gateway_test_support::models::{test_order, test_order_request};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use tokio::sync::broadcast;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -35,20 +36,25 @@ async fn start() -> (MockServer, Arc<AlpacaAdapter>) {
 /// Submit the pair `ORIGINAL` and `PARTNER` through the adapter.
 async fn submit_pair(server: &MockServer, adapter: &AlpacaAdapter) {
     for id in [ORIGINAL, PARTNER] {
-        Mock::given(method("POST"))
-            .and(path("/v2/orders"))
-            .and(body_partial_json(json!({ "client_order_id": id })))
-            .respond_with(order_json(&json!({ "id": id })))
-            .mount(server)
-            .await;
-        let request = OrderRequest {
-            client_order_id: Some(id.to_string()),
-            oco_group_id: Some("pair".to_string()),
-            ..test_order_request()
-        };
-        assert_eq!(adapter.submit_order(&request).await.unwrap().id, id);
+        submit(server, adapter, id, Duration::ZERO).await;
         send(adapter, OrderEventType::OrderCreated, id).await;
     }
+}
+
+/// Submit an order of the pair, which Alpaca answers after `delay`.
+async fn submit(server: &MockServer, adapter: &AlpacaAdapter, id: &str, delay: Duration) {
+    Mock::given(method("POST"))
+        .and(path("/v2/orders"))
+        .and(body_partial_json(json!({ "client_order_id": id })))
+        .respond_with(order_json(&json!({ "id": id })).set_delay(delay))
+        .mount(server)
+        .await;
+    let request = OrderRequest {
+        client_order_id: Some(id.to_string()),
+        oco_group_id: Some("pair".to_string()),
+        ..test_order_request()
+    };
+    assert_eq!(adapter.submit_order(&request).await.unwrap().id, id);
 }
 
 async fn start_with_pair() -> (MockServer, Arc<AlpacaAdapter>) {
@@ -148,6 +154,82 @@ async fn cancelled_sorted(server: &MockServer) -> Vec<String> {
     let mut cancelled = cancelled(server).await;
     cancelled.sort();
     cancelled
+}
+
+fn double_exit_alerts(messages: &mut broadcast::Receiver<WsMessage>) -> usize {
+    let mut alerts = 0;
+    while let Ok(message) = messages.try_recv() {
+        if let WsMessage::Error { code, .. } = message {
+            assert_eq!(code, WsErrorCode::OcoDoubleExit);
+            alerts += 1;
+        }
+    }
+    alerts
+}
+
+/// Its event comes while the gateway does not yet know which pair it is in, and can
+/// come again.
+#[tokio::test]
+async fn an_order_that_ended_before_its_submit_returned_cancels_the_other_order() {
+    for (event, status) in [
+        (OrderEventType::OrderFilled, "filled"),
+        (OrderEventType::OrderRejected, "rejected"),
+    ] {
+        let (server, adapter) = start().await;
+        submit(&server, &adapter, ORIGINAL, Duration::ZERO).await;
+        let ended = alpaca_order_json(&json!({ "id": PARTNER, "status": status }));
+        let by_id = format!("/v2/orders/{PARTNER}");
+        mount_json(&server, "GET", &by_id, 200, ended).await;
+
+        let early_event = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            send(&adapter, event, PARTNER).await;
+        };
+        tokio::join!(
+            submit(&server, &adapter, PARTNER, Duration::from_millis(300)),
+            early_event
+        );
+        assert_eq!(cancelled(&server).await, [ORIGINAL], "{status}");
+
+        send(&adapter, event, PARTNER).await;
+        assert_eq!(cancelled(&server).await, [ORIGINAL], "{status}");
+    }
+}
+
+/// The fill finds no order to cancel, as the other one has yet to join the pair. Its
+/// cancel can come too late, and it can also have filled by the time it joins.
+#[tokio::test]
+async fn an_order_whose_partner_filled_during_its_submit_is_cancelled() {
+    for both_during_submit in [false, true] {
+        let (server, adapter) = start().await;
+        submit(&server, &adapter, ORIGINAL, Duration::ZERO).await;
+        let status = if both_during_submit { "filled" } else { "new" };
+        let current = alpaca_order_json(&json!({ "id": PARTNER, "status": status }));
+        let by_id = format!("/v2/orders/{PARTNER}");
+        mount_json(&server, "GET", &by_id, 200, current).await;
+        let mut messages = adapter.event_router().broadcaster().subscribe();
+
+        let early_fills = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            send(&adapter, OrderEventType::OrderFilled, ORIGINAL).await;
+            if both_during_submit {
+                send(&adapter, OrderEventType::OrderFilled, PARTNER).await;
+            }
+        };
+        tokio::join!(
+            submit(&server, &adapter, PARTNER, Duration::from_millis(300)),
+            early_fills
+        );
+        let expected: &[&str] = if both_during_submit { &[] } else { &[PARTNER] };
+        assert_eq!(cancelled(&server).await, expected);
+
+        send(&adapter, OrderEventType::OrderFilled, PARTNER).await;
+        assert_eq!(
+            double_exit_alerts(&mut messages),
+            1,
+            "both during submit: {both_during_submit}"
+        );
+    }
 }
 
 /// Also when the replacement had to be looked up, as Alpaca's answer was lost.
@@ -317,12 +399,19 @@ async fn an_original_that_fills_after_the_other_order_is_a_double_exit() {
     send(&adapter, OrderEventType::OrderRejected, REPLACEMENT).await;
     send(&adapter, OrderEventType::OrderFilled, ORIGINAL).await;
 
-    let mut alerts = 0;
-    while let Ok(message) = messages.try_recv() {
-        if let WsMessage::Error { code, .. } = message {
-            assert_eq!(code, WsErrorCode::OcoDoubleExit);
-            alerts += 1;
-        }
-    }
-    assert_eq!(alerts, 1);
+    assert_eq!(double_exit_alerts(&mut messages), 1);
+}
+
+/// The replacement was not yet in the pair at the first fill, but its original was.
+#[tokio::test]
+async fn a_replacement_that_joined_after_the_other_order_filled_can_double_exit() {
+    let (server, adapter) = start_with_pair().await;
+    mount_modify(&server, accepted(), "replaced", "new").await;
+    let mut messages = adapter.event_router().broadcaster().subscribe();
+
+    send(&adapter, OrderEventType::OrderFilled, PARTNER).await;
+    modify(&adapter).await;
+    send(&adapter, OrderEventType::OrderFilled, REPLACEMENT).await;
+
+    assert_eq!(double_exit_alerts(&mut messages), 1);
 }
