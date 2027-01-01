@@ -8,7 +8,7 @@ use axum::extract::State;
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -984,4 +984,114 @@ async fn a_provider_lost_during_the_lookup_is_reconnected_after_it() {
             "BrokerReconnected"
         ]
     );
+}
+
+#[tokio::test]
+async fn a_provider_lost_during_the_lookup_is_not_called_back_until_it_is_reconnected() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    f.stream = None;
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerDisconnected",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+/// Submitted once the lookup had listed the orders, and filled in a second gap.
+#[tokio::test]
+async fn an_order_submitted_during_the_lookup_is_found_by_the_next_one() {
+    let gate = Arc::new(Semaphore::new(1));
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_submit_order_response(accepted("new"))
+        .with_position_gate(Arc::clone(&gate));
+    let mut f = Fixture::new(broker, &[]).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+
+    let positions_held = gate.acquire().await.unwrap();
+    f.lose_transactions();
+    f.restore_transactions();
+    f.lose_transactions();
+    assert_eq!(f.told().await, ["BrokerDisconnected"]);
+    f.submit().await;
+    drop(positions_held);
+    assert!(f.told().await.is_empty(), "the stream is still down");
+
+    f.adapter
+        .set_order(order("new", OrderStatus::Filled, dec!(10)));
+    f.restore_transactions();
+    assert_eq!(f.told().await, ["OrderFilled new", "BrokerReconnected"]);
+}
+
+#[tokio::test]
+async fn an_order_that_could_not_be_looked_up_is_looked_up_next_time() {
+    let broker = entry_filled().with_get_order_error(unavailable());
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    let mut told = Vec::new();
+    for _ in 0..2 {
+        f.lose_transactions();
+        f.restore_transactions();
+        told.extend(f.told().await);
+    }
+
+    assert_eq!(
+        told,
+        [
+            "BrokerDisconnected",
+            "Unknown entry-1",
+            "BrokerReconnected",
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+/// By the next lookup the position may have closed, and a stop would open a new one.
+#[tokio::test]
+async fn an_entry_that_could_not_be_looked_up_gets_no_stop_later() {
+    let broker = entry_filled().with_get_order_error(unavailable());
+    let mut f = Fixture::new(broker, &[]).await;
+    f.register_stop();
+    f.track(ENTRY).await;
+
+    for _ in 0..2 {
+        f.lose_transactions();
+        f.restore_transactions();
+        f.told().await;
+    }
+
+    assert!(f.adapter.submitted_orders().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_partial_fill_does_not_undo_a_larger_one_the_lookup_found() {
+    let partial = |filled| order(ENTRY, OrderStatus::PartiallyFilled, filled);
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(partial(dec!(6)))
+        .with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    f.send(order_message(
+        OrderEventType::OrderPartiallyFilled,
+        partial(dec!(3)),
+    ));
+    f.told().await;
+
+    let tracked = f.router.state_manager().get_order(ENTRY).unwrap();
+    assert_eq!(tracked.filled_quantity, dec!(6));
 }

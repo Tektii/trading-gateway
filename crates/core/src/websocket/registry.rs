@@ -917,7 +917,7 @@ impl ProviderRegistry {
                             if waiting.is_empty() && (!closed || catch_up.is_running()) =>
                         {
                             waiting = std::mem::take(&mut catch_up.held);
-                            if back {
+                            if back && !closed {
                                 Self::apply_stream_change(
                                     ProviderStream::Transactions,
                                     ConnectionEventType::BrokerReconnected,
@@ -1461,8 +1461,7 @@ impl ProviderRegistry {
                     already_reported: router.is_already_reported(*event_type, order),
                 };
                 // Older than what the reconciliation found, so it would undo that.
-                let is_fill = matches!(event_type, OrderEventType::OrderPartiallyFilled);
-                if routed.already_reported && !is_fill && !event_type.ends_order() {
+                if routed.already_reported && !event_type.ends_order() {
                     return routed;
                 }
 

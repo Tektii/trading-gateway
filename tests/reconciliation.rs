@@ -139,8 +139,7 @@ async fn missed_fill_detected_and_state_updated() {
     );
 
     // After full sync (step 2), only open orders remain in cache.
-    // The filled order was detected and broadcast, but sync_from_provider
-    // replaces state with only Open/PartiallyFilled/Pending orders.
+    // The filled order was detected, broadcast and removed.
     // Verify the fill was detected by checking the broadcast above.
 }
 

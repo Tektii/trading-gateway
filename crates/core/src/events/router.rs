@@ -132,7 +132,7 @@ pub struct EventRouter {
     /// What the last reconciliation told the strategies about each order.
     reported_orders: DashMap<String, ReportedOrder>,
 
-    /// Orders the last reconciliation told the strategies it could not look up.
+    /// Orders the last reconciliation told the strategies it does not know the fate of.
     unknown_orders: DashSet<String>,
 
     /// Count of order events processed.
@@ -1704,7 +1704,9 @@ impl EventRouter {
         // Orders whose OCO group is now to be cancelled, once it is known which others
         // of the group ended too.
         let mut ended_oco_orders = Vec::new();
-        let mut still_working = Vec::new();
+        let mut not_looked_up = Vec::new();
+        // Orders that filled by an unknown amount, to ask about again at the next try.
+        let mut unknown_fills = Vec::new();
 
         // Bounded to 10 concurrent requests to avoid overwhelming the broker API
         let fetch_results: Vec<_> =
@@ -1732,7 +1734,8 @@ impl EventRouter {
                     "Timed out querying order during reconciliation (5s)"
                 );
                 errors += 1;
-                missed.extend(cached.and_then(|c| self.not_looked_up(&c)));
+                missed.extend(cached.and_then(|c| self.report_unknown(&c, LOOKUP_FAILED)));
+                not_looked_up.push(order_id);
                 continue;
             };
 
@@ -1749,9 +1752,13 @@ impl EventRouter {
                         "Order filled during disconnect, by an amount the provider did not give"
                     );
                     let _ = self.state_manager.remove_order(&order_id);
-                    missed.extend(cached.map(|c| {
-                        self.unknown_order(&c, "filled, but the broker did not say how much")
+                    missed.extend(cached.as_ref().and_then(|c| {
+                        self.report_unknown(c, "filled, but the broker did not say how much")
                     }));
+                    // With exits waiting, the reason at the sync below applies.
+                    unknown_fills.extend(
+                        cached.filter(|c| !self.exit_handler.has_pending_for_primary(&c.order_id)),
+                    );
                     ended_oco_orders.push((OrderEventType::OrderFilled, provider_order));
                 }
                 Ok(provider_order) => {
@@ -1760,9 +1767,6 @@ impl EventRouter {
                         .state_manager
                         .get_order(&order_id)
                         .is_some_and(|c| c.replaced);
-                    if !provider_order.status.is_terminal() {
-                        still_working.push(order_id.clone());
-                    }
                     let changes = Self::missed_changes(cached.as_ref(), &provider_order);
                     if changes.is_empty() {
                         continue;
@@ -1835,7 +1839,8 @@ impl EventRouter {
                         error = %e,
                         "Failed to query order during reconciliation"
                     );
-                    missed.extend(cached.and_then(|c| self.not_looked_up(&c)));
+                    missed.extend(cached.and_then(|c| self.report_unknown(&c, LOOKUP_FAILED)));
+                    not_looked_up.push(order_id);
                 }
             }
         }
@@ -1854,6 +1859,7 @@ impl EventRouter {
                     platform = ?self.platform,
                     "Failed to fetch open orders during reconciliation — skipping Connected broadcast"
                 );
+                self.state_manager.track_again(unknown_fills);
                 return false;
             }
         };
@@ -1867,6 +1873,7 @@ impl EventRouter {
                     platform = ?self.platform,
                     "Failed to fetch positions during reconciliation — skipping Connected broadcast"
                 );
+                self.state_manager.track_again(unknown_fills);
                 return false;
             }
         };
@@ -1877,15 +1884,14 @@ impl EventRouter {
                 .iter()
                 .any(|position| limit_close::closes(&change.symbol, exit_side, position))
         });
-        // One that ended after it was looked up is not listed. Kept, it is settled by its
-        // event or, if the stream was lost again first, by the next lookup.
-        still_working.retain(|id| !open_orders.iter().any(|order| order.id == *id));
-        let unlisted: Vec<_> = still_working
-            .iter()
-            .filter_map(|id| self.state_manager.get_order(id))
-            .collect();
+        // If one of these filled, the next lookup may find that long after its position
+        // closed, and its exits would then be placed for nothing.
+        for id in not_looked_up {
+            if self.exit_handler.has_pending_for_primary(&id) {
+                self.state_manager.forget_order(&id);
+            }
+        }
         self.sync_state_from_provider(open_orders, positions);
-        self.state_manager.keep_orders(unlisted);
         for (change, side) in closed {
             self.cancel_exits_of_closed_position(&change.symbol, side, &change.id)
                 .await;
@@ -1951,11 +1957,11 @@ impl EventRouter {
         }
     }
 
-    /// The message for an order that could not be looked up, unless one was sent before.
-    fn not_looked_up(&self, order: &CachedOrder) -> Option<WsMessage> {
+    /// [`Self::unknown_order`], unless an earlier try sent it.
+    fn report_unknown(&self, order: &CachedOrder, what: &str) -> Option<WsMessage> {
         self.unknown_orders
             .insert(order.order_id.clone())
-            .then(|| self.unknown_order(order, LOOKUP_FAILED))
+            .then(|| self.unknown_order(order, what))
     }
 
     /// The message for an order that the gateway cannot tell the fate of.
@@ -2115,7 +2121,7 @@ impl EventRouter {
     /// Sync State Manager from provider data.
     ///
     /// Called on reconnect to ensure state is accurate.
-    /// This replaces all cached state with fresh data from the provider.
+    /// Orders that the provider does not list stay cached.
     pub fn sync_state_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
         info!(
             orders = orders.len(),

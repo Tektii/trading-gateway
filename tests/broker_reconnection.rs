@@ -567,13 +567,11 @@ async fn reconnect_triggers_reconciliation() {
     assert_eq!(event, ConnectionEventType::BrokerReconnected);
 
     // Verify reconciliation actually ran: the order should have been detected
-    // as filled and removed from open orders in state manager (sync_from_provider
-    // only keeps Open/PartiallyFilled/Pending).
+    // as filled and removed from open orders in state manager.
     // Give a moment for async reconciliation to complete
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // After reconciliation + sync, the filled order should not be in state manager
-    // (sync_from_provider replaces with only open orders from provider)
     let cached_order = state_manager.get_order("order-1");
     assert!(
         cached_order.is_none(),

@@ -85,14 +85,19 @@ async fn serve(State(endpoint): State<Arc<Endpoint>>) -> Response {
 }
 
 /// The account over REST: one order, open until `filled` is set. The next `refusals`
-/// requests for its positions are refused.
-fn account(filled: &Arc<AtomicBool>, refusals: &Arc<AtomicU16>) -> Router {
+/// requests for its positions are refused, and the next for its fill if `fill_refused`.
+fn account(
+    filled: &Arc<AtomicBool>,
+    refusals: &Arc<AtomicU16>,
+    fill_refused: &Arc<AtomicBool>,
+) -> Router {
     let order = |filled: bool| {
         let state = if filled { "FILLED" } else { "PENDING" };
         oanda_order_json(&json!({"state": state, "fillingTransactionID": "456"}))
     };
     let (listed, looked_up) = (Arc::clone(filled), Arc::clone(filled));
     let refusals = Arc::clone(refusals);
+    let fill_refused = Arc::clone(fill_refused);
     let fill = json!({
         "id": "456",
         "type": "ORDER_FILL",
@@ -118,7 +123,15 @@ fn account(filled: &Arc<AtomicBool>, refusals: &Arc<AtomicU16>) -> Router {
                 Json(json!({"order": order(looked_up.load(Ordering::SeqCst))}))
             }),
         )
-        .route("/transactions/456", answer(json!({"transaction": fill})))
+        .route(
+            "/transactions/456",
+            get(move || async move {
+                if fill_refused.swap(false, Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Json(json!({"transaction": fill})).into_response()
+            }),
+        )
         .route(
             "/openPositions",
             get(move || async move {
@@ -138,6 +151,7 @@ struct Gateway {
     /// Set when the open order fills.
     filled: Arc<AtomicBool>,
     refusals: Arc<AtomicU16>,
+    fill_refused: Arc<AtomicBool>,
     prices: Arc<Endpoint>,
     transactions: Arc<Endpoint>,
     registry: Arc<ProviderRegistry>,
@@ -154,8 +168,12 @@ impl Gateway {
         transaction_endpoint.answer_with(transactions);
         let filled = Arc::new(AtomicBool::new(false));
         let refusals = Arc::new(AtomicU16::new(0));
+        let fill_refused = Arc::new(AtomicBool::new(false));
         let app = Router::new()
-            .nest("/v3/accounts/acc", account(&filled, &refusals))
+            .nest(
+                "/v3/accounts/acc",
+                account(&filled, &refusals, &fill_refused),
+            )
             .route(
                 "/v3/accounts/acc/pricing/stream",
                 get(serve).with_state(Arc::clone(&price_endpoint)),
@@ -216,6 +234,7 @@ impl Gateway {
         Self {
             filled,
             refusals,
+            fill_refused,
             prices: price_endpoint,
             transactions: transaction_endpoint,
             registry,
@@ -235,6 +254,7 @@ impl Gateway {
                 event: OrderEventType::OrderFilled,
                 ..
             } => "ORDER_FILLED",
+            WsMessage::Error { .. } => "ERROR",
             WsMessage::Connection { event, .. } => match event {
                 ConnectionEventType::BrokerDisconnected => "BROKER_DISCONNECTED",
                 ConnectionEventType::BrokerReconnected => "BROKER_RECONNECTED",
@@ -328,6 +348,22 @@ async fn a_lookup_that_oanda_keeps_refusing_does_not_open_the_circuit_breaker() 
     gateway.filled.store(true, Ordering::SeqCst);
 
     assert_eq!(gateway.next().await, "BROKER_DISCONNECTED");
+    assert_eq!(gateway.next().await, "ORDER_FILLED");
+    assert_eq!(gateway.next().await, "BROKER_RECONNECTED");
+}
+
+#[tokio::test]
+async fn a_fill_that_oanda_did_not_give_at_first_is_found_by_the_next_try() {
+    let mut gateway = Gateway::start(200, 200).await;
+    gateway.settle().await;
+    gateway.refusals.store(1, Ordering::SeqCst);
+    gateway.fill_refused.store(true, Ordering::SeqCst);
+
+    gateway.transactions.cut();
+    gateway.filled.store(true, Ordering::SeqCst);
+
+    assert_eq!(gateway.next().await, "BROKER_DISCONNECTED");
+    assert_eq!(gateway.next().await, "ERROR");
     assert_eq!(gateway.next().await, "ORDER_FILLED");
     assert_eq!(gateway.next().await, "BROKER_RECONNECTED");
 }
