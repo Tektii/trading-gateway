@@ -252,17 +252,17 @@ async fn attached_exits_are_listed_with_what_they_close() {
     for route in ["/orders", "/orders/history"] {
         let (status, body) = get(&gateway, route).await;
         assert_eq!(status, 200, "{route}: {body}");
-        for (order, (id, symbol, side, quantity)) in body.as_array().unwrap().iter().zip([
-            ("9", "EUR_USD", "SELL", "60"),
-            ("8", "GBP_USD", "BUY", "50"),
-            ("5", "EUR_USD", "SELL", "60"),
-        ]) {
-            assert_eq!(order["id"], id, "{route}");
-            assert_eq!(order["symbol"], symbol, "{route}: {order}");
-            assert_eq!(order["side"], side, "{route}: {order}");
-            assert_eq!(order["quantity"], quantity, "{route}: {order}");
-            assert_eq!(order["remaining_quantity"], quantity, "{route}: {order}");
-        }
+        let fields = ["id", "symbol", "side", "quantity", "remaining_quantity"];
+        let listed = body.as_array().unwrap().iter();
+        let listed: Vec<_> = listed
+            .map(|order| fields.map(|field| order[field].as_str().unwrap()))
+            .collect();
+        let expected = [
+            ["9", "EUR_USD", "SELL", "60", "60"],
+            ["8", "GBP_USD", "BUY", "50", "50"],
+            ["5", "EUR_USD", "SELL", "60", "60"],
+        ];
+        assert_eq!(listed, expected, "{route}");
     }
 }
 
