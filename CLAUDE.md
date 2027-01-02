@@ -71,7 +71,7 @@ Every code change ships as a branch and a pull request, never a commit to `main`
 - No working credentials, or the market is closed for what you need to test: commit, do not open the pull request, and tell the maintainer exactly what is missing.
 - The broker behaves differently from what the mock assumed: the mock is wrong. Correct the test as well as the code.
 - Never write evidence for a run you did not make, and never add the `broker-validation-waived` label. That is the maintainer's decision.
-- The gateway reads `.env` itself. Never print it, and never point it at a live account.
+- Never print a value from `.env`, and never point the gateway at a live account.
 
 State the what and the why in the pull request description: there is no separate spec to carry them. Give the evidence too: each command run and its result, each new dependency by name, and every test deleted, ignored or loosened, with the reason. Regenerate the OpenAPI spec (`cargo run --bin openapi-export > openapi.json`) when a `ToSchema` type, its doc comments, or a handler changes.
 
