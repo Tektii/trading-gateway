@@ -4,6 +4,73 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0](https://github.com/Tektii/trading-gateway/compare/v0.3.0...v0.4.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **saxo:** `average_entry_price`, `current_price` and `unrealized_pnl` of a position can be null. The Python SDK reads that from version 3.0.0.
+* **alpaca:** on Alpaca, the gateway does not start if SUBSCRIPTIONS asks for prices and names both stocks and crypto. Run a separate gateway for each. Before, it started and Alpaca sent no prices for either.
+* **oanda,saxo:** on OANDA and Saxo, an order with `oco_group_id` is refused with a 400. Before, it was accepted and the group was ignored. Saxo no longer lists `oco` in its capabilities.
+* **binance:** GATEWAY_PROVIDER=binance_spot is no longer supported and the gateway refuses to start with it. Binance retired the endpoint that delivers order fills, so stop-loss and take-profit orders were never placed. Check any position opened through the gateway on Binance Spot for a missing stop-loss.
+
+### Bug Fixes
+
+* **alpaca,tektii:** return the new order when a modify went through but errored ([#281](https://github.com/Tektii/trading-gateway/issues/281)) ([7363b7d](https://github.com/Tektii/trading-gateway/commit/7363b7d1a749c6567f943da38814751cf7621cb0))
+* **alpaca:** close a crypto position when the fee is all that is left ([#315](https://github.com/Tektii/trading-gateway/issues/315)) ([8ee3625](https://github.com/Tektii/trading-gateway/commit/8ee3625f913e9e7a9166cd2b9898e3624bf2e7a2))
+* **alpaca:** close at the limit price instead of at market ([#208](https://github.com/Tektii/trading-gateway/issues/208)) ([4905da8](https://github.com/Tektii/trading-gateway/commit/4905da81ae06e701789a977aee070307dcf3644d))
+* **alpaca:** keep a modified order in its OCO pair ([#300](https://github.com/Tektii/trading-gateway/issues/300)) ([2db29a3](https://github.com/Tektii/trading-gateway/commit/2db29a383aed63c1d23cbe17b0b33297bdae1a1d))
+* **alpaca:** look up an order before resending a failed submit ([#203](https://github.com/Tektii/trading-gateway/issues/203)) ([8c4278b](https://github.com/Tektii/trading-gateway/commit/8c4278b76c62dcde5bba9a40acf6ceee34e9fab0))
+* **alpaca:** read an order as ended only when Alpaca says so ([#240](https://github.com/Tektii/trading-gateway/issues/240)) ([6917888](https://github.com/Tektii/trading-gateway/commit/6917888159a8ff08b941432343203816b7b0097b))
+* **alpaca:** read the per-position results of closing all positions ([#248](https://github.com/Tektii/trading-gateway/issues/248)) ([5824732](https://github.com/Tektii/trading-gateway/commit/58247326c1aea9906dae21c34bc13fc3eb0b520a))
+* **alpaca:** reconnect when only one of the two streams drops ([#250](https://github.com/Tektii/trading-gateway/issues/250)) ([e0f7f8b](https://github.com/Tektii/trading-gateway/commit/e0f7f8b95f8ccd8792619b6037e77ac1790aa388))
+* **alpaca:** tell stocks from crypto by one test and refuse a mix ([#316](https://github.com/Tektii/trading-gateway/issues/316)) ([7415bf1](https://github.com/Tektii/trading-gateway/commit/7415bf1041bffe6cad21750d05e62dbdbcb4f0e9))
+* **binance:** refuse to start with Binance Spot ([#222](https://github.com/Tektii/trading-gateway/issues/222)) ([a2c8941](https://github.com/Tektii/trading-gateway/commit/a2c8941bf0787d78712a07271b96fa3c90d79fb0))
+* cancel the other OCO order after an early fill or a reused group ID ([#317](https://github.com/Tektii/trading-gateway/issues/317)) ([eee4747](https://github.com/Tektii/trading-gateway/commit/eee4747f04f7f872450a359b8bd05dfd525d9818))
+* **core:** alert the strategy when an entry order's exits are lost ([#334](https://github.com/Tektii/trading-gateway/issues/334)) ([2e77eee](https://github.com/Tektii/trading-gateway/commit/2e77eee30054d9bc9242dbcbda55322db6a2ee07))
+* **core:** apply every filter of the order and trade lists ([#271](https://github.com/Tektii/trading-gateway/issues/271)) ([4e9f6d9](https://github.com/Tektii/trading-gateway/commit/4e9f6d908fdc3410eb3eb4b70c7015845f536702))
+* **core:** count each fill once, per position where fills name one ([#221](https://github.com/Tektii/trading-gateway/issues/221)) ([bdef145](https://github.com/Tektii/trading-gateway/commit/bdef1455bf13817c80cf78795b93ee31d29a7d8b))
+* **core:** count positions the broker already held ([#270](https://github.com/Tektii/trading-gateway/issues/270)) ([129542e](https://github.com/Tektii/trading-gateway/commit/129542eedd45def642a5465798e7b619cdbd3e3e))
+* **core:** deliver unprotected-position alerts to strategies ([#229](https://github.com/Tektii/trading-gateway/issues/229)) ([e840f43](https://github.com/Tektii/trading-gateway/commit/e840f43aa1c0185192686f51d05560ac2571b49b))
+* **core:** disconnect a strategy whose queue is full ([#239](https://github.com/Tektii/trading-gateway/issues/239)) ([d43937a](https://github.com/Tektii/trading-gateway/commit/d43937aaac29b389c65b39adbe80625440a47b3e))
+* **core:** keep an entry order's exits when it is modified ([#210](https://github.com/Tektii/trading-gateway/issues/210)) ([ce686ef](https://github.com/Tektii/trading-gateway/commit/ce686efcc449a3a459152ca20f36df09b32ebb18))
+* **core:** keep an OCO group working across a broker disconnect ([#280](https://github.com/Tektii/trading-gateway/issues/280)) ([a29d54d](https://github.com/Tektii/trading-gateway/commit/a29d54d353a0b802fbebe3537c8012f99ad33cde))
+* **core:** keep exits of an unfilled entry when a position closes ([#212](https://github.com/Tektii/trading-gateway/issues/212)) ([ae7db92](https://github.com/Tektii/trading-gateway/commit/ae7db926519eec7391e9e806569ba037a321ed9b))
+* **core:** keep exits tracked while their order may be live ([#197](https://github.com/Tektii/trading-gateway/issues/197)) ([4a223a7](https://github.com/Tektii/trading-gateway/commit/4a223a78802c1fad3cad0a3a66f460136ca5d1d5))
+* **core:** protect and report what orders did during a broker disconnect ([#258](https://github.com/Tektii/trading-gateway/issues/258)) ([2728a6f](https://github.com/Tektii/trading-gateway/commit/2728a6f43824beb3fe696499d0df48c697acb596))
+* **core:** raise the unprotected alert when the broker refuses an exit ([#204](https://github.com/Tektii/trading-gateway/issues/204)) ([1539000](https://github.com/Tektii/trading-gateway/commit/15390006cdb3dc4f74b4ac54b5c4fb0e9db8f639))
+* **core:** size a refused crypto exit to what the fee left ([#268](https://github.com/Tektii/trading-gateway/issues/268)) ([0dc2888](https://github.com/Tektii/trading-gateway/commit/0dc28883714fdb7fe991bbc2c003b0c084d7cdfe))
+* **core:** size exits to what a fill opened, and cancel those of a reversed position ([#247](https://github.com/Tektii/trading-gateway/issues/247)) ([acd3dbc](https://github.com/Tektii/trading-gateway/commit/acd3dbc5528d11b52a5b25b2acde9324c7c2b500))
+* **core:** track an order as soon as the broker accepts it ([#313](https://github.com/Tektii/trading-gateway/issues/313)) ([4e2cb89](https://github.com/Tektii/trading-gateway/commit/4e2cb89c5b7de7b011b707a4f41603fd8ace0a98))
+* **examples:** exit the RSI strategy without order events ([#327](https://github.com/Tektii/trading-gateway/issues/327)) ([8bf0db3](https://github.com/Tektii/trading-gateway/commit/8bf0db32606bc0a9dafb1ddf23b8a789b6409e42))
+* finish a submit or an exit move when the caller stops waiting ([#308](https://github.com/Tektii/trading-gateway/issues/308)) ([dc6eb5b](https://github.com/Tektii/trading-gateway/commit/dc6eb5b59e6e17e989600f825e81b03460bb6262))
+* **oanda,saxo:** refuse an order with an OCO group instead of ignoring it ([#299](https://github.com/Tektii/trading-gateway/issues/299)) ([ef36f69](https://github.com/Tektii/trading-gateway/commit/ef36f697fe1f729195a59eedaad24924d200c86a))
+* **oanda:** close at the limit price instead of refusing ([#211](https://github.com/Tektii/trading-gateway/issues/211)) ([2779d49](https://github.com/Tektii/trading-gateway/commit/2779d493c2c0852022d88b2c482329e75c41cfc8))
+* **oanda:** keep an entry's exits when it is modified ([#246](https://github.com/Tektii/trading-gateway/issues/246)) ([d242ecd](https://github.com/Tektii/trading-gateway/commit/d242ecd1e3f4b958d3ca141395dc55b93c331e43))
+* **oanda:** list orders despite one the gateway cannot read ([#282](https://github.com/Tektii/trading-gateway/issues/282)) ([4854b07](https://github.com/Tektii/trading-gateway/commit/4854b07786600116265af6473a928621542726d0))
+* **oanda:** move the stop or take-profit of an open trade ([#305](https://github.com/Tektii/trading-gateway/issues/305)) ([864bd2e](https://github.com/Tektii/trading-gateway/commit/864bd2e1d99c5e52d61aa8a59bb2ba957ddf3d2a))
+* **oanda:** report a replaced order as modified, not cancelled ([#279](https://github.com/Tektii/trading-gateway/issues/279)) ([4fcdb9a](https://github.com/Tektii/trading-gateway/commit/4fcdb9a01255ca146347a7a7efc919f22c768811))
+* **oanda:** say what an exit attached to a trade closes ([#338](https://github.com/Tektii/trading-gateway/issues/338)) ([971b1e6](https://github.com/Tektii/trading-gateway/commit/971b1e61f746848d32f593fda8ab2fbd51d3c149))
+* **oanda:** send order events missed while the transaction stream was down ([#328](https://github.com/Tektii/trading-gateway/issues/328)) ([97e11db](https://github.com/Tektii/trading-gateway/commit/97e11dbd5cb0cd32630811fe5a05496ae9ec3fbe))
+* **oanda:** tell strategies when a broker stream is lost ([#249](https://github.com/Tektii/trading-gateway/issues/249)) ([d8bafcf](https://github.com/Tektii/trading-gateway/commit/d8bafcf3fb1d0d8987740309bea58b82686e2919))
+* place exits whatever the strategy subscribed to ([#298](https://github.com/Tektii/trading-gateway/issues/298)) ([7d84987](https://github.com/Tektii/trading-gateway/commit/7d84987814bd62febfd62b49ce62193ba321e5f0))
+* **saxo:** bring the stream back after a drop, a reset or a disconnect ([#290](https://github.com/Tektii/trading-gateway/issues/290)) ([7a1d35c](https://github.com/Tektii/trading-gateway/commit/7a1d35c9d55457d0a21000c3c8d5ec351d8023c9))
+* **saxo:** close at the limit price instead of refusing ([#228](https://github.com/Tektii/trading-gateway/issues/228)) ([d78e3ba](https://github.com/Tektii/trading-gateway/commit/d78e3ba8257ecbef06ea013e6a7109c00d13a6dc))
+* **saxo:** modify an order with the request Saxo documents ([#289](https://github.com/Tektii/trading-gateway/issues/289)) ([5f7eb03](https://github.com/Tektii/trading-gateway/commit/5f7eb039a94c4530c7d2be58d9dec87766d9f0ab))
+* **saxo:** place stop orders and exits as Saxo lists them ([#344](https://github.com/Tektii/trading-gateway/issues/344)) ([03fc9d7](https://github.com/Tektii/trading-gateway/commit/03fc9d700c55fd3839d646f041d58867bc64ca39))
+* **saxo:** return null for a position value Saxo does not give ([#337](https://github.com/Tektii/trading-gateway/issues/337)) ([a15e9ed](https://github.com/Tektii/trading-gateway/commit/a15e9edb11cf684fb7db7e0767543437c4651d26))
+* **saxo:** send a stop-limit order's stop price ([#288](https://github.com/Tektii/trading-gateway/issues/288)) ([1865eb6](https://github.com/Tektii/trading-gateway/commit/1865eb6227ebc0b47b64e44a42080392e071e8c6))
+* **saxo:** send market orders and market closes as day orders ([#314](https://github.com/Tektii/trading-gateway/issues/314)) ([810e0eb](https://github.com/Tektii/trading-gateway/commit/810e0ebf72ab9f7675715453a9ead4ff224045b3))
+* **saxo:** send order events for CFDs, not only spot FX ([#291](https://github.com/Tektii/trading-gateway/issues/291)) ([7fd60a1](https://github.com/Tektii/trading-gateway/commit/7fd60a1394a49f7b68c5ce83aa1d7282c1a62077))
+* **saxo:** show the real entry price, current price and profit of a position ([#287](https://github.com/Tektii/trading-gateway/issues/287)) ([0eea4ac](https://github.com/Tektii/trading-gateway/commit/0eea4ac37e8ef383802e3aa911eb29ca1d6711f2))
+* **saxo:** tell the strategy when an order fills or ends ([#286](https://github.com/Tektii/trading-gateway/issues/286)) ([dfe2fc7](https://github.com/Tektii/trading-gateway/commit/dfe2fc720109a746488ad35ee661936fb4233d50))
+* **saxo:** use a token with no refresh token until Saxo refuses it ([#309](https://github.com/Tektii/trading-gateway/issues/309)) ([1c515fa](https://github.com/Tektii/trading-gateway/commit/1c515fad229e3217245a3631bb60c705473741ab))
+* stop claiming trailing stops and refuse a new trailing distance ([#333](https://github.com/Tektii/trading-gateway/issues/333)) ([85f962c](https://github.com/Tektii/trading-gateway/commit/85f962ce48bc50428c3b51b0d898d163a57bf3ac))
+* **tektii,mock:** close at the limit price instead of refusing ([#220](https://github.com/Tektii/trading-gateway/issues/220)) ([fc43462](https://github.com/Tektii/trading-gateway/commit/fc434623b818a4a573a12973cfcb907d81f30744))
+* **tektii:** cancel the exits of a liquidated position ([#269](https://github.com/Tektii/trading-gateway/issues/269)) ([d53ca7a](https://github.com/Tektii/trading-gateway/commit/d53ca7a053564c6b4a3ab9cd4baf9d91971cffe2))
+* **tektii:** restore an exit when moving it is rejected ([#205](https://github.com/Tektii/trading-gateway/issues/205)) ([463ab2c](https://github.com/Tektii/trading-gateway/commit/463ab2c8b5e478a2f0ceb0bba3b3c15878ee4ecc))
+* **tektii:** send a backtest only the order events it subscribed to ([#238](https://github.com/Tektii/trading-gateway/issues/238)) ([f52a9b6](https://github.com/Tektii/trading-gateway/commit/f52a9b6ba26c0f8a0c6e0560cd19948a4d3c39b6))
+
 ## [0.3.0](https://github.com/Tektii/trading-gateway/compare/v0.2.0...v0.3.0) (2026-12-22)
 
 
