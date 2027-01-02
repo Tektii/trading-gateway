@@ -14,7 +14,7 @@ use tektii_gateway_core::models::{
 /// - Bracket orders: Supported for ALL instruments via entry + SL + TP related orders
 /// - OCO orders: Not supported: the gateway does not link orders on Saxo
 /// - OTO orders: Supported via `IfDoneMaster`/Slave related orders
-/// - Trailing stops: Supported natively
+/// - Trailing stops: Not supported: the gateway refuses them
 ///
 /// Position mode is Netting (one position per instrument).
 #[derive(Debug, Default, Clone)]
@@ -59,12 +59,10 @@ impl ProviderCapabilities for SaxoCapabilities {
                 OrderType::Limit,
                 OrderType::Stop,
                 OrderType::StopLimit,
-                OrderType::TrailingStop,
             ],
             position_mode: PositionMode::Netting,
             features: vec![
                 "bracket_orders".to_string(),
-                "trailing_stop".to_string(),
                 "get_quote".to_string(),
                 "short_selling".to_string(),
             ],

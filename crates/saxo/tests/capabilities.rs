@@ -18,12 +18,13 @@ async fn capabilities_features() {
     assert!(caps.supported_order_types.contains(&OrderType::Stop));
     assert!(caps.supported_order_types.contains(&OrderType::StopLimit));
     assert!(
-        caps.supported_order_types
+        !caps
+            .supported_order_types
             .contains(&OrderType::TrailingStop)
     );
 
     assert!(caps.features.contains(&"bracket_orders".to_string()));
-    assert!(caps.features.contains(&"trailing_stop".to_string()));
+    assert!(!caps.features.contains(&"trailing_stop".to_string()));
     assert!(caps.features.contains(&"get_quote".to_string()));
     assert!(caps.features.contains(&"short_selling".to_string()));
 

@@ -3,7 +3,7 @@ mod helpers;
 use std::sync::Arc;
 
 use helpers::{
-    forex_order, saxo_order_json, saxo_order_response_json, saxo_precheck_error_json,
+    details_path, forex_order, saxo_order_json, saxo_order_response_json, saxo_precheck_error_json,
     saxo_precheck_ok_json, sent_order, test_adapter, test_adapter_with_precheck,
 };
 use rust_decimal_macros::dec;
@@ -14,7 +14,7 @@ use tektii_gateway_core::models::{
     ModifyOrderRequest, ModifyOrderResult, OrderQueryParams, OrderStatus, OrderType, Side,
 };
 use tektii_gateway_test_support::harness::spawn_test_gateway_with_adapter;
-use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use tektii_gateway_test_support::wiremock_helpers::{mount_empty, mount_json, start_mock_server};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -36,6 +36,7 @@ async fn submit_market_order() {
     let handle = adapter.submit_order(&request).await.unwrap();
     assert_eq!(handle.id, "ORD-1");
     let sent = sent_order(&server).await;
+    assert_eq!(sent["OrderType"], "Market");
     assert_eq!(sent["OrderDuration"]["DurationType"], "DayOrder");
     assert_eq!(handle.status, OrderStatus::Open, "Saxo has not filled it");
 }
@@ -155,19 +156,110 @@ async fn submit_stop_limit_order() {
     assert_eq!(sent["StopLimitPrice"], json!(1.085));
 }
 
+/// Saxo refuses `StopIfTraded` on spot FX and `Stop` on a CFD.
 #[tokio::test]
-async fn submit_trailing_stop_order() {
+async fn a_stop_is_sent_as_the_type_saxo_lists_for_the_instrument() {
+    for (symbol, uic, asset_type, stop_type) in [
+        ("EURUSD:FxSpot", 21, "FxSpot", "Stop"),
+        ("US500:CfdOnIndex", 101, "CfdOnIndex", "StopIfTraded"),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let adapter = test_adapter(&server, &base_url).await;
+        let accepted = saxo_order_response_json("ORD-1");
+        mount_json(&server, "POST", "/trade/v2/orders", 200, accepted).await;
+
+        let stop = OrderRequest {
+            stop_price: Some(dec!(90)),
+            ..forex_order(symbol, Side::Sell, OrderType::Stop, dec!(1))
+        };
+        let entry = OrderRequest {
+            limit_price: Some(dec!(95)),
+            stop_loss: Some(dec!(90)),
+            take_profit: Some(dec!(110)),
+            ..forex_order(symbol, Side::Buy, OrderType::Limit, dec!(1))
+        };
+        adapter.submit_order(&stop).await.unwrap();
+        adapter.submit_order(&entry).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let sent: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/trade/v2/orders")
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent[0]["OrderType"], stop_type, "{symbol}");
+        assert_eq!(sent[1]["OrderType"], "Limit", "{symbol}");
+        let legs = sent[1]["Orders"].as_array().unwrap();
+        assert_eq!(legs[0]["OrderType"], stop_type, "{symbol}");
+        assert_eq!(legs[1]["OrderType"], "Limit", "{symbol}");
+        for leg in legs {
+            assert_eq!(leg["ManualOrder"], false, "Saxo wants it on every order");
+        }
+
+        let details = details_path(uic, asset_type);
+        let reads = requests.iter().filter(|r| r.url.path() == details).count();
+        assert_eq!(reads, 1, "{symbol}: the answer is kept");
+    }
+}
+
+/// Without its stop-loss, the entry would leave the position unprotected.
+#[tokio::test]
+async fn nothing_is_placed_when_the_stop_type_is_unknown() {
+    for (status, details) in [
+        (200, json!({ "SupportedOrderTypes": ["Limit", "Market"] })),
+        (500, json!({ "Message": "Server Error" })),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let path = details_path(21, "FxSpot");
+        mount_json(&server, "GET", &path, status, details).await;
+        let adapter = test_adapter(&server, &base_url).await;
+        let accepted = saxo_order_response_json("ORD-1");
+        mount_json(&server, "POST", "/trade/v2/orders", 200, accepted).await;
+
+        let entry = OrderRequest {
+            limit_price: Some(dec!(1.1)),
+            stop_loss: Some(dec!(1.08)),
+            ..forex_order("EURUSD:FxSpot", Side::Buy, OrderType::Limit, dec!(1000))
+        };
+        let error = adapter.submit_order(&entry).await.unwrap_err();
+
+        if status == 200 {
+            let refused = matches!(error, GatewayError::UnsupportedOperation { .. });
+            assert!(refused, "{error:?}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "POST"));
+    }
+}
+
+/// The circuit breaker would also block closing a position and cancelling an order.
+#[tokio::test]
+async fn failed_reads_of_instrument_details_do_not_stop_other_trading() {
+    let (server, base_url) = start_mock_server().await;
+    let path = details_path(21, "FxSpot");
+    let failure = json!({ "Message": "Server Error" });
+    mount_json(&server, "GET", &path, 500, failure).await;
+    let adapter = test_adapter(&server, &base_url).await;
+    mount_empty(&server, "DELETE", "/trade/v2/orders/ORD-1", 200).await;
+
+    let stop = OrderRequest {
+        stop_price: Some(dec!(1.09)),
+        ..forex_order("EURUSD:FxSpot", Side::Sell, OrderType::Stop, dec!(1000))
+    };
+    for _ in 0..3 {
+        adapter.submit_order(&stop).await.unwrap_err();
+    }
+
+    adapter.cancel_order("ORD-1").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_trailing_stop_is_refused_before_anything_is_sent() {
     let (server, base_url) = start_mock_server().await;
     let adapter = test_adapter(&server, &base_url).await;
-
-    mount_json(
-        &server,
-        "POST",
-        "/trade/v2/orders",
-        200,
-        saxo_order_response_json("ORD-5"),
-    )
-    .await;
+    let accepted = saxo_order_response_json("ORD-5");
+    mount_json(&server, "POST", "/trade/v2/orders", 200, accepted).await;
+    let sent_before = server.received_requests().await.unwrap().len();
 
     let request = OrderRequest {
         trailing_distance: Some(dec!(0.005)),
@@ -178,9 +270,12 @@ async fn submit_trailing_stop_order() {
             dec!(100000),
         )
     };
-    let handle = adapter.submit_order(&request).await.unwrap();
-    assert_eq!(handle.id, "ORD-5");
-    assert_eq!(handle.status, OrderStatus::Open);
+    let error = adapter.submit_order(&request).await.unwrap_err();
+
+    let refused = matches!(error, GatewayError::UnsupportedOperation { .. });
+    assert!(refused, "{error:?}");
+    let sent = server.received_requests().await.unwrap().len() - sent_before;
+    assert_eq!(sent, 0, "nothing goes to Saxo");
 }
 
 #[tokio::test]
@@ -486,7 +581,7 @@ async fn modify_order_sends_the_whole_order_with_its_id() {
     );
 }
 
-/// Saxo refuses to turn a `Stop` into the `StopIfTraded` the gateway places.
+/// Saxo refuses to turn a `Stop` into a `StopIfTraded`.
 #[tokio::test]
 async fn modify_stop_order_keeps_its_saxo_type() {
     let order = json!({ "OrderType": "Stop", "Price": 1.09 });

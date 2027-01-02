@@ -50,6 +50,15 @@ pub struct SaxoInstrumentData {
     pub price_decimals: Option<u8>,
 }
 
+/// Response from `GET /ref/v1/instruments/details/{Uic}/{AssetType}`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SaxoInstrumentDetails {
+    /// The order types Saxo takes for this instrument.
+    #[serde(default)]
+    pub supported_order_types: Vec<String>,
+}
+
 /// Resolved Saxo instrument info for a symbol.
 #[derive(Debug, Clone)]
 pub struct SaxoInstrumentInfo {
