@@ -1524,7 +1524,9 @@ impl OandaAdapter {
                 order.symbol.clone_from(&trade.instrument);
                 order.side = side;
                 order.quantity = quantity;
-                order.remaining_quantity = quantity;
+                if order.status != OrderStatus::Filled {
+                    order.remaining_quantity = quantity;
+                }
             }
         }
         result

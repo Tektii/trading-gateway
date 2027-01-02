@@ -266,6 +266,25 @@ async fn attached_exits_are_listed_with_what_they_close() {
     }
 }
 
+#[tokio::test]
+async fn a_filled_exit_is_listed_with_nothing_remaining() {
+    let (server, base_url) = start_mock_server().await;
+    let mut exit = attached_exit("9", "7");
+    exit["state"] = json!("FILLED");
+    mount_json(&server, "GET", ORDERS, 200, json!({"orders": [exit]})).await;
+    let mut closed = oanda_trade_json_with_id("7", "EUR_USD", "0");
+    closed["initialUnits"] = json!("100");
+    mount_json(&server, "GET", TRADES, 200, json!({"trades": [closed]})).await;
+
+    let orders = test_adapter(&base_url)
+        .get_order_history(&OrderQueryParams::default())
+        .await
+        .unwrap();
+
+    assert_eq!(orders[0].quantity, dec!(100));
+    assert_eq!(orders[0].remaining_quantity, dec!(0));
+}
+
 /// A reconnect and the clean-up of limit closes read this list, and repeated failures
 /// must not open the circuit breaker, which stops all trading.
 #[tokio::test]
