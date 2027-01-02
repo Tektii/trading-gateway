@@ -840,6 +840,37 @@ async fn modify_order_not_found() {
     );
 }
 
+/// The caller must not think that a new trailing distance was applied.
+#[tokio::test]
+async fn a_modify_with_a_trailing_distance_is_refused_before_anything_is_sent() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_json(
+        &server,
+        "PATCH",
+        &format!("/v2/orders/{MODIFIED_ID}"),
+        200,
+        alpaca_order_json(&json!({"id": REPLACEMENT_ID})),
+    )
+    .await;
+
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(160)),
+        trailing_distance: Some(dec!(5)),
+        ..ModifyOrderRequest::default()
+    };
+    let err = adapter
+        .modify_order(MODIFIED_ID, &request)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, GatewayError::InvalidRequest { field: Some(field), .. } if field == "trailing_distance"),
+        "got: {err:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 const MODIFIED_ID: &str = "55555555-5555-5555-5555-555555555555";
 const REPLACEMENT_ID: &str = "66666666-6666-6666-6666-666666666666";
 

@@ -63,7 +63,7 @@ Explore the interactive API docs at [localhost:8080/swagger-ui](http://localhost
     - [Provider Selection](#provider-selection)
   - [API Documentation](#api-documentation)
   - [REST API Reference](#rest-api-reference)
-  - [Exit Management — Stop-Loss, Take-Profit, Trailing Stops](#exit-management--stop-loss-take-profit-trailing-stops)
+  - [Exit Management — Stop-Loss and Take-Profit](#exit-management--stop-loss-and-take-profit)
     - [After a Restart](#after-a-restart)
   - [WebSocket API — Real-Time Market Data and Order Events](#websocket-api--real-time-market-data-and-order-events)
     - [Connection](#connection)
@@ -91,7 +91,7 @@ Every broker speaks a different language. Different REST endpoints, different We
 Trading Gateway sits between your strategy and the broker. You code against one REST + WebSocket protocol. The gateway handles the rest.
 
 - **One protocol, any broker** — A single set of REST endpoints and WebSocket events for all supported brokers and exchanges. Language-agnostic: anything that speaks HTTP and WebSocket can connect — Python, Rust, JavaScript, or curl.
-- **Broker-agnostic exit management** — Stop-loss, take-profit, and trailing stops that work identically on every broker, whether or not the broker natively supports them. Automatic reconnection with exponential backoff. Your strategy places the order and moves on.
+- **Broker-agnostic exit management** — Stop-loss and take-profit that work identically on every broker, whether or not the broker natively supports them. Automatic reconnection with exponential backoff. Your strategy places the order and moves on.
 - **Backtest-to-live with zero code changes** — The [Tektii](https://tektii.com) backtesting engine implements the same protocol. Write your strategy once, backtest it against the engine, then point it at the gateway for live or paper trading. No adapter code, no if-else branches.
 
 ### How Trading Gateway Compares
@@ -100,7 +100,7 @@ Trading Gateway sits between your strategy and the broker. You code against one 
 |---|---|---|---|
 | Architecture | Standalone service | Embedded library | Session-based |
 | Language support | Any (REST + WebSocket) | Python, JS, PHP | C++, Java, C# |
-| Exit management | Built-in SL/TP/trailing | Manual | Manual |
+| Exit management | Built-in SL/TP | Manual | Manual |
 | Reconnection | Automatic with backoff | Manual | Library-dependent |
 | Metrics / monitoring | Prometheus built-in | None | Vendor-dependent |
 | Backtest parity | Same protocol | No | No |
@@ -428,9 +428,9 @@ The gateway exposes a normalised REST API at `/v1/...`. Each gateway instance se
 
 Full request/response schemas are available at `/swagger-ui`.
 
-## Exit Management — Stop-Loss, Take-Profit, Trailing Stops
+## Exit Management — Stop-Loss and Take-Profit
 
-The gateway provides broker-agnostic exit management — stop-loss, take-profit, and trailing stops that work identically across all supported brokers, regardless of each broker's native support.
+The gateway provides broker-agnostic exit management — stop-loss and take-profit that work identically across all supported brokers, regardless of each broker's native support.
 
 **How it works:**
 
@@ -458,7 +458,7 @@ curl -X POST http://localhost:8080/v1/orders \
 
 The gateway selects the best bracket strategy for each broker (native OCO where supported, synthetic management where not) and handles the full lifecycle: pending entry, fill detection, SL/TP placement, TTL-based cleanup of finished exits, and circuit breakers for position protection.
 
-**Trailing stops** are also supported — see `trailing_distance` and `trailing_type` in the order request fields.
+**Trailing stops are not supported.** The gateway does not run them itself. The OANDA and Tektii providers refuse a `TRAILING_STOP` order. To Alpaca and Saxo, the gateway passes the order on without details they require, so expect them to refuse it. On Alpaca, OANDA and Tektii, a modify that sets `trailing_distance` is refused and the order stays as it was.
 
 Configuration: `SL_TP_TTL_HOURS` and `EXIT_STATE_FILE` — see [Configuration](#configuration-environment-variables).
 

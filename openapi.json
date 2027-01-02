@@ -2030,7 +2030,7 @@
               "string",
               "null"
             ],
-            "description": "New trailing distance"
+            "description": "New trailing distance. Alpaca, OANDA and Tektii refuse a modify that sets it"
           }
         }
       },

@@ -14,7 +14,7 @@ use tektii_gateway_core::models::{
 /// - Bracket orders: Supported for ALL instruments via `onFill` parameters
 /// - OCO orders: Not supported as a standalone concept
 /// - OTO orders: Effectively supported via `onFill` (SL/TP created on fill)
-/// - Trailing stops: Supported natively (dependent orders on trades)
+/// - Trailing stops: Not supported. Oanda attaches them to trades, which the gateway does not do
 ///
 /// Position mode is detected from the account API (`hedgingEnabled` field).
 /// Defaults to Netting when not yet detected.
@@ -85,7 +85,6 @@ impl ProviderCapabilities for OandaCapabilities {
             },
             features: vec![
                 "bracket_orders".to_string(),
-                "trailing_stop".to_string(), // Dependent trailing stops on trades
                 "get_quote".to_string(),
                 "short_selling".to_string(),
             ],

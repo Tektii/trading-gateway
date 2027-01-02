@@ -687,7 +687,6 @@ impl OandaAdapter {
             request.quantity,
             request.stop_loss,
             request.take_profit,
-            request.trailing_distance,
         ]
         .iter()
         .any(Option::is_some);
@@ -2038,6 +2037,7 @@ impl TradingAdapter for OandaAdapter {
         order_id: &str,
         request: &ModifyOrderRequest,
     ) -> GatewayResult<ModifyOrderResult> {
+        request.refuse_trailing_distance("OANDA")?;
         self.check_circuit_breaker().await?;
 
         // Oanda modify is a full replacement via PUT.

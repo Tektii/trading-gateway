@@ -34,7 +34,7 @@ async fn capabilities_features_netting_account() {
     );
 
     assert!(caps.features.contains(&"bracket_orders".to_string()));
-    assert!(caps.features.contains(&"trailing_stop".to_string()));
+    assert!(!caps.features.contains(&"trailing_stop".to_string()));
     assert!(caps.features.contains(&"get_quote".to_string()));
     assert!(caps.features.contains(&"short_selling".to_string()));
 
