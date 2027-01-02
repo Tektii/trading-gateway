@@ -91,7 +91,9 @@ when the finding:
 ## 4. Push the fixes
 
 Run the gate as for any commit — `make check` green when the fix touches
-code, the manifests or `deny.toml` — then commit with a Conventional Commits
+code, the manifests or `deny.toml`, and a new run against the broker when the
+fix touches code that `CLAUDE.md` says to validate, with the description's
+block updated — then commit with a Conventional Commits
 message, staging files by name, and push. New commits only; the one force
 push this skill allows is the rebase in step 7.
 

@@ -38,6 +38,7 @@
       "Bash(git push * -f*)",
       "Bash(git push * +*)",
       "Bash(gh pr merge *)",
+      "Bash(gh * *broker-validation-waived*)",
       "Bash(gh pr review --approve*)",
       "Bash(gh pr review * --approve*)",
       "Bash(gh api *pulls/*/merge*)",
