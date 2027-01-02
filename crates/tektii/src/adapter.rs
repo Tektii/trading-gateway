@@ -440,6 +440,8 @@ impl TradingAdapter for TektiiAdapter {
         order_id: &str,
         request: &ModifyOrderRequest,
     ) -> GatewayResult<ModifyOrderResult> {
+        request.refuse_trailing_distance("Tektii")?;
+
         // Engine doesn't support native modify - implement as cancel + replace.
         // WARNING: This is non-atomic. If the replacement order fails, the original
         // is already cancelled with no rollback.
@@ -476,9 +478,7 @@ impl TradingAdapter for TektiiAdapter {
             stop_price: request.stop_price.or(original_order.stop_price),
             stop_loss: request.stop_loss.or(original_order.stop_loss),
             take_profit: request.take_profit.or(original_order.take_profit),
-            trailing_distance: request
-                .trailing_distance
-                .or(original_order.trailing_distance),
+            trailing_distance: original_order.trailing_distance,
             trailing_type: original_order.trailing_type,
             client_order_id: original_order.client_order_id.clone(),
             position_id: original_order.position_id.clone(),

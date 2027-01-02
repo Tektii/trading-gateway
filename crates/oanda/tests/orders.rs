@@ -1927,6 +1927,27 @@ async fn an_attached_exit_refuses_a_change_other_than_its_own_price() {
     }
 }
 
+/// The caller must not think that a new trailing distance was applied.
+#[tokio::test]
+async fn a_modify_with_a_trailing_distance_is_refused_before_anything_is_sent() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_exchange(&server, oanda_order_json(&json!({"id": "100"}))).await;
+
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(1.11)),
+        trailing_distance: Some(dec!(0.005)),
+        ..ModifyOrderRequest::default()
+    };
+    let err = adapter.modify_order("100", &request).await.unwrap_err();
+
+    assert!(
+        matches!(&err, GatewayError::InvalidRequest { field: Some(field), .. } if field == "trailing_distance"),
+        "got: {err:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 /// The replacement would drop the guarantee.
 #[tokio::test]
 async fn a_guaranteed_stop_cannot_be_modified() {

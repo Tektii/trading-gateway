@@ -29,16 +29,17 @@ fn alpaca_paper_has_correct_platform() {
 }
 
 #[test]
-fn alpaca_capabilities_include_brackets_and_trailing_stop() {
+fn alpaca_capabilities_include_brackets_but_not_trailing_stop() {
     let adapter = alpaca_adapter(TradingPlatform::AlpacaPaper);
     let caps = adapter.capabilities().capabilities();
 
     assert!(
-        caps.supported_order_types
+        !caps
+            .supported_order_types
             .contains(&OrderType::TrailingStop)
     );
     assert!(caps.supports_feature("bracket_orders"));
-    assert!(caps.supports_feature("trailing_stop"));
+    assert!(!caps.supports_feature("trailing_stop"));
     assert_eq!(caps.position_mode, PositionMode::Netting);
 }
 

@@ -781,6 +781,36 @@ async fn modify_order_preserves_ioc_time_in_force() {
     assert_eq!(result.order.time_in_force, TimeInForce::Ioc);
 }
 
+/// Modify cancels the order first, so a refusal after that would lose it.
+#[tokio::test]
+async fn a_modify_with_a_trailing_distance_is_refused_before_anything_is_sent() {
+    let (server, base_url) = start_mock_server().await;
+    let adapter = test_adapter(&base_url);
+    mount_modify_sequence(
+        &server,
+        engine_order_json(&json!({"order_type": "limit", "price": "150"})),
+        engine_order_handle_json(&json!({"id": "new-order-456"})),
+        engine_order_json(&json!({"id": "new-order-456"})),
+    )
+    .await;
+
+    let request = ModifyOrderRequest {
+        limit_price: Some(dec!(160)),
+        trailing_distance: Some(dec!(5)),
+        ..ModifyOrderRequest::default()
+    };
+    let err = adapter
+        .modify_order("order-abc-123", &request)
+        .await
+        .unwrap_err();
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(
+        matches!(&err, GatewayError::InvalidRequest { field: Some(field), .. } if field == "trailing_distance"),
+        "got: {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn modify_order_replacement_fails() {
     let (server, base_url) = start_mock_server().await;

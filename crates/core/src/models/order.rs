@@ -566,9 +566,25 @@ pub struct ModifyOrderRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub take_profit: Option<Decimal>,
 
-    /// New trailing distance
+    /// New trailing distance. Alpaca, OANDA and Tektii refuse a modify that sets it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailing_distance: Option<Decimal>,
+}
+
+impl ModifyOrderRequest {
+    /// Refuse a new trailing distance, for a provider that cannot apply one.
+    ///
+    /// Call it before anything is sent: the caller must not lose the order, or think
+    /// that the distance changed.
+    pub fn refuse_trailing_distance(&self, provider: &str) -> Result<(), GatewayError> {
+        if self.trailing_distance.is_some() {
+            return Err(GatewayError::InvalidRequest {
+                message: format!("{provider} orders cannot be given a new trailing_distance"),
+                field: Some("trailing_distance".to_string()),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Result of modifying an order.

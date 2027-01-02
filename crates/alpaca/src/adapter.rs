@@ -1863,6 +1863,7 @@ impl AlpacaAdapter {
         order_id: &str,
         request: &ModifyOrderRequest,
     ) -> GatewayResult<ModifyOrderResult> {
+        request.refuse_trailing_distance("Alpaca")?;
         if !is_valid_uuid(order_id) {
             return Err(GatewayError::OrderNotFound {
                 id: order_id.to_string(),

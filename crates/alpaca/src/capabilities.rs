@@ -80,13 +80,13 @@ impl ProviderCapabilities for AlpacaCapabilities {
                 OrderType::Limit,
                 OrderType::Stop,
                 OrderType::StopLimit,
-                OrderType::TrailingStop,
+                // TrailingStop excluded -- Alpaca needs a trail amount, which the
+                // gateway does not send.
             ],
             position_mode: PositionMode::Netting,
             features: vec![
                 "bracket_orders".to_string(), // For stocks only
                 "oco".to_string(),            // For stocks only
-                "trailing_stop".to_string(),
                 "hidden_orders".to_string(),
                 "iceberg_orders".to_string(),
                 "post_only".to_string(),
