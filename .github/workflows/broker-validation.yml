@@ -1,0 +1,33 @@
+name: Broker Validation
+
+# Its own workflow because it has to run again when the description or a label
+# changes, and CI should not. `pull_request` for the reason given in pr-title.yml.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  validate:
+    name: Broker validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test the check
+        run: scripts/test-check-broker-validation.sh
+      - name: Look for evidence from each broker the change reaches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          WAIVED: ${{ contains(github.event.pull_request.labels.*.name, 'broker-validation-waived') }}
+        run: |
+          if [ "$WAIVED" = true ]; then
+            echo "Waived by a maintainer with the broker-validation-waived label."
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[].filename' > "$RUNNER_TEMP/files"
+          scripts/check-broker-validation.sh < "$RUNNER_TEMP/files"

@@ -36,6 +36,47 @@ If this compiles, your environment is ready.
 
 4. Open a pull request against `main`
 
+## Broker Validation
+
+A mock shows that the code does what we expect. Only the broker shows that it accepts it. So a change to how the gateway talks to a broker is run against that broker's own test environment before the pull request is opened.
+
+| Changed | Run it against |
+|---------|----------------|
+| `crates/alpaca/src/` | Alpaca paper trading |
+| `crates/oanda/src/` | An OANDA practice account. Use one with hedging off and one with it on when the change touches positions or exits |
+| `crates/saxo/src/` | Saxo SIM |
+| `crates/core/src/` or `src/main.rs`, and no adapter | At least one of the three: pick one that the change affects |
+
+Binance is switched off and Tektii is a backtest engine, so neither is covered.
+
+1. Put the test credentials in `.env` (see [`.env.example`](.env.example)). Never use a live account.
+2. Load the file, because `cargo run` does not read it: `set -a; . ./.env 2>/dev/null; set +a`. Put single quotes around a value with special characters, such as a Saxo account key. For OANDA's hedging account, then run `export OANDA_ACCOUNT_ID="$OANDA_ACCOUNT_ID_HEDGING"`: the gateway reads only the first name.
+3. Run the gateway from your branch and exercise what you changed through it, including the failure you fixed. Calling the broker directly does not count. Use the smallest size the instrument allows: test accounts accept huge orders too. One run at a time per account.
+4. Cancel the orders and close the positions that you opened, and no others.
+5. Add one block per broker to the pull request description, with no credentials or account numbers in it. The environment starts with `Alpaca paper`, `OANDA practice` or `Saxo SIM`:
+
+   ````markdown
+   ### Saxo
+   - Environment: Saxo SIM, `EURUSD:FxSpot`
+   - Commit: `abc1234`
+   - Not exercised: none
+
+   ```
+   POST /v1/orders {"symbol":"EURUSD:FxSpot","order_type":"STOP", …}
+   201 {"id":"…","status":"OPEN"}
+   ```
+   ````
+
+If you change that code again, for example after a review, run it again and update the block.
+
+The `Broker validation` check fails while a block is missing or incomplete. Test a description before you open the pull request:
+
+```bash
+git diff --name-only origin/main... | PR_BODY=$(cat body.md) scripts/check-broker-validation.sh
+```
+
+If you have no account with the broker, say so in the pull request. A maintainer can run it for you, or waive the check with the `broker-validation-waived` label when a run would show nothing, such as for a renamed variable.
+
 ## Code Standards
 
 - **Formatting:** `rustfmt` with `max_width = 100` (see [`rustfmt.toml`](rustfmt.toml))
@@ -89,6 +130,8 @@ The `CI gate` check must pass before a PR can merge. It passes only if every job
 | Test | `cargo nextest run --workspace --all-features` |
 | Deny | `cargo deny check bans licenses sources` |
 | Features | `cargo check` with each feature flag individually and `--all-features` |
+
+`Broker validation` also runs: see [Broker Validation](#broker-validation).
 
 `Advisories` (`cargo deny check advisories`) also runs. It does not block a merge, because a newly published advisory can fail it on a PR that changed no dependency.
 
