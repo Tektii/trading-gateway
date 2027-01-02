@@ -2621,12 +2621,18 @@
         ],
         "properties": {
           "average_entry_price": {
-            "type": "string",
-            "description": "Weighted average entry price"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Weighted average entry price. Null means that the broker gave none."
           },
           "current_price": {
-            "type": "string",
-            "description": "Current market price"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current market price. Null means that the broker gave none."
           },
           "id": {
             "type": "string",
@@ -2679,8 +2685,11 @@
             "description": "Trading symbol"
           },
           "unrealized_pnl": {
-            "type": "string",
-            "description": "Unrealized profit/loss"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Unrealized profit/loss. Null means that the broker gave none."
           },
           "updated_at": {
             "type": "string",

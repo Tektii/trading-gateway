@@ -26,14 +26,17 @@ pub struct Position {
     /// Current position quantity
     pub quantity: Decimal,
 
-    /// Weighted average entry price
-    pub average_entry_price: Decimal,
+    /// Weighted average entry price. Null means that the broker gave none.
+    #[schema(required = true)]
+    pub average_entry_price: Option<Decimal>,
 
-    /// Current market price
-    pub current_price: Decimal,
+    /// Current market price. Null means that the broker gave none.
+    #[schema(required = true)]
+    pub current_price: Option<Decimal>,
 
-    /// Unrealized profit/loss
-    pub unrealized_pnl: Decimal,
+    /// Unrealized profit/loss. Null means that the broker gave none.
+    #[schema(required = true)]
+    pub unrealized_pnl: Option<Decimal>,
 
     /// Realized profit/loss (from partial closes)
     pub realized_pnl: Decimal,

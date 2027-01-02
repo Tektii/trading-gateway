@@ -358,9 +358,9 @@ impl AlpacaAdapter {
             symbol: pos.symbol,
             side,
             quantity: quantity.abs(), // Always positive, side indicates direction
-            average_entry_price: avg_entry_price,
-            current_price,
-            unrealized_pnl,
+            average_entry_price: Some(avg_entry_price),
+            current_price: Some(current_price),
+            unrealized_pnl: Some(unrealized_pnl),
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,

@@ -529,9 +529,13 @@ impl TradingAdapter for BinanceFuturesAdapter {
                     symbol: p.symbol,
                     side,
                     quantity: qty.abs(),
-                    average_entry_price: Decimal::from_str(&p.entry_price).unwrap_or_default(),
-                    current_price: Decimal::from_str(&p.mark_price).unwrap_or_default(),
-                    unrealized_pnl: Decimal::from_str(&p.un_realized_profit).unwrap_or_default(),
+                    average_entry_price: Some(
+                        Decimal::from_str(&p.entry_price).unwrap_or_default(),
+                    ),
+                    current_price: Some(Decimal::from_str(&p.mark_price).unwrap_or_default()),
+                    unrealized_pnl: Some(
+                        Decimal::from_str(&p.un_realized_profit).unwrap_or_default(),
+                    ),
                     realized_pnl: Decimal::ZERO,
                     margin_mode: Some(if p.margin_type == "cross" {
                         tektii_gateway_core::models::MarginMode::Cross

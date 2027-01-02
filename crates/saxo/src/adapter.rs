@@ -16,7 +16,6 @@ use super::types::{
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, broadcast};
@@ -79,8 +78,6 @@ pub struct SaxoAdapter {
     /// Limit closes whose submit failed without Saxo saying whether it placed
     /// them. Repeating the same close looks for the earlier order first.
     unresolved_limit_closes: Mutex<Vec<OrderRequest>>,
-    /// Position fields without a value that the log already mentions.
-    warned_missing: Mutex<HashSet<(String, &'static str)>>,
 }
 
 impl SaxoAdapter {
@@ -157,7 +154,6 @@ impl SaxoAdapter {
             precheck_enabled,
             bracket_links: BracketLinks::new(),
             unresolved_limit_closes: Mutex::new(Vec::new()),
-            warned_missing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -525,30 +521,8 @@ impl SaxoAdapter {
         let current_price = view
             .current_price
             .filter(|_| view.current_price_type.as_deref() != Some("None"));
-        // `Position` cannot say that a value is unknown, and failing the read would
-        // keep the position from being closed, so the log has to tell.
-        // Once per position and field, because positions are read often.
-        let decimal = |field: &'static str, value: Option<f64>| {
-            let value = value.and_then(rust_decimal::prelude::FromPrimitive::from_f64);
-            if value.is_none()
-                && self
-                    .warned_missing
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert((pos.net_position_id.clone(), field))
-            {
-                warn!(
-                    position_id = %pos.net_position_id,
-                    symbol = %symbol,
-                    field,
-                    "Saxo gave no value for a position field, so it is reported as 0"
-                );
-            }
-            value.unwrap_or_default()
-        };
-        let average_entry_price = decimal("average_entry_price", view.average_open_price);
-        let current_price = decimal("current_price", current_price);
-        let unrealized_pnl = decimal("unrealized_pnl", view.profit_loss_on_trade_in_base_currency);
+        let decimal =
+            |value: Option<f64>| value.and_then(rust_decimal::prelude::FromPrimitive::from_f64);
         let now = chrono::Utc::now();
 
         Ok(Position {
@@ -556,9 +530,9 @@ impl SaxoAdapter {
             symbol,
             side,
             quantity,
-            average_entry_price,
-            current_price,
-            unrealized_pnl,
+            average_entry_price: decimal(view.average_open_price),
+            current_price: decimal(current_price),
+            unrealized_pnl: decimal(view.profit_loss_on_trade_in_base_currency),
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,
