@@ -21,7 +21,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::circuit_breaker::CircuitBreakerSnapshot;
 use crate::error::{ApiError, ErrorCode, GatewayError};
-use crate::exit_management::{ExitEntry, ExitLegType, ReplaceExitLegError};
+use crate::exit_management::{ExitEntry, ExitLegType, PlacementResult, ReplaceExitLegError};
 use crate::limit_close;
 use crate::models::{
     Account, AssetClass, Bar, BarParams, CancelAllResult, CancelOrderResult, Capabilities,
@@ -185,10 +185,10 @@ pub async fn submit_order(
 /// gateway to synthesize them (`PendingSlTp`).
 ///
 /// Native-bracket/OCO platforms skip registration — the broker manages the
-/// exits itself. Registration failures are logged rather than returned: the
-/// parent order is already live at the broker, so the submission must still
-/// report success. A fill that raced ahead of registration is replayed from
-/// the exit handler's unmatched-fill buffer.
+/// exits itself. A registration failure is sent to the strategy as an alert
+/// rather than returned: the parent order is already live at the broker, so the
+/// submission must still report success. A fill that raced ahead of registration
+/// is replayed from the exit handler's unmatched-fill buffer.
 async fn register_pending_exits(state: &GatewayState, request: &OrderRequest, order_id: &str) {
     use crate::adapter::BracketStrategy;
 
@@ -257,8 +257,35 @@ async fn register_pending_exits(state: &GatewayState, request: &OrderRequest, or
                 error = %e,
                 "Failed to register pending SL/TP exits — position may be unprotected"
             );
+            alert_exits_lost(state, order_id, request, &e.to_string()).await;
         }
     }
+}
+
+/// Tell the strategy that none of the exits in `request` will be placed for an order
+/// that is live at the broker.
+async fn alert_exits_lost(
+    state: &GatewayState,
+    order_id: &str,
+    request: &OrderRequest,
+    reason: &str,
+) {
+    let registry = state.provider_registry();
+    let Some(router) = registry.get_event_router(state.platform()).await else {
+        return;
+    };
+    let lost: Vec<_> = [
+        (ExitLegType::StopLoss, request.stop_loss),
+        (ExitLegType::TakeProfit, request.take_profit),
+    ]
+    .into_iter()
+    .filter(|(_, price)| price.is_some())
+    // Never registered, so there is no placeholder to name.
+    .map(|(leg, _)| PlacementResult::failed(String::new(), leg, reason.to_string(), 0))
+    .collect();
+    router
+        .broadcast_unprotected_position_if_needed(order_id, &request.symbol, &lost)
+        .await;
 }
 
 /// Fill in the entry order an exit leg protects, leaving an already-resolved
@@ -428,28 +455,30 @@ async fn move_exits_to_replacement(
     let Some(exit_handler) = state.exit_handler_registry().get(&state.platform()) else {
         return;
     };
-    if exit_handler.has_filled(original_id) {
-        error!(
-            original_id,
-            replacement_id = %replacement.id,
-            "Modified order had already filled at least in part — its replacement has no SL/TP"
-        );
-        return;
-    }
+    let already_filled = exit_handler.has_filled(original_id);
+    let original_exits = if already_filled {
+        exit_handler
+            .get_placeholders_for_primary(original_id)
+            .iter()
+            .filter_map(|placeholder_id| exit_handler.get_entry(placeholder_id))
+            .collect()
+    } else {
+        waiting_exits.to_vec()
+    };
 
     // An unusable price must not cost the order the exit it already has.
     let price = |requested: Option<Decimal>, leg_type| {
         requested
             .filter(|price| *price > Decimal::ZERO)
             .or_else(|| {
-                let mut exits = waiting_exits.iter();
+                let mut exits = original_exits.iter();
                 exits
                     .find(|exit| exit.order_type == leg_type)
                     .map(|exit| exit.trigger_price)
             })
     };
     // Position events are matched to exits by the symbol the entry was submitted with.
-    let symbol = waiting_exits
+    let symbol = original_exits
         .first()
         .map_or(&replacement.symbol, |exit| &exit.symbol);
     let mut order = OrderRequest::market(symbol, replacement.side, replacement.quantity);
@@ -458,6 +487,19 @@ async fn move_exits_to_replacement(
         .clone_from(&replacement.client_order_id);
     order.stop_loss = price(request.stop_loss, ExitLegType::StopLoss);
     order.take_profit = price(request.take_profit, ExitLegType::TakeProfit);
+
+    // The exits stay with the original, because they cover what it filled.
+    if already_filled {
+        let reason = format!("order {original_id} had already filled at least in part");
+        error!(
+            original_id,
+            replacement_id = %replacement.id,
+            "Modified order had already filled at least in part — its replacement has no SL/TP"
+        );
+        alert_exits_lost(state, &replacement.id, &order, &reason).await;
+        return;
+    }
+
     // Registered before anything waits, as on submit, so that a position close in the
     // meantime finds the replacement's exits.
     register_pending_exits(state, &order, &replacement.id).await;

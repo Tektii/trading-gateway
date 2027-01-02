@@ -19,7 +19,7 @@ use tektii_gateway_core::exit_management::{ExitHandler, ExitHandling};
 use tektii_gateway_core::models::{
     ModifyOrderResult, OrderHandle, OrderStatus, OrderType, PositionSide, TradingPlatform,
 };
-use tektii_gateway_core::websocket::messages::{OrderEventType, WsMessage};
+use tektii_gateway_core::websocket::messages::{OrderEventType, WsErrorCode, WsMessage};
 use tektii_gateway_test_support::harness::{
     StrategyClient, TestGateway, spawn_test_gateway_with_exit_management,
 };
@@ -416,4 +416,44 @@ async fn exits_of_a_partly_filled_entry_are_left_alone() {
     assert_eq!(f.placed(), before);
     assert_eq!(f.exits().get_placeholders_for_primary(ORIGINAL).len(), 2);
     assert!(!f.exits().has_pending_for_primary(REPLACEMENT));
+}
+
+/// The rest of the order fills under the new id, which no exit waits on.
+#[tokio::test]
+async fn modifying_a_partly_filled_entry_alerts_the_strategy_that_the_rest_has_no_exits() {
+    for (submitted, modify, lost) in [
+        (
+            both_exits(),
+            json!({ "limit_price": "101" }),
+            vec!["StopLoss", "TakeProfit"],
+        ),
+        (
+            json!({ "stop_loss": "90" }),
+            json!({ "limit_price": "101" }),
+            vec!["StopLoss"],
+        ),
+        (
+            json!({ "stop_loss": "90" }),
+            json!({ "take_profit": "120" }),
+            vec!["StopLoss", "TakeProfit"],
+        ),
+    ] {
+        let mut f = Fixture::new(adapter(replaced()), submitted).await;
+        f.event(OrderEventType::OrderPartiallyFilled, ORIGINAL, dec!(1))
+            .await;
+
+        assert_eq!(f.modify(modify).await, 200);
+
+        let Some(WsMessage::Error { code, details, .. }) = f.client.recv_message(TIMEOUT).await
+        else {
+            panic!("no alert for lost exits {lost:?}");
+        };
+        assert_eq!(code, WsErrorCode::PositionUnprotected);
+        let details = details.expect("alert carries details");
+        assert_eq!(details["order_id"], REPLACEMENT);
+        assert_eq!(details["symbol"], "AAPL");
+        let failed = details["failed_exits"].as_array().expect("failed exits");
+        let legs: Vec<_> = failed.iter().map(|exit| &exit["type"]).collect();
+        assert_eq!(legs, lost);
+    }
 }
