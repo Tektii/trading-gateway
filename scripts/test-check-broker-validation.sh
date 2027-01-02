@@ -41,9 +41,12 @@ expect pass "core changed, one broker validated" crates/core/src/events/router.r
 expect fail "main.rs changed, nothing validated" src/main.rs ""
 expect fail "a mock is not the broker" $SAXO_SRC "$(block Saxo 'wiremock')"
 expect fail "the live environment does not count" $SAXO_SRC "$(block Saxo 'Saxo live')"
+expect fail "a mock that names the test environment" $SAXO_SRC "$(block Saxo 'wiremock replay of Saxo SIM')"
+expect fail "a live account that names the test environment" $SAXO_SRC "$(block Saxo 'Saxo live (not SIM)')"
 expect fail "no commit" $SAXO_SRC "$(grep -v Commit <<<"$saxo")"
 expect fail "no output" $SAXO_SRC "$(grep -v POST <<<"$saxo")"
 expect fail "the block is inside a comment" $SAXO_SRC "<!--"$'\n'"$saxo"$'\n'"-->"
+expect fail "the block is inside a comment that is never closed" $SAXO_SRC "<!--"$'\n'"$saxo"
 expect fail "the next section's evidence does not count" $SAXO_SRC $'### Saxo\n\n## Other\n'"$(tail -n +2 <<<"$saxo")"
 
 exit $failed

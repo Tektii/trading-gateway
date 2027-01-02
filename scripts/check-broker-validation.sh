@@ -9,14 +9,14 @@
 set -euo pipefail
 
 files=$(cat)
-body=$(printf '%s' "${PR_BODY:-}" | perl -0pe 's/\r//g; s/<!--.*?-->//gs')
+body=$(printf '%s' "${PR_BODY:-}" | perl -0pe 's/\r//g; s/<!--.*?(-->|\z)//gs')
 
-# What the Environment line has to name, so that a mock or a live account does not pass.
+# What the Environment line has to start with, so that a mock or a live account does not pass.
 test_environment() {
   case $1 in
-    alpaca) echo paper ;;
-    oanda) echo practice ;;
-    saxo) echo sim ;;
+    alpaca) echo "Alpaca paper" ;;
+    oanda) echo "OANDA practice" ;;
+    saxo) echo "Saxo SIM" ;;
   esac
 }
 
@@ -31,8 +31,8 @@ missing() {
     }
     inside')
   [ -n "${block//[[:space:]]/}" ] || { echo "no \"### $1\" block"; return; }
-  grep -qiwE "environment:.*$(test_environment "$1")" <<<"$block" ||
-    echo "no \"Environment:\" line naming its $(test_environment "$1") environment"
+  grep -qiE "^[[:space:]]*[-*]?[[:space:]]*environment:[[:space:]]*$(test_environment "$1")\b" <<<"$block" ||
+    echo "no line starting \"Environment: $(test_environment "$1")\""
   grep -qiE 'commit:[^0-9a-f]*[0-9a-f]{7,40}' <<<"$block" || echo 'no "Commit:" line with the commit that was run'
   awk '/^```/ { fence = !fence; next } fence && NF { found = 1 } END { exit !found }' <<<"$block" ||
     echo "no output in a code block"
