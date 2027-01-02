@@ -146,21 +146,33 @@ impl StateManager {
         }
     }
 
-    /// Clear and repopulate from provider data (on reconnect).
+    /// Replace what is cached with provider data (on reconnect).
     ///
-    /// This performs a full sync, replacing all cached state with fresh data
-    /// from the provider. Exit order tracking is NOT preserved - that's handled
+    /// An order that the provider does not list is kept: one that the reconciliation
+    /// found to have ended is already removed, and any other still has to be looked up
+    /// or to get its event. Exit order tracking is NOT preserved - that's handled
     /// separately by the Exit Handler. OCO groups are kept, as providers do not store
     /// them: one that lists an order without its group has not ended the group. So are
     /// the fills of a group that still has an order to cancel or to fill.
     pub fn sync_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
-        self.orders.clear();
         self.positions.clear();
         self.position_by_symbol.clear();
         self.oco_fills
             .retain(|group_id, _| !self.get_oco_siblings(group_id, "").is_empty());
         self.filled_positions.clear();
         self.load_from_provider(orders, positions);
+    }
+
+    /// Stop tracking an order without knowing how it ended.
+    pub fn forget_order(&self, order_id: &str) {
+        self.orders.remove(order_id);
+    }
+
+    /// Track orders again that were taken to have ended.
+    pub fn track_again(&self, orders: Vec<CachedOrder>) {
+        for order in orders {
+            self.orders.entry(order.order_id.clone()).or_insert(order);
+        }
     }
 
     /// Add provider data to what is cached (on the first connection).
@@ -354,15 +366,13 @@ impl StateManager {
         self.orders.retain(|_, order| !order.only_submitted);
     }
 
-    /// Note that the stream is back, and return the orders to look up.
-    #[must_use]
-    pub fn start_reconnection(&self) -> Vec<String> {
+    /// Note that the stream is back. Any number of lookups can follow.
+    pub fn start_reconnection(&self) {
         let _ended = self
             .ended_orders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.connections.fetch_add(1, Ordering::SeqCst);
-        self.get_all_order_ids()
     }
 
     /// Track an order that the provider has just accepted.

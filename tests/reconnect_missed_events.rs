@@ -8,7 +8,7 @@ use axum::extract::State;
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -30,11 +30,13 @@ use tektii_gateway_core::websocket::connection::{WsConnection, WsConnectionManag
 use tektii_gateway_core::websocket::messages::{
     ConnectionEventType, InstrumentSubscription, OrderEventType, WsErrorCode, WsMessage,
 };
-use tektii_gateway_core::websocket::provider::ProviderEvent;
+use tektii_gateway_core::websocket::provider::{ProviderEvent, ProviderStream};
 use tektii_gateway_core::websocket::registry::ProviderRegistry;
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
 use tektii_gateway_test_support::mock_provider::MockWebSocketProvider;
-use tektii_gateway_test_support::models::{test_order, test_order_request, test_position};
+use tektii_gateway_test_support::models::{
+    test_order, test_order_request, test_position, test_quote,
+};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
 const SYMBOL: &str = "BTCUSD";
@@ -665,4 +667,457 @@ async fn no_stop_is_placed_late_for_a_position_that_has_closed() {
             "before the first connection: {before_first_connection}, {submitted:?}"
         );
     }
+}
+
+/// A provider such as OANDA reconnects its own streams, so its event channel stays open.
+impl Fixture {
+    fn send(&self, event: impl Into<ProviderEvent>) {
+        let stream = self.stream.as_ref().expect("stream open");
+        stream.send(event.into()).expect("stream open");
+    }
+
+    fn report(&self, stream: ProviderStream, event: ConnectionEventType) {
+        self.send(ProviderEvent::stream_change(PLATFORM, stream, event));
+    }
+
+    fn lose_transactions(&self) {
+        self.report(Transactions, BrokerDisconnected);
+    }
+
+    fn restore_transactions(&self) {
+        self.report(Transactions, BrokerReconnected);
+    }
+
+    /// What the strategy is told until nothing more comes, by name.
+    async fn told(&mut self) -> Vec<String> {
+        let mut told = Vec::new();
+        while let Ok(Some((message, _))) = timeout(QUIET, self.strategy.recv()).await {
+            told.push(match message {
+                WsMessage::Connection { event, .. } => format!("{event:?}"),
+                WsMessage::Order { event, order, .. } => format!("{event:?} {}", order.id),
+                WsMessage::QuoteData { .. } => "Quote".to_string(),
+                WsMessage::Error { details, .. } => {
+                    format!("Unknown {}", details.unwrap()["order_id"].as_str().unwrap())
+                }
+                other => panic!("unexpected message {other:?}"),
+            });
+        }
+        told
+    }
+}
+
+use ConnectionEventType::{BrokerConnectionFailed, BrokerDisconnected, BrokerReconnected};
+use ProviderStream::{Prices, Transactions};
+
+fn order_message(event: OrderEventType, order: Order) -> WsMessage {
+    WsMessage::Order {
+        event,
+        order,
+        parent_order_id: None,
+        timestamp: Utc::now(),
+    }
+}
+
+/// A broker at which the entry filled during the gap.
+fn entry_filled() -> MockTradingAdapter {
+    MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Filled, dec!(10)))
+        .with_submit_order_response(accepted("stop-1"))
+}
+
+fn unavailable() -> GatewayError {
+    GatewayError::ProviderUnavailable {
+        message: "connection reset".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn orders_that_ended_while_the_transaction_stream_was_down_are_looked_up() {
+    let cancelled = order("other", OrderStatus::Cancelled, dec!(0));
+    let mut f = Fixture::new(entry_filled().with_order(cancelled), &[]).await;
+    f.restore_transactions();
+    f.register_stop();
+    f.track(ENTRY).await;
+    f.track("other").await;
+    assert!(f.told().await.is_empty(), "the first connect is no news");
+
+    f.lose_transactions();
+    f.restore_transactions();
+
+    let mut told = f.told().await;
+    told[1..3].sort();
+    assert_eq!(
+        told,
+        [
+            "BrokerDisconnected",
+            "OrderCancelled other",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+    assert_eq!(f.adapter.submitted_orders().len(), 1, "the entry's stop");
+    assert!(f.router.state_manager().get_order(ENTRY).is_none());
+}
+
+#[tokio::test]
+async fn prices_pass_and_order_events_wait_while_missed_orders_are_looked_up() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(100));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    f.lose_transactions();
+
+    f.restore_transactions();
+    // The lookup finds this fill too.
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    let new = order("new", OrderStatus::Open, dec!(0));
+    f.send(order_message(OrderEventType::OrderCreated, new));
+    f.send(WsMessage::quote(test_quote(SYMBOL)));
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "Quote",
+            "OrderFilled entry-1",
+            "BrokerReconnected",
+            "OrderCreated new"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_lookup_that_failed_is_tried_again_before_the_broker_is_called_back() {
+    for broker in [
+        entry_filled().with_get_orders_error(unavailable()),
+        entry_filled().with_get_positions_error(unavailable()),
+    ] {
+        let mut f = Fixture::new(broker, &[]).await;
+        f.track(ENTRY).await;
+        assert!(f.told().await.is_empty(), "the first load is over");
+        let listings = f.adapter.order_listings();
+
+        f.lose_transactions();
+        f.restore_transactions();
+
+        assert_eq!(
+            f.told().await,
+            [
+                "BrokerDisconnected",
+                "OrderFilled entry-1",
+                "BrokerReconnected"
+            ]
+        );
+        assert_eq!(f.adapter.order_listings() - listings, 2);
+
+        // The first try found this fill. The stream can bring it after the second.
+        let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+        f.send(order_message(OrderEventType::OrderFilled, filled));
+        assert!(f.told().await.is_empty(), "the fill was reported");
+    }
+}
+
+/// The stream may stop for good before the order can be looked up again, so the strategy
+/// is told at once that its fate is unknown, but not at every try.
+#[tokio::test]
+async fn an_order_that_cannot_be_looked_up_is_reported_once_as_unknown() {
+    let broker = entry_filled()
+        .with_get_order_error(unavailable())
+        .with_get_order_error(unavailable())
+        .with_get_orders_error(unavailable())
+        .with_get_positions_error(unavailable());
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "Unknown entry-1",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+/// OANDA fills part of an order and cancels the rest, and then reports the order as
+/// cancelled without saying that any of it filled.
+#[tokio::test]
+async fn a_fill_that_the_lookup_did_not_find_is_not_taken_for_a_repeat() {
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Cancelled, dec!(0)))
+        .with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(4));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    let cancelled = order(ENTRY, OrderStatus::Cancelled, dec!(4));
+    f.send(order_message(OrderEventType::OrderCancelled, cancelled));
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderCancelled entry-1",
+            "BrokerReconnected",
+            "OrderFilled entry-1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn missed_events_are_sent_while_the_other_stream_is_still_down() {
+    for price_loss in [BrokerDisconnected, BrokerConnectionFailed] {
+        let mut f = Fixture::new(entry_filled(), &[]).await;
+        f.track(ENTRY).await;
+        f.lose_transactions();
+        f.report(Prices, price_loss);
+        f.told().await;
+
+        f.restore_transactions();
+
+        assert_eq!(f.told().await, ["OrderFilled entry-1"], "{price_loss:?}");
+    }
+}
+
+/// Another drop during the lookup is the same outage: the strategy must not act as if the
+/// broker were back before the orders of the second gap are looked up.
+#[tokio::test]
+async fn a_stream_lost_again_during_the_lookup_is_looked_up_again_before_its_return() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+    let listings = f.adapter.order_listings();
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    f.lose_transactions();
+    assert_eq!(
+        f.told().await,
+        ["BrokerDisconnected", "OrderFilled entry-1"]
+    );
+
+    f.restore_transactions();
+    assert_eq!(f.told().await, ["BrokerReconnected"]);
+    assert_eq!(f.adapter.order_listings() - listings, 2);
+}
+
+#[tokio::test]
+async fn a_stream_lost_and_back_during_the_lookup_is_one_outage() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+    let listings = f.adapter.order_listings();
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let filled = order(ENTRY, OrderStatus::Filled, dec!(10));
+    f.send(order_message(OrderEventType::OrderFilled, filled));
+    f.lose_transactions();
+    f.restore_transactions();
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+    assert_eq!(f.adapter.order_listings() - listings, 2);
+}
+
+#[tokio::test]
+async fn an_event_from_before_what_the_lookup_found_is_not_sent_after_it() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    let created = order(ENTRY, OrderStatus::Open, dec!(0));
+    f.send(order_message(OrderEventType::OrderCreated, created));
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+    assert!(f.router.state_manager().get_order(ENTRY).is_none());
+}
+
+#[tokio::test]
+async fn a_provider_lost_during_the_lookup_is_reconnected_after_it() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    for _ in 0..2 {
+        f.lose_transactions();
+        f.restore_transactions();
+    }
+    let new = order("new", OrderStatus::Open, dec!(0));
+    f.send(order_message(OrderEventType::OrderCreated, new));
+    f.stream = None;
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "OrderCreated new",
+            "BrokerDisconnected",
+            "Unknown new",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_provider_lost_during_the_lookup_is_not_called_back_until_it_is_reconnected() {
+    let broker = entry_filled().with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    f.stream = None;
+
+    assert_eq!(
+        f.told().await,
+        [
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerDisconnected",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+/// Submitted once the lookup had listed the orders, and filled in a second gap.
+#[tokio::test]
+async fn an_order_submitted_during_the_lookup_is_found_by_the_next_one() {
+    let gate = Arc::new(Semaphore::new(1));
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_submit_order_response(accepted("new"))
+        .with_position_gate(Arc::clone(&gate));
+    let mut f = Fixture::new(broker, &[]).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+
+    let positions_held = gate.acquire().await.unwrap();
+    f.lose_transactions();
+    f.restore_transactions();
+    f.lose_transactions();
+    assert_eq!(f.told().await, ["BrokerDisconnected"]);
+    f.submit().await;
+    drop(positions_held);
+    assert!(f.told().await.is_empty(), "the stream is still down");
+
+    f.adapter
+        .set_order(order("new", OrderStatus::Filled, dec!(10)));
+    f.restore_transactions();
+    assert_eq!(f.told().await, ["OrderFilled new", "BrokerReconnected"]);
+}
+
+/// The stream was up when it was submitted and still is, so its event is yet to come.
+#[tokio::test]
+async fn an_order_submitted_before_a_retry_and_accepted_after_it_is_tracked() {
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(order(ENTRY, OrderStatus::Filled, dec!(10)))
+        .with_get_order_delay(Duration::from_millis(50))
+        .with_get_orders_error(unavailable())
+        .with_submit_order_delay(QUIET)
+        .with_submit_order_response(accepted("new"));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+    assert!(f.told().await.is_empty(), "the first load is over");
+    let listings = f.adapter.order_listings();
+    let connections = f.router.state_manager().connections();
+
+    f.lose_transactions();
+    f.restore_transactions();
+    while f.router.state_manager().connections() == connections {
+        tokio::task::yield_now().await;
+    }
+    f.submit().await;
+
+    assert_eq!(f.adapter.order_listings() - listings, 2, "tried again");
+    assert!(f.router.state_manager().get_order("new").is_some());
+}
+
+#[tokio::test]
+async fn an_order_that_could_not_be_looked_up_is_looked_up_next_time() {
+    let broker = entry_filled().with_get_order_error(unavailable());
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    let mut told = Vec::new();
+    for _ in 0..2 {
+        f.lose_transactions();
+        f.restore_transactions();
+        told.extend(f.told().await);
+    }
+
+    assert_eq!(
+        told,
+        [
+            "BrokerDisconnected",
+            "Unknown entry-1",
+            "BrokerReconnected",
+            "BrokerDisconnected",
+            "OrderFilled entry-1",
+            "BrokerReconnected"
+        ]
+    );
+}
+
+/// By the next lookup the position may have closed, and a stop would open a new one.
+#[tokio::test]
+async fn an_entry_that_could_not_be_looked_up_gets_no_stop_later() {
+    let broker = entry_filled().with_get_order_error(unavailable());
+    let mut f = Fixture::new(broker, &[]).await;
+    f.register_stop();
+    f.track(ENTRY).await;
+
+    for _ in 0..2 {
+        f.lose_transactions();
+        f.restore_transactions();
+        f.told().await;
+    }
+
+    assert!(f.adapter.submitted_orders().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_partial_fill_does_not_undo_a_larger_one_the_lookup_found() {
+    let partial = |filled| order(ENTRY, OrderStatus::PartiallyFilled, filled);
+    let broker = MockTradingAdapter::new(PLATFORM)
+        .with_order(partial(dec!(6)))
+        .with_get_order_delay(Duration::from_millis(50));
+    let mut f = Fixture::new(broker, &[]).await;
+    f.track(ENTRY).await;
+
+    f.lose_transactions();
+    f.restore_transactions();
+    f.send(order_message(
+        OrderEventType::OrderPartiallyFilled,
+        partial(dec!(3)),
+    ));
+    f.told().await;
+
+    let tracked = f.router.state_manager().get_order(ENTRY).unwrap();
+    assert_eq!(tracked.filled_quantity, dec!(6));
 }

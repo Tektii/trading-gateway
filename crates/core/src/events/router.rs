@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::stream::StreamExt;
 
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -131,6 +131,9 @@ pub struct EventRouter {
 
     /// What the last reconciliation told the strategies about each order.
     reported_orders: DashMap<String, ReportedOrder>,
+
+    /// Orders the last reconciliation told the strategies it does not know the fate of.
+    unknown_orders: DashSet<String>,
 
     /// Count of order events processed.
     order_events_processed: AtomicU64,
@@ -291,6 +294,7 @@ impl EventRouter {
             adapter: OnceLock::new(),
             strategies: OnceLock::new(),
             reported_orders: DashMap::new(),
+            unknown_orders: DashSet::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -321,6 +325,7 @@ impl EventRouter {
             adapter: OnceLock::new(),
             strategies: OnceLock::new(),
             reported_orders: DashMap::new(),
+            unknown_orders: DashSet::new(),
             order_events_processed: AtomicU64::new(0),
             position_events_processed: AtomicU64::new(0),
             fills_routed: AtomicU64::new(0),
@@ -1621,12 +1626,20 @@ impl EventRouter {
     /// The missed events are sent BEFORE the Connected event so strategies
     /// can process missed fills before resuming normal operation.
     ///
-    /// Not called when a stream the provider reconnects by itself comes back (see
-    /// `ProviderStream`), so OANDA orders are not looked up then.
-    ///
     /// Only one reconciliation runs at a time — concurrent reconnect signals
     /// are skipped with a warning.
     pub async fn reconcile_after_reconnect(&self) {
+        self.state_manager.start_reconnection();
+        self.try_reconcile(true).await;
+    }
+
+    /// Reconcile state after a stream that the provider reconnects by itself came back
+    /// (see `ProviderStream`), as [`Self::reconcile_after_reconnect`] does. The caller has
+    /// called [`StateManager::start_reconnection`].
+    ///
+    /// Returns whether the state is now in sync. If not, the caller can try again, with
+    /// `first_try` unset so that strategies are not told twice of what the last one found.
+    pub(crate) async fn try_reconcile(&self, first_try: bool) -> bool {
         if self
             .reconciling
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1636,7 +1649,7 @@ impl EventRouter {
                 platform = ?self.platform,
                 "Reconciliation already in progress, skipping duplicate signal"
             );
-            return;
+            return false;
         }
 
         // Ensure the flag is cleared on all exit paths
@@ -1644,10 +1657,13 @@ impl EventRouter {
 
         let Some(adapter) = self.adapter.get() else {
             error!("Cannot reconcile: no adapter set. Call set_adapter() first.");
-            return;
+            return false;
         };
 
-        self.reported_orders.clear();
+        if first_try {
+            self.reported_orders.clear();
+            self.unknown_orders.clear();
+        }
         let mut missed = Vec::new();
         let synced = self.reconcile(adapter, &mut missed).await;
         for message in missed {
@@ -1656,6 +1672,7 @@ impl EventRouter {
         if synced {
             self.handle_connection_event(ConnectionEventType::Connected, None);
         }
+        synced
     }
 
     /// Bring the gateway's state up to date with the broker, adding what the strategies
@@ -1673,7 +1690,8 @@ impl EventRouter {
         // An exit that fails below raises its own alert, so only these are repeated.
         let failed_before = self.exit_handler.get_failed_entries();
 
-        let order_ids = self.state_manager.start_reconnection();
+        let order_ids = self.state_manager.get_all_order_ids();
+        let looked_up = order_ids.clone();
         let order_count = order_ids.len();
         info!(
             tracked_orders = order_count,
@@ -1689,6 +1707,8 @@ impl EventRouter {
         // Orders whose OCO group is now to be cancelled, once it is known which others
         // of the group ended too.
         let mut ended_oco_orders = Vec::new();
+        // Orders that filled by an unknown amount, to ask about again at the next try.
+        let mut unknown_fills = Vec::new();
 
         // Bounded to 10 concurrent requests to avoid overwhelming the broker API
         let fetch_results: Vec<_> =
@@ -1716,7 +1736,7 @@ impl EventRouter {
                     "Timed out querying order during reconciliation (5s)"
                 );
                 errors += 1;
-                missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
+                missed.extend(cached.and_then(|c| self.report_unknown(&c, LOOKUP_FAILED)));
                 continue;
             };
 
@@ -1733,9 +1753,13 @@ impl EventRouter {
                         "Order filled during disconnect, by an amount the provider did not give"
                     );
                     let _ = self.state_manager.remove_order(&order_id);
-                    missed.extend(cached.map(|c| {
-                        self.unknown_order(&c, "filled, but the broker did not say how much")
+                    missed.extend(cached.as_ref().and_then(|c| {
+                        self.report_unknown(c, "filled, but the broker did not say how much")
                     }));
+                    // With exits waiting, the reason at the sync below applies.
+                    unknown_fills.extend(
+                        cached.filter(|c| !self.exit_handler.has_pending_for_primary(&c.order_id)),
+                    );
                     ended_oco_orders.push((OrderEventType::OrderFilled, provider_order));
                 }
                 Ok(provider_order) => {
@@ -1816,7 +1840,7 @@ impl EventRouter {
                         error = %e,
                         "Failed to query order during reconciliation"
                     );
-                    missed.extend(cached.map(|c| self.unknown_order(&c, LOOKUP_FAILED)));
+                    missed.extend(cached.and_then(|c| self.report_unknown(&c, LOOKUP_FAILED)));
                 }
             }
         }
@@ -1835,6 +1859,7 @@ impl EventRouter {
                     platform = ?self.platform,
                     "Failed to fetch open orders during reconciliation — skipping Connected broadcast"
                 );
+                self.state_manager.track_again(unknown_fills);
                 return false;
             }
         };
@@ -1848,6 +1873,7 @@ impl EventRouter {
                     platform = ?self.platform,
                     "Failed to fetch positions during reconciliation — skipping Connected broadcast"
                 );
+                self.state_manager.track_again(unknown_fills);
                 return false;
             }
         };
@@ -1858,6 +1884,14 @@ impl EventRouter {
                 .iter()
                 .any(|position| limit_close::closes(&change.symbol, exit_side, position))
         });
+        // If one of these filled unseen, the next lookup may find that long after its
+        // position closed, and its exits would then be placed for nothing. Those that are
+        // still open are listed, so the sync tracks them again.
+        for id in looked_up {
+            if self.exit_handler.has_pending_for_primary(&id) {
+                self.state_manager.forget_order(&id);
+            }
+        }
         self.sync_state_from_provider(open_orders, positions);
         for (change, side) in closed {
             self.cancel_exits_of_closed_position(&change.symbol, side, &change.id)
@@ -1924,6 +1958,13 @@ impl EventRouter {
         }
     }
 
+    /// [`Self::unknown_order`], unless an earlier try sent it.
+    fn report_unknown(&self, order: &CachedOrder, what: &str) -> Option<WsMessage> {
+        self.unknown_orders
+            .insert(order.order_id.clone())
+            .then(|| self.unknown_order(order, what))
+    }
+
     /// The message for an order that the gateway cannot tell the fate of.
     fn unknown_order(&self, order: &CachedOrder, what: &str) -> WsMessage {
         // Kept: the new stream may still bring the event that settles it.
@@ -1963,13 +2004,17 @@ impl EventRouter {
     /// Whether the last reconciliation already told strategies of this event.
     ///
     /// The new stream is open before the orders are looked up, so a change in between
-    /// is found by the lookup and then arrives on the stream as well.
+    /// is found by the lookup and then arrives on the stream as well. A fill larger than
+    /// the lookup found is news: OANDA does not give what a cancelled order had filled.
+    /// So is a change to an order that is still working, but not that it was created.
     pub(crate) fn is_already_reported(&self, event: OrderEventType, order: &Order) -> bool {
         self.reported_orders.get(&order.id).is_some_and(|reported| {
-            if event == OrderEventType::OrderPartiallyFilled {
-                order.filled_quantity <= reported.filled
-            } else {
-                event.ends_order() && reported.ended
+            let same_fill = order.filled_quantity <= reported.filled;
+            match event {
+                OrderEventType::OrderPartiallyFilled => same_fill,
+                OrderEventType::OrderFilled => reported.ended && same_fill,
+                OrderEventType::OrderCreated | OrderEventType::BracketOrderCreated => true,
+                _ => reported.ended,
             }
         })
     }
@@ -2077,7 +2122,7 @@ impl EventRouter {
     /// Sync State Manager from provider data.
     ///
     /// Called on reconnect to ensure state is accurate.
-    /// This replaces all cached state with fresh data from the provider.
+    /// Orders that the provider does not list stay cached.
     pub fn sync_state_from_provider(&self, orders: Vec<Order>, positions: Vec<Position>) {
         info!(
             orders = orders.len(),
