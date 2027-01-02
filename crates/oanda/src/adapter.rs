@@ -993,9 +993,9 @@ impl OandaAdapter {
                 symbol: symbol.clone(),
                 side: PositionSide::Long,
                 quantity: quantity.abs(),
-                average_entry_price: avg_price,
-                current_price: Decimal::ZERO,
-                unrealized_pnl,
+                average_entry_price: Some(avg_price),
+                current_price: Some(Decimal::ZERO),
+                unrealized_pnl: Some(unrealized_pnl),
                 realized_pnl: Decimal::ZERO,
                 margin_mode: None,
                 leverage: None,
@@ -1025,9 +1025,9 @@ impl OandaAdapter {
                 symbol,
                 side: PositionSide::Short,
                 quantity: quantity.abs(),
-                average_entry_price: avg_price,
-                current_price: Decimal::ZERO,
-                unrealized_pnl,
+                average_entry_price: Some(avg_price),
+                current_price: Some(Decimal::ZERO),
+                unrealized_pnl: Some(unrealized_pnl),
                 realized_pnl: Decimal::ZERO,
                 margin_mode: None,
                 leverage: None,
@@ -1086,13 +1086,15 @@ impl OandaAdapter {
                 Side::Sell => PositionSide::Short,
             },
             quantity,
-            average_entry_price: Decimal::from_str(&trade.price).unwrap_or_default(),
-            current_price: Decimal::ZERO,
-            unrealized_pnl: trade
-                .unrealized_pl
-                .as_deref()
-                .and_then(|pl| Decimal::from_str(pl).ok())
-                .unwrap_or_default(),
+            average_entry_price: Some(Decimal::from_str(&trade.price).unwrap_or_default()),
+            current_price: Some(Decimal::ZERO),
+            unrealized_pnl: Some(
+                trade
+                    .unrealized_pl
+                    .as_deref()
+                    .and_then(|pl| Decimal::from_str(pl).ok())
+                    .unwrap_or_default(),
+            ),
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,

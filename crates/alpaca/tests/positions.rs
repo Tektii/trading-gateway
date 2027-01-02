@@ -67,9 +67,9 @@ async fn get_position_success() {
     assert_eq!(position.symbol, "AAPL");
     assert_eq!(position.side, PositionSide::Long);
     assert_eq!(position.quantity, dec!(10));
-    assert_eq!(position.average_entry_price, dec!(150));
-    assert_eq!(position.current_price, dec!(155));
-    assert_eq!(position.unrealized_pnl, dec!(50));
+    assert_eq!(position.average_entry_price, Some(dec!(150)));
+    assert_eq!(position.current_price, Some(dec!(155)));
+    assert_eq!(position.unrealized_pnl, Some(dec!(50)));
 }
 
 #[tokio::test]

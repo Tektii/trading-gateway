@@ -567,7 +567,7 @@ async fn position_state_synced_after_reconciliation() {
         symbol: "BTCUSD".into(),
         side: PositionSide::Long,
         quantity: dec!(2),
-        average_entry_price: dec!(48000),
+        average_entry_price: Some(dec!(48000)),
         ..test_position()
     };
     let mock = Arc::new(MockTradingAdapter::new(PLATFORM).with_position(position));

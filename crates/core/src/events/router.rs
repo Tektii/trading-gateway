@@ -717,9 +717,9 @@ impl EventRouter {
             symbol: symbol.clone(),
             side: position_side,
             quantity: position_qty_decimal,
-            average_entry_price: order.average_fill_price.unwrap_or(Decimal::ZERO),
-            current_price: Decimal::ZERO, // Would need market data to populate
-            unrealized_pnl: Decimal::ZERO,
+            average_entry_price: Some(order.average_fill_price.unwrap_or(Decimal::ZERO)),
+            current_price: Some(Decimal::ZERO), // Would need market data to populate
+            unrealized_pnl: Some(Decimal::ZERO),
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,
@@ -2199,9 +2199,9 @@ mod tests {
             symbol: symbol.to_string(),
             side: PositionSide::Long,
             quantity,
-            average_entry_price: dec!(100),
-            current_price: dec!(105),
-            unrealized_pnl: dec!(500),
+            average_entry_price: Some(dec!(100)),
+            current_price: Some(dec!(105)),
+            unrealized_pnl: Some(dec!(500)),
             realized_pnl: Decimal::ZERO,
             margin_mode: None,
             leverage: None,
@@ -2267,7 +2267,7 @@ mod tests {
                 assert_eq!(position.symbol, "BTCUSD");
                 assert_eq!(position.quantity, dec!(10));
                 assert_eq!(position.side, PositionSide::Long);
-                assert_eq!(position.average_entry_price, dec!(50000));
+                assert_eq!(position.average_entry_price, Some(dec!(50000)));
             }
             _ => panic!("Expected Position message, got {:?}", msg),
         }

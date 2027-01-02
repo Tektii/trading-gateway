@@ -100,7 +100,7 @@ async fn get_position_long_suffix() {
     assert_eq!(position.side, PositionSide::Long);
     assert_eq!(position.quantity, dec!(10000));
     assert_eq!(position.symbol, "EUR_USD");
-    assert_eq!(position.average_entry_price, dec!(1.10000));
+    assert_eq!(position.average_entry_price, Some(dec!(1.10000)));
 }
 
 #[tokio::test]

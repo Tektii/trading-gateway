@@ -62,9 +62,11 @@ impl MockState {
 
         if let Some(pos) = positions.get_mut(symbol) {
             if pos.side == fill_side {
-                let total_cost = pos.average_entry_price * pos.quantity + fill_price * quantity;
-                pos.quantity += quantity;
-                pos.average_entry_price = total_cost / pos.quantity;
+                let total = pos.quantity + quantity;
+                pos.average_entry_price = pos
+                    .average_entry_price
+                    .map(|entry| (entry * pos.quantity + fill_price * quantity) / total);
+                pos.quantity = total;
             } else {
                 // Opposite side: reduce
                 if quantity >= pos.quantity {
@@ -75,13 +77,13 @@ impl MockState {
                     }
                     pos.side = fill_side;
                     pos.quantity = remainder;
-                    pos.average_entry_price = fill_price;
+                    pos.average_entry_price = Some(fill_price);
                 } else {
                     pos.quantity -= quantity;
                 }
             }
             if let Some(pos) = positions.get_mut(symbol) {
-                pos.current_price = fill_price;
+                pos.current_price = Some(fill_price);
                 pos.updated_at = Utc::now();
             }
         } else {
@@ -93,9 +95,9 @@ impl MockState {
                     symbol: symbol.to_string(),
                     side: fill_side,
                     quantity,
-                    average_entry_price: fill_price,
-                    current_price: fill_price,
-                    unrealized_pnl: Decimal::ZERO,
+                    average_entry_price: Some(fill_price),
+                    current_price: Some(fill_price),
+                    unrealized_pnl: Some(Decimal::ZERO),
                     realized_pnl: Decimal::ZERO,
                     margin_mode: None,
                     leverage: None,

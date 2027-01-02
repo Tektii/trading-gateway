@@ -231,7 +231,7 @@ async fn submit_then_fill_then_query_position() {
     position.symbol = "AAPL".into();
     position.side = PositionSide::Long;
     position.quantity = dec!(10);
-    position.average_entry_price = dec!(155.50);
+    position.average_entry_price = Some(dec!(155.50));
 
     let adapter = MockTradingAdapter::new(TradingPlatform::AlpacaPaper)
         .with_submit_order_response(Ok(handle))

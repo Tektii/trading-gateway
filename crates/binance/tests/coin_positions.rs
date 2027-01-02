@@ -27,7 +27,7 @@ async fn get_positions_long() {
     assert_eq!(positions[0].symbol, "BTCUSD_PERP");
     assert_eq!(positions[0].side, PositionSide::Long);
     assert_eq!(positions[0].quantity, dec!(1));
-    assert_eq!(positions[0].average_entry_price, dec!(42000));
+    assert_eq!(positions[0].average_entry_price, Some(dec!(42000)));
 }
 
 #[tokio::test]

@@ -126,7 +126,7 @@ async fn get_positions_with_leverage_and_margin() {
     let positions = adapter.get_positions(None).await.unwrap();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].leverage, Some(dec!(10)));
-    assert_eq!(positions[0].unrealized_pnl, dec!(500));
+    assert_eq!(positions[0].unrealized_pnl, Some(dec!(500)));
 }
 
 #[tokio::test]
