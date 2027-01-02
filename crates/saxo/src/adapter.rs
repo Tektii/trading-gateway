@@ -257,14 +257,10 @@ impl SaxoAdapter {
             "/ref/v1/instruments/details/{}/{}",
             info.uic, info.asset_type
         );
-        let result: Result<SaxoInstrumentDetails, SaxoError> = self.http_client.get(&path).await;
-
-        if let Err(ref err) = result {
-            let api_err = SaxoError::to_gateway_error_ref(err);
-            self.record_if_outage(&api_err).await;
-        }
-
-        let listed = result.map_err(GatewayError::from)?.supported_order_types;
+        // A failure is not recorded as an outage: this is not a trading endpoint, and an
+        // open circuit breaker would also block closing and cancelling.
+        let details: SaxoInstrumentDetails = self.http_client.get(&path).await?;
+        let listed = details.supported_order_types;
         let stop_type = ["Stop", "StopIfTraded"]
             .into_iter()
             .find(|name| listed.iter().any(|listed| listed == name))

@@ -14,7 +14,7 @@ use tektii_gateway_core::models::{
     ModifyOrderRequest, ModifyOrderResult, OrderQueryParams, OrderStatus, OrderType, Side,
 };
 use tektii_gateway_test_support::harness::spawn_test_gateway_with_adapter;
-use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
+use tektii_gateway_test_support::wiremock_helpers::{mount_empty, mount_json, start_mock_server};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -230,6 +230,27 @@ async fn nothing_is_placed_when_the_stop_type_is_unknown() {
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() != "POST"));
     }
+}
+
+/// The circuit breaker would also block closing a position and cancelling an order.
+#[tokio::test]
+async fn failed_reads_of_instrument_details_do_not_stop_other_trading() {
+    let (server, base_url) = start_mock_server().await;
+    let path = details_path(21, "FxSpot");
+    let failure = json!({ "Message": "Server Error" });
+    mount_json(&server, "GET", &path, 500, failure).await;
+    let adapter = test_adapter(&server, &base_url).await;
+    mount_empty(&server, "DELETE", "/trade/v2/orders/ORD-1", 200).await;
+
+    let stop = OrderRequest {
+        stop_price: Some(dec!(1.09)),
+        ..forex_order("EURUSD:FxSpot", Side::Sell, OrderType::Stop, dec!(1000))
+    };
+    for _ in 0..3 {
+        adapter.submit_order(&stop).await.unwrap_err();
+    }
+
+    adapter.cancel_order("ORD-1").await.unwrap();
 }
 
 #[tokio::test]
