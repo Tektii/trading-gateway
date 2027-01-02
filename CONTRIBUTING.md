@@ -51,7 +51,7 @@ Binance is switched off and Tektii is a backtest engine, so neither is covered.
 
 1. Put the test credentials in `.env` (see [`.env.example`](.env.example)). Never use a live account.
 2. Load the file, because `cargo run` does not read it: `set -a; . ./.env 2>/dev/null; set +a`. Put single quotes around a value with special characters, such as a Saxo account key.
-3. Run the gateway from your branch and exercise what you changed through it, including the failure you fixed. Calling the broker directly does not count.
+3. Run the gateway from your branch and exercise what you changed through it, including the failure you fixed. Calling the broker directly does not count. Use the smallest size the instrument allows: test accounts accept huge orders too. One run at a time per account.
 4. Cancel the orders and close the positions that you opened, and no others.
 5. Add one block per broker to the pull request description, with no credentials or account numbers in it. The environment starts with `Alpaca paper`, `OANDA practice` or `Saxo SIM`:
 
