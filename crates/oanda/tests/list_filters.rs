@@ -4,12 +4,13 @@ mod helpers;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use helpers::{oanda_order_json, oanda_trade_json, oanda_trade_json_with_id, test_adapter};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tektii_gateway_core::adapter::TradingAdapter;
-use tektii_gateway_core::models::{OrderQueryParams, OrderType};
+use tektii_gateway_core::models::{OrderQueryParams, OrderType, Side};
 use tektii_gateway_test_support::harness::{TestGateway, spawn_test_gateway_with_adapter};
 use tektii_gateway_test_support::wiremock_helpers::{mount_json, start_mock_server};
 use wiremock::matchers::{path, query_param};
@@ -218,18 +219,185 @@ async fn cancel_all_reports_an_order_that_cannot_be_read_as_failed() {
     assert_eq!(query["instrument"], "EUR_USD");
 }
 
+/// An exit as OANDA sends it: it names the trade it closes, not what that holds.
+fn attached_exit(id: &str, trade: &str) -> Value {
+    let mut exit = oanda_order_json(&json!({"id": id, "type": "STOP_LOSS", "tradeID": trade}));
+    let fields = exit.as_object_mut().unwrap();
+    fields.remove("instrument");
+    fields.remove("units");
+    exit
+}
+
+/// A strategy that looks for its stop must find it, or it may place a second one.
+#[tokio::test]
+async fn attached_exits_are_listed_with_what_they_close() {
+    let (server, base_url) = start_mock_server().await;
+    let stops = [("9", "7"), ("8", "6"), ("5", "7")].map(|(id, trade)| attached_exit(id, trade));
+    mount_json(&server, "GET", ORDERS, 200, json!({"orders": stops})).await;
+    // A partly closed trade protects what is left. A closed one has nothing left.
+    let mut long = oanda_trade_json_with_id("7", "EUR_USD", "60");
+    long["initialUnits"] = json!("100");
+    let mut closed_short = oanda_trade_json_with_id("6", "GBP_USD", "0");
+    closed_short["initialUnits"] = json!("-50");
+    Mock::given(path(TRADES))
+        .and(query_param("ids", "7,6"))
+        .and(query_param("state", "ALL"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"trades": [long, closed_short]})),
+        )
+        .mount(&server)
+        .await;
+    let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+    for route in ["/orders", "/orders/history"] {
+        let (status, body) = get(&gateway, route).await;
+        assert_eq!(status, 200, "{route}: {body}");
+        let fields = ["id", "symbol", "side", "quantity", "remaining_quantity"];
+        let listed = body.as_array().unwrap().iter();
+        let listed: Vec<_> = listed
+            .map(|order| fields.map(|field| order[field].as_str().unwrap()))
+            .collect();
+        let expected = [
+            ["9", "EUR_USD", "SELL", "60", "60"],
+            ["8", "GBP_USD", "BUY", "50", "50"],
+            ["5", "EUR_USD", "SELL", "60", "60"],
+        ];
+        assert_eq!(listed, expected, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn a_filled_exit_is_listed_with_nothing_remaining() {
+    let (server, base_url) = start_mock_server().await;
+    let mut exit = attached_exit("9", "7");
+    exit["state"] = json!("FILLED");
+    mount_json(&server, "GET", ORDERS, 200, json!({"orders": [exit]})).await;
+    let mut closed = oanda_trade_json_with_id("7", "EUR_USD", "0");
+    closed["initialUnits"] = json!("100");
+    mount_json(&server, "GET", TRADES, 200, json!({"trades": [closed]})).await;
+
+    let orders = test_adapter(&base_url)
+        .get_order_history(&OrderQueryParams::default())
+        .await
+        .unwrap();
+
+    assert_eq!(orders[0].quantity, dec!(100));
+    assert_eq!(orders[0].remaining_quantity, dec!(0));
+}
+
+/// A reconnect and the clean-up of limit closes read this list, and repeated failures
+/// must not open the circuit breaker, which stops all trading.
+#[tokio::test]
+async fn orders_are_listed_even_if_the_trade_of_an_exit_cannot_be_read() {
+    let long = oanda_trade_json_with_id("7", "EUR_USD", "100");
+    for (status, trades, symbol_of_9) in [
+        (503, json!({"errorMessage": "Unavailable"}), ""),
+        (200, json!({"trades": [long]}), "EUR_USD"),
+    ] {
+        let (server, base_url) = start_mock_server().await;
+        let orders = json!({"orders": [
+            attached_exit("8", "6"),
+            attached_exit("9", "7"),
+            oanda_order_json(&json!({"id": "1"})),
+        ]});
+        mount_json(&server, "GET", ORDERS, 200, orders).await;
+        mount_json(&server, "GET", TRADES, status, trades).await;
+        let gateway = spawn_test_gateway_with_adapter(Arc::new(test_adapter(&base_url))).await;
+
+        for _ in 0..5 {
+            assert_eq!(get(&gateway, "/orders").await.0, 200);
+        }
+        let (status, body) = get(&gateway, "/orders").await;
+        assert_eq!(status, 200, "{body}");
+        let listed = body.as_array().unwrap().iter();
+        let symbols: Vec<_> = listed.map(|o| (&o["id"], &o["symbol"])).collect();
+        let expected = [("8", ""), ("9", symbol_of_9), ("1", "EUR_USD")]
+            .map(|(id, symbol)| (json!(id), json!(symbol)));
+        assert_eq!(
+            symbols,
+            expected.each_ref().map(|(id, symbol)| (id, symbol))
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_attached_exit_read_by_id_says_what_it_closes() {
+    let (server, base_url) = start_mock_server().await;
+    let order = json!({"order": attached_exit("9", "7")});
+    mount_json(&server, "GET", &format!("{ORDERS}/9"), 200, order).await;
+    let adapter = test_adapter(&base_url);
+
+    // Nothing answers for the trade yet.
+    for _ in 0..5 {
+        let order = adapter.get_order("9").await.unwrap();
+        assert_eq!(order.symbol, "");
+    }
+
+    let trades = json!({"trades": [oanda_trade_json_with_id("7", "EUR_USD", "-100")]});
+    mount_json(&server, "GET", TRADES, 200, trades).await;
+    let order = adapter.get_order("9").await.unwrap();
+    assert_eq!(order.symbol, "EUR_USD");
+    assert_eq!(order.side, Side::Buy);
+    assert_eq!(order.quantity, dec!(100));
+    assert_eq!(order.remaining_quantity, dec!(100));
+    assert_eq!(order.filled_quantity, dec!(0));
+}
+
+/// A reconnect gives each order 5 seconds, then reports it as unknown.
+#[tokio::test]
+async fn an_attached_exit_is_read_in_time_when_its_trade_is_not() {
+    let (server, base_url) = start_mock_server().await;
+    let order = json!({"order": attached_exit("9", "7")});
+    mount_json(&server, "GET", &format!("{ORDERS}/9"), 200, order).await;
+    Mock::given(path(TRADES))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+        .mount(&server)
+        .await;
+    let adapter = test_adapter(&base_url);
+
+    let read = tokio::time::timeout(Duration::from_secs(4), adapter.get_order("9")).await;
+
+    assert_eq!(read.expect("timed out").unwrap().id, "9");
+}
+
+/// The trade was larger when it opened than what was left for the exit to close.
+#[tokio::test]
+async fn a_filled_exit_read_by_id_keeps_the_size_of_its_fill() {
+    let (server, base_url) = start_mock_server().await;
+    let mut exit = attached_exit("9", "7");
+    exit["state"] = json!("FILLED");
+    exit["fillingTransactionID"] = json!("10");
+    mount_json(
+        &server,
+        "GET",
+        &format!("{ORDERS}/9"),
+        200,
+        json!({"order": exit}),
+    )
+    .await;
+    let fill = json!({"transaction": {
+        "id": "10", "type": "ORDER_FILL", "orderID": "9",
+        "instrument": "EUR_USD", "units": "-60", "price": "1.1",
+        "tradesClosed": [{"tradeID": "7"}],
+    }});
+    let transaction = "/v3/accounts/test-account-123/transactions/10";
+    mount_json(&server, "GET", transaction, 200, fill).await;
+    let mut closed = oanda_trade_json_with_id("7", "EUR_USD", "0");
+    closed["initialUnits"] = json!("100");
+    mount_json(&server, "GET", TRADES, 200, json!({"trades": [closed]})).await;
+
+    let order = test_adapter(&base_url).get_order("9").await.unwrap();
+
+    assert_eq!(order.quantity, dec!(60));
+    assert_eq!(order.filled_quantity, dec!(60));
+    assert_eq!(order.remaining_quantity, dec!(0));
+}
+
 /// An exit attached to a trade names the trade and not its own side.
 #[tokio::test]
 async fn attached_exits_are_filtered_by_the_side_that_closes_their_trade() {
     let (server, base_url) = start_mock_server().await;
-    let exit = |id: &str, trade: &str| {
-        let mut exit = oanda_order_json(&json!({"id": id, "type": "STOP_LOSS", "tradeID": trade}));
-        let fields = exit.as_object_mut().unwrap();
-        fields.remove("instrument");
-        fields.remove("units");
-        exit
-    };
-    let orders = json!({"orders": [exit("9", "7"), exit("8", "6")]});
+    let orders = json!({"orders": [attached_exit("9", "7"), attached_exit("8", "6")]});
     mount_json(&server, "GET", ORDERS, 200, orders).await;
     // A closed trade has no units left, only those it began with.
     let mut long = oanda_trade_json_with_id("7", "EUR_USD", "0");

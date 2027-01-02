@@ -18,7 +18,8 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::slice;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,7 +27,7 @@ use tokio::sync::{OnceCell, RwLock, broadcast, mpsc};
 use tracing::{debug, error, instrument, warn};
 
 use tektii_gateway_core::circuit_breaker::{
-    AdapterCircuitBreaker, CircuitBreakerSnapshot, is_outage_error,
+    AdapterCircuitBreaker, CircuitBreakerSnapshot, is_outage_error, without_counting_failures,
 };
 use tektii_gateway_core::error::{GatewayError, GatewayResult, reject_codes};
 use tektii_gateway_core::events::router::EventRouter;
@@ -66,6 +67,10 @@ const ALL_UNITS: &str = "ALL";
 
 /// The most orders or trades Oanda lists in one response.
 const MAX_LISTED: u32 = 500;
+
+/// How long to wait for the trades that say what attached exits close. A reconnect
+/// gives the whole lookup of an order 5 seconds.
+const ATTACHED_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long after a limit close was placed the same close still counts as a
 /// retry of it, once it has filled.
@@ -1448,28 +1453,47 @@ impl OandaAdapter {
             }
         }
 
-        // Read only for a side filter, as it costs a request.
         if params.side.is_some() {
-            let sides = self.sides_of_attached_exits(&attached_exits).await?;
-            for order in &mut orders {
-                order.side = sides.get(&order.id).copied().unwrap_or(order.side);
-            }
+            // The filter would drop or keep an exit by a side that is only a guess.
+            self.describe_attached_exits(&mut orders, &attached_exits)
+                .await?;
+        } else {
+            self.try_describe_attached_exits(&mut orders, &attached_exits)
+                .await;
         }
         Ok(orders)
     }
 
-    /// The side of each exit attached to a trade, by order id.
+    /// As [`Self::describe_attached_exits`], where the orders are worth having without it.
     ///
-    /// Oanda gives these no units: each closes the trade it names.
-    async fn sides_of_attached_exits(
+    /// A reconnect reads orders this way, so a trade that cannot be read must neither
+    /// hold them up nor count toward stopping all trading.
+    async fn try_describe_attached_exits(&self, orders: &mut [Order], exits: &[OandaOrder]) {
+        let describe = without_counting_failures(self.describe_attached_exits(orders, exits));
+        let error = match tokio::time::timeout(ATTACHED_EXIT_TIMEOUT, describe).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(elapsed) => elapsed.to_string(),
+        };
+        warn!(%error, "Exits are missing the symbol, side and quantity they close");
+    }
+
+    /// Give the `orders` that are `exits` attached to a trade its symbol and quantity,
+    /// and the side that closes it.
+    ///
+    /// Oanda names only the trade on these. An error means that at least one exit was
+    /// left as it was; the others are still filled in.
+    async fn describe_attached_exits(
         &self,
+        orders: &mut [Order],
         exits: &[OandaOrder],
-    ) -> GatewayResult<HashMap<String, Side>> {
-        let mut trade_ids: Vec<&str> = exits
+    ) -> GatewayResult<()> {
+        let mut seen = HashSet::new();
+        let trade_ids: Vec<&str> = exits
             .iter()
             .filter_map(|exit| exit.trade_id.as_deref())
+            .filter(|id| seen.insert(*id))
             .collect();
-        trade_ids.dedup();
         let trades = if trade_ids.is_empty() {
             Vec::new()
         } else {
@@ -1482,24 +1506,47 @@ impl OandaAdapter {
             result?.trades
         };
 
-        let side = |exit: &OandaOrder| {
+        let mut result = Ok(());
+        for exit in exits {
             let trade = trades
                 .iter()
                 .find(|t| Some(&t.id) == exit.trade_id.as_ref());
-            let trade = trade.ok_or_else(|| GatewayError::ProviderError {
-                message: format!("Oanda did not say which side order {} is on", exit.id),
-                provider: Some("oanda".to_string()),
-                source: None,
-            })?;
-            // A closed trade has no units left, only those it began with.
-            let units = trade.initial_units.as_ref().unwrap_or(&trade.current_units);
-            let closing = match Self::from_oanda_units(units)?.0 {
-                Side::Buy => Side::Sell,
-                Side::Sell => Side::Buy,
+            let closes = trade.and_then(|trade| Some((trade, Self::closed_by_exit(trade)?)));
+            let Some((trade, (side, quantity))) = closes else {
+                result = Err(GatewayError::ProviderError {
+                    message: format!("Oanda did not say what order {} closes", exit.id),
+                    provider: Some("oanda".to_string()),
+                    source: None,
+                });
+                continue;
             };
-            Ok((exit.id.clone(), closing))
+            for order in orders.iter_mut().filter(|order| order.id == exit.id) {
+                order.symbol.clone_from(&trade.instrument);
+                order.side = side;
+                order.quantity = quantity;
+                if order.status != OrderStatus::Filled {
+                    order.remaining_quantity = quantity;
+                }
+            }
+        }
+        result
+    }
+
+    /// The side and quantity of an exit that closes `trade`.
+    fn closed_by_exit(trade: &OandaTrade) -> Option<(Side, Decimal)> {
+        let (_, left) = Self::from_oanda_units(&trade.current_units).ok()?;
+        // A closed trade has no units left, only those it began with.
+        let units = trade
+            .initial_units
+            .as_ref()
+            .filter(|_| left.is_zero())
+            .unwrap_or(&trade.current_units);
+        let (side, quantity) = Self::from_oanda_units(units).ok()?;
+        let closing = match side {
+            Side::Buy => Side::Sell,
+            Side::Sell => Side::Buy,
         };
-        exits.iter().map(side).collect()
+        Some((closing, quantity))
     }
 
     /// Look up a limit close by its client order id, in every state.
@@ -2001,7 +2048,9 @@ impl TradingAdapter for OandaAdapter {
         self.check_circuit_breaker().await?;
 
         let raw = self.get_raw_order(order_id).await?;
-        let mut order = Self::translate_raw_order(&raw)?;
+        let sent = Self::parse_raw_order(&raw)?;
+        let attached = sent.units.is_none().then(|| sent.clone());
+        let mut order = Self::translate_oanda_order(sent)?;
         if raw["replacedByOrderID"].is_string() {
             self.state_manager.mark_replaced(&order.id);
         }
@@ -2009,6 +2058,13 @@ impl TradingAdapter for OandaAdapter {
             && let Some(transaction_id) = raw["fillingTransactionID"].as_str()
         {
             self.add_fill(&mut order, transaction_id).await;
+        }
+        // A fill has already said what the exit closed.
+        if let Some(exit) = attached
+            && order.filled_quantity.is_zero()
+        {
+            self.try_describe_attached_exits(slice::from_mut(&mut order), &[exit])
+                .await;
         }
         Ok(order)
     }
