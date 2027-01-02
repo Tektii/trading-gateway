@@ -10,13 +10,14 @@ use rust_decimal_macros::dec;
 use tektii_gateway_core::adapter::BracketStrategy;
 use tektii_gateway_core::error::{GatewayError, GatewayResult};
 use tektii_gateway_core::events::router::EventRouter;
+use tektii_gateway_core::exit_management::ExitHandlerConfig;
 use tektii_gateway_core::models::{Order, OrderHandle, OrderStatus, TradingPlatform};
 use tektii_gateway_core::websocket::messages::{OrderEventType, WsErrorCode, WsMessage};
 use tektii_gateway_test_support::harness::{
     StrategyClient, TestGateway, spawn_test_gateway_with_exit_management,
 };
 use tektii_gateway_test_support::mock_adapter::MockTradingAdapter;
-use tektii_gateway_test_support::models::test_order;
+use tektii_gateway_test_support::models::{test_order, test_order_request};
 
 const PLATFORM: TradingPlatform = TradingPlatform::AlpacaPaper;
 const PARENT: &str = "parent-id";
@@ -184,6 +185,35 @@ async fn failed_exit_on_the_submit_path_alerts_the_strategy_once() {
 
     let received = receive(&mut client).await;
     assert!(received.orders.is_empty());
+    assert_eq!(received.alerts.len(), 1, "{:?}", received.alerts);
+    let (code, details) = &received.alerts[0];
+    assert_eq!(*code, WsErrorCode::PositionUnprotected);
+    assert_eq!(details["order_id"], PARENT);
+    assert_eq!(details["symbol"], "AAPL");
+    assert_eq!(details["failed_exits"].as_array().map(Vec::len), Some(2));
+}
+
+/// The entry is live at the broker, but nothing waits to place its exits.
+#[tokio::test]
+async fn exits_that_cannot_be_registered_alert_the_strategy_once() {
+    let gw = gateway_failing_exits(refused).await;
+    let exits = gw
+        .state
+        .exit_handler_registry()
+        .get(&PLATFORM)
+        .expect("exit handler");
+    let mut other = test_order_request();
+    other.stop_loss = Some(dec!(50));
+    for i in 0..ExitHandlerConfig::default().max_pending_entries {
+        exits
+            .register(&format!("other-{i}"), &other)
+            .expect("below the limit");
+    }
+    let mut client = StrategyClient::connect(&gw).await;
+
+    submit_entry_with_exits(&gw).await;
+
+    let received = receive(&mut client).await;
     assert_eq!(received.alerts.len(), 1, "{:?}", received.alerts);
     let (code, details) = &received.alerts[0];
     assert_eq!(*code, WsErrorCode::PositionUnprotected);

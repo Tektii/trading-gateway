@@ -208,6 +208,10 @@ pub enum WsErrorCode {
     /// Sent when SL/TP orders fail to place after a fill event, leaving
     /// the position without stop-loss or take-profit protection. This can
     /// occur when the circuit breaker trips after repeated failures.
+    ///
+    /// Also sent when the SL/TP of a live entry order can no longer be placed,
+    /// even if it has yet to fill: they could not be registered on submit, or the
+    /// order was replaced by a modify after it had filled in part.
     PositionUnprotected,
     /// Position was force-liquidated by the exchange.
     ///
