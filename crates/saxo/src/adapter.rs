@@ -5,7 +5,7 @@
 
 use super::error::SaxoError;
 use super::http::SaxoHttpClient;
-use super::instruments::SaxoInstrumentMap;
+use super::instruments::{SaxoInstrumentDetails, SaxoInstrumentInfo, SaxoInstrumentMap};
 use super::types::{
     SaxoBalanceResponse, SaxoChartDataPoint, SaxoChartResponse, SaxoClientResponse,
     SaxoClosedPosition, SaxoClosedPositionsResponse, SaxoDuration, SaxoInfoPriceResponse,
@@ -16,6 +16,7 @@ use super::types::{
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, broadcast};
@@ -78,6 +79,8 @@ pub struct SaxoAdapter {
     /// Limit closes whose submit failed without Saxo saying whether it placed
     /// them. Repeating the same close looks for the earlier order first.
     unresolved_limit_closes: Mutex<Vec<OrderRequest>>,
+    /// Saxo's name for a stop order, by UIC and asset type. Read when first needed.
+    stop_order_types: Mutex<HashMap<(u32, String), &'static str>>,
 }
 
 impl SaxoAdapter {
@@ -154,6 +157,7 @@ impl SaxoAdapter {
             precheck_enabled,
             bracket_links: BracketLinks::new(),
             unresolved_limit_closes: Mutex::new(Vec::new()),
+            stop_order_types: Mutex::new(HashMap::new()),
         })
     }
 
@@ -210,10 +214,7 @@ impl SaxoAdapter {
         }
     }
 
-    fn resolve_symbol(
-        &self,
-        symbol: &str,
-    ) -> GatewayResult<&super::instruments::SaxoInstrumentInfo> {
+    fn resolve_symbol(&self, symbol: &str) -> GatewayResult<&SaxoInstrumentInfo> {
         self.instrument_map
             .resolve_symbol(symbol)
             .map_err(GatewayError::from)
@@ -226,14 +227,59 @@ impl SaxoAdapter {
             .map_err(GatewayError::from)
     }
 
-    fn to_saxo_order_type(order_type: tektii_gateway_core::models::OrderType) -> &'static str {
+    async fn to_saxo_order_type(
+        &self,
+        order_type: tektii_gateway_core::models::OrderType,
+        info: &SaxoInstrumentInfo,
+    ) -> GatewayResult<&'static str> {
         match order_type {
-            tektii_gateway_core::models::OrderType::Market => "Market",
-            tektii_gateway_core::models::OrderType::Limit => "Limit",
-            tektii_gateway_core::models::OrderType::Stop => "StopIfTraded",
-            tektii_gateway_core::models::OrderType::StopLimit => "StopLimit",
-            tektii_gateway_core::models::OrderType::TrailingStop => "TrailingStopIfTraded",
+            tektii_gateway_core::models::OrderType::Market => Ok("Market"),
+            tektii_gateway_core::models::OrderType::Limit => Ok("Limit"),
+            tektii_gateway_core::models::OrderType::Stop => self.stop_order_type(info).await,
+            tektii_gateway_core::models::OrderType::StopLimit => Ok("StopLimit"),
+            tektii_gateway_core::models::OrderType::TrailingStop => {
+                Err(GatewayError::UnsupportedOperation {
+                    operation: "trailing stop order".to_string(),
+                    provider: "saxo".to_string(),
+                })
+            }
         }
+    }
+
+    /// Saxo's name for a stop order on this instrument, which refuses the other one.
+    async fn stop_order_type(&self, info: &SaxoInstrumentInfo) -> GatewayResult<&'static str> {
+        let key = (info.uic, info.asset_type.clone());
+        if let Some(known) = self.stop_order_types().get(&key) {
+            return Ok(known);
+        }
+
+        let path = format!(
+            "/ref/v1/instruments/details/{}/{}",
+            info.uic, info.asset_type
+        );
+        let result: Result<SaxoInstrumentDetails, SaxoError> = self.http_client.get(&path).await;
+
+        if let Err(ref err) = result {
+            let api_err = SaxoError::to_gateway_error_ref(err);
+            self.record_if_outage(&api_err).await;
+        }
+
+        let listed = result.map_err(GatewayError::from)?.supported_order_types;
+        let stop_type = ["Stop", "StopIfTraded"]
+            .into_iter()
+            .find(|name| listed.iter().any(|listed| listed == name))
+            .ok_or_else(|| GatewayError::UnsupportedOperation {
+                operation: format!("stop order on {}", info.description),
+                provider: "saxo".to_string(),
+            })?;
+        self.stop_order_types().insert(key, stop_type);
+        Ok(stop_type)
+    }
+
+    fn stop_order_types(&self) -> MutexGuard<'_, HashMap<(u32, String), &'static str>> {
+        self.stop_order_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn from_saxo_order_type(
@@ -823,12 +869,12 @@ impl SaxoAdapter {
         }
     }
 
-    fn build_order_request(
+    async fn build_order_request(
         &self,
         request: &tektii_gateway_core::models::OrderRequest,
     ) -> GatewayResult<SaxoOrderRequest> {
         let info = self.resolve_symbol(&request.symbol)?;
-        let saxo_type = Self::to_saxo_order_type(request.order_type);
+        let saxo_type = self.to_saxo_order_type(request.order_type, info).await?;
 
         // Whatever was asked for: Saxo refuses a market order sent as `FillOrKill`.
         let time_in_force = match request.order_type {
@@ -868,7 +914,7 @@ impl SaxoAdapter {
             }
         });
 
-        let related_orders = Self::build_related_orders(request, info);
+        let related_orders = self.build_related_orders(request, info).await?;
 
         Ok(SaxoOrderRequest {
             uic: info.uic,
@@ -888,15 +934,16 @@ impl SaxoAdapter {
         })
     }
 
-    fn build_related_orders(
+    async fn build_related_orders(
+        &self,
         request: &tektii_gateway_core::models::OrderRequest,
-        info: &super::instruments::SaxoInstrumentInfo,
-    ) -> Option<Vec<SaxoRelatedOrderRequest>> {
+        info: &SaxoInstrumentInfo,
+    ) -> GatewayResult<Option<Vec<SaxoRelatedOrderRequest>>> {
         let has_sl = request.stop_loss.is_some();
         let has_tp = request.take_profit.is_some();
 
         if !has_sl && !has_tp {
-            return None;
+            return Ok(None);
         }
 
         let opposite_side = match request.side {
@@ -909,8 +956,9 @@ impl SaxoAdapter {
 
         if let Some(sl) = request.stop_loss {
             related.push(SaxoRelatedOrderRequest {
-                order_type: "StopIfTraded".to_string(),
+                order_type: self.stop_order_type(info).await?.to_string(),
                 order_price: sl.to_f64(),
+                manual_order: false,
                 order_duration: SaxoOrderDuration {
                     duration_type: "GoodTillCancel".to_string(),
                 },
@@ -923,6 +971,7 @@ impl SaxoAdapter {
             related.push(SaxoRelatedOrderRequest {
                 order_type: "Limit".to_string(),
                 order_price: tp.to_f64(),
+                manual_order: false,
                 order_duration: SaxoOrderDuration {
                     duration_type: "GoodTillCancel".to_string(),
                 },
@@ -931,9 +980,7 @@ impl SaxoAdapter {
             });
         }
 
-        let _ = info;
-
-        Some(related)
+        Ok(Some(related))
     }
 
     fn to_saxo_horizon(params: &BarParams) -> u32 {
@@ -1045,7 +1092,7 @@ impl TradingAdapter for SaxoAdapter {
         }
         self.check_circuit_breaker().await?;
 
-        let saxo_request = self.build_order_request(request)?;
+        let saxo_request = self.build_order_request(request).await?;
 
         if self.precheck_enabled {
             self.precheck_order(&saxo_request).await?;
@@ -1503,38 +1550,6 @@ impl TradingAdapter for SaxoAdapter {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-
-    #[test]
-    fn to_saxo_order_type_market() {
-        assert_eq!(
-            SaxoAdapter::to_saxo_order_type(tektii_gateway_core::models::OrderType::Market),
-            "Market"
-        );
-    }
-
-    #[test]
-    fn to_saxo_order_type_limit() {
-        assert_eq!(
-            SaxoAdapter::to_saxo_order_type(tektii_gateway_core::models::OrderType::Limit),
-            "Limit"
-        );
-    }
-
-    #[test]
-    fn to_saxo_order_type_stop() {
-        assert_eq!(
-            SaxoAdapter::to_saxo_order_type(tektii_gateway_core::models::OrderType::Stop),
-            "StopIfTraded"
-        );
-    }
-
-    #[test]
-    fn to_saxo_order_type_trailing_stop() {
-        assert_eq!(
-            SaxoAdapter::to_saxo_order_type(tektii_gateway_core::models::OrderType::TrailingStop),
-            "TrailingStopIfTraded"
-        );
-    }
 
     #[test]
     fn from_saxo_order_type_roundtrip() {

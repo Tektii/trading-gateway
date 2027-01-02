@@ -458,7 +458,7 @@ curl -X POST http://localhost:8080/v1/orders \
 
 The gateway selects the best bracket strategy for each broker (native OCO where supported, synthetic management where not) and handles the full lifecycle: pending entry, fill detection, SL/TP placement, TTL-based cleanup of finished exits, and circuit breakers for position protection.
 
-**Trailing stops are not supported.** The gateway does not run them itself. The OANDA and Tektii providers refuse a `TRAILING_STOP` order. To Alpaca and Saxo, the gateway passes the order on without details they require, so expect them to refuse it. On Alpaca, OANDA and Tektii, a modify that sets `trailing_distance` is refused and the order stays as it was.
+**Trailing stops are not supported.** The gateway does not run them itself. The OANDA, Saxo and Tektii providers refuse a `TRAILING_STOP` order. To Alpaca, the gateway passes the order on without details it requires, so expect it to refuse the order. On Alpaca, OANDA and Tektii, a modify that sets `trailing_distance` is refused and the order stays as it was.
 
 Configuration: `SL_TP_TTL_HOURS` and `EXIT_STATE_FILE` — see [Configuration](#configuration-environment-variables).
 

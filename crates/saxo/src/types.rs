@@ -242,11 +242,13 @@ pub struct SaxoOrderDuration {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SaxoRelatedOrderRequest {
-    /// Order type ("StopIfTraded" for SL, "Limit" for TP).
+    /// Order type ("Stop" or "StopIfTraded" for SL, "Limit" for TP).
     pub order_type: String,
     /// Trigger price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_price: Option<f64>,
+    /// Always `false`, as on the entry. Saxo refuses the whole order without it.
+    pub manual_order: bool,
     /// Order duration.
     pub order_duration: SaxoOrderDuration,
     /// Buy or sell direction (opposite of parent for SL/TP).

@@ -155,8 +155,9 @@ async fn saxo_has_correct_platform_and_capabilities() {
 
     let caps = adapter.capabilities().capabilities();
     assert!(
-        caps.supported_order_types
+        !caps
+            .supported_order_types
             .contains(&OrderType::TrailingStop)
     );
-    assert!(caps.supports_feature("trailing_stop"));
+    assert!(!caps.supports_feature("trailing_stop"));
 }

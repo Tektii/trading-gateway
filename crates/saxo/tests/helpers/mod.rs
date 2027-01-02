@@ -10,7 +10,7 @@ use tektii_gateway_core::models::{
 use tektii_gateway_core::websocket::messages::WsMessage;
 use tektii_gateway_saxo::{SaxoAdapter, SaxoCredentials};
 use tektii_gateway_test_support::models::test_order_request;
-use tektii_gateway_test_support::wiremock_helpers::merge_json;
+use tektii_gateway_test_support::wiremock_helpers::{merge_json, mount_json};
 use tokio::sync::broadcast;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -42,6 +42,14 @@ async fn mount_startup_mocks(server: &MockServer) {
             .respond_with(ResponseTemplate::new(200).set_body_json(instruments))
             .mount(server)
             .await;
+        mount_json(
+            server,
+            "GET",
+            &details_path(uic, asset_type),
+            200,
+            saxo_instrument_details_json(asset_type),
+        )
+        .await;
     }
 
     Mock::given(method("GET"))
@@ -95,6 +103,22 @@ pub fn saxo_instruments_json(entries: &[(u32, &str, &str)]) -> Value {
             "PriceDecimals": 5
         })).collect::<Vec<_>>()
     })
+}
+
+/// Where Saxo gives one instrument's details.
+pub fn details_path(uic: u32, asset_type: &str) -> String {
+    format!("/ref/v1/instruments/details/{uic}/{asset_type}")
+}
+
+/// Instrument details, with the order types SIM listed for the asset type.
+pub fn saxo_instrument_details_json(asset_type: &str) -> Value {
+    let order_types = if asset_type == "FxSpot" {
+        ["Stop", "TrailingStop", "StopLimit", "Limit", "Market"]
+    } else {
+        let stop = "StopIfTraded";
+        ["StopLimit", stop, "TrailingStopIfTraded", "Limit", "Market"]
+    };
+    json!({ "AssetType": asset_type, "SupportedOrderTypes": order_types })
 }
 
 /// Client key response for `GET /port/v1/clients/me`.
